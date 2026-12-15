@@ -565,20 +565,7 @@ export const UserManagementPage: React.FC = () => {
                       return (
                         <tr key={u.id} className="hover:bg-neutral-50/70 transition-colors">
                           <td className="py-3.5 px-5">
-                            <div className="font-semibold text-[#171717] flex items-center gap-2">
-                              {u.full_name}
-                              {u.active_pm_elevations.length > 0 && (
-                                <span
-                                  title={u.active_pm_elevations
-                                    .map((e) => `${e.project_scope_code}: ${e.project_scope_name}`)
-                                    .join(", ")}
-                                  className="inline-flex items-center gap-1 rounded-full bg-[#E91D27]/10 text-[#E91D27] text-[10px] font-bold px-2 py-0.5"
-                                >
-                                  <Award className="w-3 h-3" />
-                                  PM
-                                </span>
-                              )}
-                            </div>
+                            <div className="font-semibold text-[#171717]">{u.full_name}</div>
                             <div className="text-xs text-neutral-500">{u.email}</div>
                             {u.job_title && (
                               <div className="text-[11px] text-neutral-400 mt-0.5">{u.job_title}</div>
@@ -589,17 +576,30 @@ export const UserManagementPage: React.FC = () => {
                             <div className="font-semibold text-xs text-[#171717]">
                               {u.department_name}
                             </div>
-                            <span
-                              className={`inline-block mt-1 text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full ${
-                                u.role === "leadership"
-                                  ? "bg-[#171717] text-white"
-                                  : u.role === "manager"
-                                  ? "bg-amber-100 text-amber-900"
-                                  : "bg-neutral-100 text-neutral-600"
-                              }`}
-                            >
-                              {u.role}
-                            </span>
+                            <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`inline-block text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full ${
+                                  u.role === "leadership"
+                                    ? "bg-[#171717] text-white"
+                                    : u.role === "manager"
+                                    ? "bg-amber-100 text-amber-900"
+                                    : "bg-neutral-100 text-neutral-600"
+                                }`}
+                              >
+                                {u.role}
+                              </span>
+                              {u.active_pm_elevations.length > 0 && (
+                                <span
+                                  title={u.active_pm_elevations
+                                    .map((e) => `${e.project_scope_code}: ${e.project_scope_name}`)
+                                    .join(", ")}
+                                  className="inline-flex items-center gap-1 rounded-full bg-[#E91D27]/10 text-[#E91D27] text-[10px] font-bold uppercase tracking-wider px-2 py-0.5"
+                                >
+                                  <Award className="w-2.5 h-2.5" />
+                                  PM
+                                </span>
+                              )}
+                            </div>
                           </td>
 
                           <td className="py-3.5 px-4">

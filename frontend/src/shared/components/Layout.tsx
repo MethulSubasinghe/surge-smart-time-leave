@@ -24,10 +24,7 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
 
   const caps = user.capabilities;
   const canSeeDirectory = caps.can_view_full_directory || user.role === "manager";
-  const canSeePmTab =
-    caps.can_grant_pm_elevation ||
-    caps.can_view_full_directory ||
-    caps.is_project_manager;
+  const canSeePmTab = caps.can_grant_pm_elevation || caps.is_project_manager;
 
   const navItems: { id: NavTab; label: string; icon: React.ReactNode; visible: boolean }[] = [
     {

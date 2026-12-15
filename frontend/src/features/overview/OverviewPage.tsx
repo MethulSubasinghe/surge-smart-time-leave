@@ -172,8 +172,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
             </button>
           )}
 
-          {/* Active: PM Elevations */}
-          {(caps.can_grant_pm_elevation || caps.can_view_full_directory || caps.is_project_manager) && (
+          {/* Active: PM Elevations (Sector Managers & Elevated PMs only) */}
+          {(caps.can_grant_pm_elevation || caps.is_project_manager) && (
             <button
               type="button"
               onClick={() => onNavigate("pm_elevations")}
