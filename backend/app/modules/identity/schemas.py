@@ -137,18 +137,18 @@ class DemoAccountOut(BaseModel):
 
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(..., min_length=1)
-    new_password: str = Field(..., min_length=8, max_length=128)
+    new_password: str = Field(..., min_length=12, max_length=128)
 
 
 class ResetPasswordRequest(BaseModel):
-    new_password: str = Field(..., min_length=8, max_length=128)
+    new_password: str = Field(..., min_length=12, max_length=128)
     reason: str = Field(..., min_length=3, max_length=255)
 
 
 class UserCreateRequest(BaseModel):
     email: EmailStr
     full_name: str = Field(..., min_length=2, max_length=160)
-    password: str = Field(..., min_length=8, max_length=128)
+    password: str = Field(..., min_length=12, max_length=128)
     role: UserRole
     department_code: DepartmentCode
     job_title: str = Field(default="", max_length=120)
@@ -229,7 +229,7 @@ class LifecycleRequestCreate(BaseModel):
 
 class AccountRequestReview(BaseModel):
     decision: str = Field(..., pattern="^(approve|reject)$")
-    initial_password: str | None = Field(default=None, min_length=8, max_length=128)
+    initial_password: str | None = Field(default=None, min_length=12, max_length=128)
     review_note: str = Field(default="", max_length=255)
 
 

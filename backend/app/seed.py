@@ -19,7 +19,7 @@ from app.modules.identity.models import (
 )
 from app.modules.identity.repository import identity_repo
 
-DEFAULT_DEMO_PASSWORD = "Surge2026!"
+DEFAULT_DEMO_PASSWORD = "SurgeGlobal2026!"
 
 SURGE_DEPARTMENTS = [
     (

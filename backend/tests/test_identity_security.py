@@ -104,7 +104,7 @@ def test_surge_seven_departments_and_hierarchy_invariants(test_env):
             json={
                 "email": "bypass.attempt@surge.global",
                 "full_name": "Bypass Attempt",
-                "password": "Password123",
+                "password": "SurgeValid#2026",
                 "role": "employee",
                 "department_code": "design",
                 "job_title": "Designer",
@@ -189,7 +189,7 @@ def test_hr_to_it_dual_control_onboarding_and_contract_defaults(test_env):
     hr_self_approve = client.post(
         f"/api/account-requests/{pt_req['id']}/review",
         headers=hr_headers,
-        json={"decision": "approve", "initial_password": "Password123"},
+        json={"decision": "approve", "initial_password": "SurgeValid#2026"},
     )
     assert hr_self_approve.status_code == 403
 
@@ -199,7 +199,7 @@ def test_hr_to_it_dual_control_onboarding_and_contract_defaults(test_env):
         headers=it_headers,
         json={
             "decision": "approve",
-            "initial_password": "Password123",
+            "initial_password": "SurgeValid#2026",
             "review_note": "Provisioned SSO & email",
         },
     )
@@ -209,7 +209,7 @@ def test_hr_to_it_dual_control_onboarding_and_contract_defaults(test_env):
     assert approved["target_user_id"] is not None
 
     # New employee can immediately sign in and is linked to Marketing Manager (Kavya Silva)
-    tariq_login = _login(client, "parttime.mkt@surge.global", "Password123")
+    tariq_login = _login(client, "parttime.mkt@surge.global", "SurgeValid#2026")
     assert tariq_login["user"]["weekly_capacity_hours"] == 20.0
     assert tariq_login["user"]["paid_leave_eligible"] is True
     assert tariq_login["user"]["manager_name"] == "Kavya Silva"
@@ -234,10 +234,10 @@ def test_hr_to_it_dual_control_onboarding_and_contract_defaults(test_env):
     cons_approve = client.post(
         f"/api/account-requests/{cons_req.json()['id']}/review",
         headers=it_headers,
-        json={"decision": "approve", "initial_password": "Password123"},
+        json={"decision": "approve", "initial_password": "SurgeValid#2026"},
     )
     assert cons_approve.status_code == 200
-    sora = _login(client, "consultant.tech@surge.global", "Password123")["user"]
+    sora = _login(client, "consultant.tech@surge.global", "SurgeValid#2026")["user"]
     assert sora["weekly_capacity_hours"] == 24.0
     assert sora["paid_leave_eligible"] is False
     assert sora["contract_end_date"] == "2027-06-30"
@@ -527,3 +527,33 @@ def test_strict_capacity_visibility_contract_and_audit_log_rbac(test_env):
         assert identity_contract.can_view_employee_capacity(db, design_mgr.id, maya_emp.id, {"proj-surge-core-001"}) is False
     finally:
         db.close()
+
+
+def test_strong_password_policy_enforcement(test_env):
+    client, _ = test_env
+    alex = _login(client, "alex.rivera@surge.global")
+    headers = _auth_header(alex["access_token"])
+
+    weak_passwords = [
+        "Surge2026!",         # too short (10 chars)
+        "SurgeGlobal2026",    # missing symbol
+        "surgeglobal2026!",   # missing uppercase
+        "SURGEGLOBAL2026!",   # missing lowercase
+        "SurgeGlobalPass!",   # missing number
+    ]
+    for weak in weak_passwords:
+        resp = client.put(
+            "/api/auth/me/password",
+            headers=headers,
+            json={"current_password": DEFAULT_DEMO_PASSWORD, "new_password": weak},
+        )
+        assert resp.status_code in (400, 422), f"Expected weak password {weak!r} to be rejected"
+
+    # Strong 12+ char password with upper, lower, number & symbol succeeds
+    ok = client.put(
+        "/api/auth/me/password",
+        headers=headers,
+        json={"current_password": DEFAULT_DEMO_PASSWORD, "new_password": "SurgeStrong#2026"},
+    )
+    assert ok.status_code == 200, ok.text
+    assert _login(client, "alex.rivera@surge.global", "SurgeStrong#2026")["user"]["email"] == "alex.rivera@surge.global"

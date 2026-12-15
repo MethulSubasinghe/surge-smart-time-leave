@@ -158,7 +158,7 @@ export const LoginPage: React.FC = () => {
 
               <div className="pt-1 flex items-center justify-between gap-4">
                 <span className="text-xs text-neutral-400">
-                  Demo password for manual testing: <code className="text-neutral-600 font-medium">Surge2026!</code>
+                  Demo password for manual testing: <code className="text-neutral-600 font-medium">SurgeGlobal2026!</code>
                 </span>
                 <button
                   type="submit"

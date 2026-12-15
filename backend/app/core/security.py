@@ -12,14 +12,15 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from app.core.config import get_settings
 
-PASSWORD_MIN_LENGTH = 8
+PASSWORD_MIN_LENGTH = 12
 _UPPER_RE = re.compile(r"[A-Z]")
 _LOWER_RE = re.compile(r"[a-z]")
 _DIGIT_RE = re.compile(r"\d")
+_SYMBOL_RE = re.compile(r"[^A-Za-z0-9]")
 
 
 def validate_password_strength(password: str) -> str | None:
-    """Returns an error message if password fails policy, else None."""
+    """Returns an error message if password fails strong policy, else None."""
     if len(password) < PASSWORD_MIN_LENGTH:
         return f"Password must be at least {PASSWORD_MIN_LENGTH} characters long."
     if not _UPPER_RE.search(password):
@@ -27,7 +28,9 @@ def validate_password_strength(password: str) -> str | None:
     if not _LOWER_RE.search(password):
         return "Password must include at least one lowercase letter."
     if not _DIGIT_RE.search(password):
-        return "Password must include at least one digit."
+        return "Password must include at least one number."
+    if not _SYMBOL_RE.search(password):
+        return "Password must include at least one symbol (e.g. !@#$%^&*)."
     return None
 
 

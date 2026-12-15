@@ -11,6 +11,10 @@ import {
 } from "lucide-react";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import {
+  evaluatePasswordPolicy,
+  PasswordPolicyChecklist,
+} from "../../shared/components/PasswordPolicyChecklist";
+import {
   EMPLOYMENT_DEFAULTS,
   type PrivacySettings,
   type SessionInfo,
@@ -282,7 +286,8 @@ export const AccountSecurityPage: React.FC = () => {
               </h2>
             </div>
             <p className="text-xs text-neutral-500 mb-4">
-              Minimum 8 characters with uppercase, lowercase, and a number. Changing your password revokes all active sessions.
+              Must be at least 12 characters with uppercase, lowercase, a number, and a symbol.
+              Changing your password revokes all active sessions.
             </p>
 
             <form onSubmit={handleChangePassword} className="space-y-3">
@@ -297,11 +302,12 @@ export const AccountSecurityPage: React.FC = () => {
               <input
                 type="password"
                 required
-                placeholder="New password (e.g. SurgeNew2026)"
+                placeholder="New password (e.g. SurgeNew#2026!)"
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
                 className="w-full px-3.5 py-2.5 rounded-xl border border-neutral-200 bg-[#FAFAFB] text-sm focus:outline-none focus:border-[#171717]"
               />
+              <PasswordPolicyChecklist password={newPassword} />
               <input
                 type="password"
                 required
@@ -312,7 +318,7 @@ export const AccountSecurityPage: React.FC = () => {
               />
               <button
                 type="submit"
-                disabled={pwSaving}
+                disabled={pwSaving || !evaluatePasswordPolicy(newPassword).isValid}
                 className="w-full rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-sm font-semibold py-2.5 transition-colors disabled:opacity-50 cursor-pointer"
               >
                 {pwSaving ? "Updating password..." : "Update Password & Sign Out"}

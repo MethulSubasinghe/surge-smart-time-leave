@@ -20,6 +20,10 @@ import {
 } from "lucide-react";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import {
+  evaluatePasswordPolicy,
+  PasswordPolicyChecklist,
+} from "../../shared/components/PasswordPolicyChecklist";
+import {
   EMPLOYMENT_DEFAULTS,
   type AccountRequest,
   type DepartmentCode,
@@ -98,8 +102,8 @@ export const UserManagementPage: React.FC = () => {
   });
 
   const [actionReason, setActionReason] = useState("");
-  const [initialPassword, setInitialPassword] = useState("SurgeWelcome2026!");
-  const [resetNewPassword, setResetNewPassword] = useState("SurgeReset2026!");
+  const [initialPassword, setInitialPassword] = useState("SurgeWelcome#2026");
+  const [resetNewPassword, setResetNewPassword] = useState("SurgeReset#2026");
   const [reviewNote, setReviewNote] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -1337,18 +1341,19 @@ export const UserManagementPage: React.FC = () => {
             <form onSubmit={handleReviewSubmit} className="space-y-3">
               {reviewModal.decision === "approve" &&
                 reviewModal.request.request_type === "onboarding" && (
-                  <div>
-                    <label className="block text-xs font-semibold text-neutral-500 mb-1">
+                  <div className="space-y-2">
+                    <label className="block text-xs font-semibold text-neutral-500">
                       Initial Temporary Password (IT Security)
                     </label>
                     <input
                       type="text"
                       required
-                      minLength={8}
+                      minLength={12}
                       value={initialPassword}
                       onChange={(e) => setInitialPassword(e.target.value)}
                       className="w-full px-3.5 py-2 rounded-xl border border-neutral-200 text-sm font-mono"
                     />
+                    <PasswordPolicyChecklist password={initialPassword} />
                   </div>
                 )}
 
@@ -1380,7 +1385,12 @@ export const UserManagementPage: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  disabled={busy}
+                  disabled={
+                    busy ||
+                    (reviewModal.decision === "approve" &&
+                      reviewModal.request.request_type === "onboarding" &&
+                      !evaluatePasswordPolicy(initialPassword).isValid)
+                  }
                   className={`px-5 py-2 rounded-full text-white text-sm font-semibold capitalize cursor-pointer disabled:opacity-50 ${
                     reviewModal.decision === "approve"
                       ? "bg-[#171717] hover:bg-[#E91D27]"
@@ -1446,16 +1456,18 @@ export const UserManagementPage: React.FC = () => {
               Resets password, clears lockouts, and immediately revokes all existing sessions.
             </p>
             <form onSubmit={handleResetPassword} className="space-y-3">
-              <div>
-                <label className="block text-xs font-semibold text-neutral-500 mb-1">
+              <div className="space-y-2">
+                <label className="block text-xs font-semibold text-neutral-500">
                   New Temporary Password
                 </label>
                 <input
                   required
+                  minLength={12}
                   value={resetNewPassword}
                   onChange={(e) => setResetNewPassword(e.target.value)}
                   className="w-full px-3.5 py-2 rounded-xl border border-neutral-200 text-sm font-mono"
                 />
+                <PasswordPolicyChecklist password={resetNewPassword} />
               </div>
               <div>
                 <label className="block text-xs font-semibold text-neutral-500 mb-1">
@@ -1480,7 +1492,7 @@ export const UserManagementPage: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  disabled={busy}
+                  disabled={busy || !evaluatePasswordPolicy(resetNewPassword).isValid}
                   className="px-5 py-2 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
                 >
                   Reset Password

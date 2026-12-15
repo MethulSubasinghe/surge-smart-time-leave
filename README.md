@@ -52,7 +52,7 @@ cd ..\frontend
 npm run build
 ```
 
-## Demo Accounts (Password: `Surge2026!`, requires `ENABLE_DEMO_LOGIN=true`)
+## Demo Accounts (Password: `SurgeGlobal2026!`, requires `ENABLE_DEMO_LOGIN=true`)
 - **IT Manager**: `it.manager@surge.global` (Security ops, user provisioning, unlocks, password resets, Audit Logs)
 - **HR Manager**: `hr.manager@surge.global` (People lifecycle, onboarding/offboarding, employment contracts, Audit Logs)
 - **Technology Manager**: `tech.manager@surge.global` (Department roster + grant/revoke PM elevation for Technology employees)
