@@ -1,0 +1,380 @@
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  CheckCircle2,
+  EyeOff,
+  KeyRound,
+  Laptop,
+  LogOut,
+  ShieldAlert,
+  SlidersHorizontal,
+  Trash2,
+} from "lucide-react";
+import { ApiError, apiRequest } from "../../shared/api/client";
+import {
+  EMPLOYMENT_DEFAULTS,
+  type PrivacySettings,
+  type SessionInfo,
+} from "../../shared/types";
+import { useAuth } from "../auth/AuthContext";
+
+export const AccountSecurityPage: React.FC = () => {
+  const { user, refreshUser, logout, logoutAll } = useAuth();
+  const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [privacy, setPrivacy] = useState<PrivacySettings | null>(user?.privacy ?? null);
+  const [savingPrivacy, setSavingPrivacy] = useState(false);
+
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [pwSaving, setPwSaving] = useState(false);
+
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadSessions = useCallback(async () => {
+    try {
+      const list = await apiRequest<SessionInfo[]>("/api/auth/me/sessions");
+      setSessions(list);
+    } catch {
+      setSessions([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSessions();
+    if (user?.privacy) {
+      setPrivacy(user.privacy);
+    }
+  }, [loadSessions, user?.privacy]);
+
+  if (!user) return null;
+
+  const handleTogglePrivacy = async (key: keyof PrivacySettings, value: boolean) => {
+    if (!privacy) return;
+    setError(null);
+    setMessage(null);
+    setSavingPrivacy(true);
+    try {
+      const updated = await apiRequest<PrivacySettings>("/api/auth/me/privacy", {
+        method: "PUT",
+        body: JSON.stringify({ [key]: value }),
+      });
+      setPrivacy(updated);
+      await refreshUser();
+      setMessage("Privacy preferences saved.");
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : "Failed to update privacy setting.");
+    } finally {
+      setSavingPrivacy(false);
+    }
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setMessage(null);
+    if (newPassword !== confirmPassword) {
+      setError("New password and confirmation do not match.");
+      return;
+    }
+    setPwSaving(true);
+    try {
+      await apiRequest<{ message: string }>("/api/auth/me/password", {
+        method: "PUT",
+        body: JSON.stringify({
+          current_password: currentPassword,
+          new_password: newPassword,
+        }),
+      });
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      await logout();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : "Failed to change password.");
+    } finally {
+      setPwSaving(false);
+    }
+  };
+
+  const handleRevokeSession = async (sessionId: string) => {
+    setError(null);
+    setMessage(null);
+    try {
+      await apiRequest(`/api/auth/me/sessions/${sessionId}`, { method: "DELETE" });
+      setMessage("Session revoked.");
+      await loadSessions();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : "Unable to revoke session.");
+    }
+  };
+
+  const empMeta = EMPLOYMENT_DEFAULTS[user.employment_type];
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-start gap-3.5">
+        <span className="w-1.5 self-stretch rounded-full bg-[#E91D27] shrink-0" />
+        <div>
+          <p className="text-xs font-bold uppercase tracking-[0.14em] text-[#E91D27]">
+            Personal Security &amp; Consent
+          </p>
+          <h1 className="font-display text-2xl font-extrabold text-[#171717] mt-0.5">
+            Account, Privacy &amp; Active Sessions
+          </h1>
+          <p className="text-sm text-neutral-500 mt-1">
+            Control what work tools may suggest timesheet entries, rotate your password, and manage signed-in devices.
+          </p>
+        </div>
+      </div>
+
+      {error && (
+        <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 flex items-center gap-2">
+          <ShieldAlert className="w-4 h-4 shrink-0" />
+          {error}
+        </div>
+      )}
+      {message && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800 flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          {message}
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        {/* Left Column: Contract Info + Privacy Controls */}
+        <div className="lg:col-span-7 space-y-6">
+          {/* Identity & Contract Card */}
+          <div className="bg-white rounded-2xl border border-neutral-200/90 p-6">
+            <h2 className="font-display text-base font-bold text-[#171717] mb-4">
+              Employment &amp; Reporting Profile
+            </h2>
+            <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
+              <div>
+                <dt className="text-xs font-semibold uppercase tracking-wider text-neutral-400">
+                  Full Name
+                </dt>
+                <dd className="font-semibold text-[#171717] mt-0.5">{user.full_name}</dd>
+              </div>
+              <div>
+                <dt className="text-xs font-semibold uppercase tracking-wider text-neutral-400">
+                  Work Email
+                </dt>
+                <dd className="text-neutral-700 mt-0.5">{user.email}</dd>
+              </div>
+              <div>
+                <dt className="text-xs font-semibold uppercase tracking-wider text-neutral-400">
+                  Department &amp; Role
+                </dt>
+                <dd className="text-neutral-700 mt-0.5">
+                  {user.department_name} &bull; <span className="capitalize">{user.role}</span>
+                </dd>
+              </div>
+              <div>
+                <dt className="text-xs font-semibold uppercase tracking-wider text-neutral-400">
+                  Direct Manager
+                </dt>
+                <dd className="text-neutral-700 mt-0.5">
+                  {user.manager_name ?? (user.role === "leadership" ? "Executive Level" : "Department Head")}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-xs font-semibold uppercase tracking-wider text-neutral-400">
+                  Employment Contract
+                </dt>
+                <dd className="font-semibold text-[#171717] mt-0.5 tabular-nums">
+                  {empMeta.label} &mdash; {user.weekly_capacity_hours}h / week
+                </dd>
+              </div>
+              <div>
+                <dt className="text-xs font-semibold uppercase tracking-wider text-neutral-400">
+                  Paid Leave Eligibility (Sprint 2)
+                </dt>
+                <dd className="text-neutral-700 mt-0.5">
+                  {user.paid_leave_eligible ? "Eligible per HR policy" : "Unpaid / Contractor terms"}
+                </dd>
+              </div>
+            </dl>
+          </div>
+
+          {/* Privacy & Suggestion Consent Controls */}
+          {privacy && (
+            <div className="bg-white rounded-2xl border border-neutral-200/90 p-6">
+              <div className="flex items-center gap-2 mb-1">
+                <SlidersHorizontal className="w-4 h-4 text-[#E91D27]" />
+                <h2 className="font-display text-base font-bold text-[#171717]">
+                  Timesheet Suggestions &amp; Privacy Controls
+                </h2>
+              </div>
+              <p className="text-xs text-neutral-500 mb-5">
+                Suggested entries are never auto-submitted. Switch any work tool off at any time to fall back to manual entry.
+              </p>
+
+              <div className="divide-y divide-neutral-100">
+                {(
+                  [
+                    [
+                      "timesheet_suggestions_enabled",
+                      "Enable Pre-filled Timesheet Suggestions",
+                      "Master switch for Part 2 Worktool activity suggestions.",
+                    ],
+                    [
+                      "calendar_enabled",
+                      "Google Calendar Activity",
+                      "Allow permitted work calendar meetings to suggest time blocks.",
+                    ],
+                    [
+                      "github_enabled",
+                      "GitHub Commits & PR Activity",
+                      "Allow commit/PR timestamps to group into suggested task durations.",
+                    ],
+                    [
+                      "jira_enabled",
+                      "Jira Issue & Worklog Activity",
+                      "Allow transitioned Jira tasks to suggest project hours.",
+                    ],
+                    [
+                      "share_activity_titles_with_manager",
+                      "Share Activity Titles with Manager",
+                      "When off, managers only see project totals and hours — raw meeting/commit titles remain private.",
+                    ],
+                  ] as const
+                ).map(([field, title, desc]) => (
+                  <div key={field} className="py-3.5 flex items-center justify-between gap-4">
+                    <div>
+                      <div className="text-sm font-semibold text-[#171717] flex items-center gap-1.5">
+                        {field === "share_activity_titles_with_manager" && (
+                          <EyeOff className="w-3.5 h-3.5 text-neutral-400" />
+                        )}
+                        {title}
+                      </div>
+                      <p className="text-xs text-neutral-500 mt-0.5">{desc}</p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={savingPrivacy}
+                      onClick={() => void handleTogglePrivacy(field, !privacy[field])}
+                      className={`relative inline-flex h-6 w-11 shrink-0 rounded-full transition-colors cursor-pointer ${
+                        privacy[field] ? "bg-[#E91D27]" : "bg-neutral-200"
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition mt-0.5 ${
+                          privacy[field] ? "translate-x-5.5" : "translate-x-0.5"
+                        }`}
+                      />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Right Column: Password Change + Active Sessions */}
+        <div className="lg:col-span-5 space-y-6">
+          {/* Change Password */}
+          <div className="bg-white rounded-2xl border border-neutral-200/90 p-6">
+            <div className="flex items-center gap-2 mb-1">
+              <KeyRound className="w-4 h-4 text-[#E91D27]" />
+              <h2 className="font-display text-base font-bold text-[#171717]">
+                Change Password
+              </h2>
+            </div>
+            <p className="text-xs text-neutral-500 mb-4">
+              Minimum 8 characters with uppercase, lowercase, and a number. Changing your password revokes all active sessions.
+            </p>
+
+            <form onSubmit={handleChangePassword} className="space-y-3">
+              <input
+                type="password"
+                required
+                placeholder="Current password"
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-neutral-200 bg-[#FAFAFB] text-sm focus:outline-none focus:border-[#171717]"
+              />
+              <input
+                type="password"
+                required
+                placeholder="New password (e.g. SurgeNew2026)"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-neutral-200 bg-[#FAFAFB] text-sm focus:outline-none focus:border-[#171717]"
+              />
+              <input
+                type="password"
+                required
+                placeholder="Confirm new password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-neutral-200 bg-[#FAFAFB] text-sm focus:outline-none focus:border-[#171717]"
+              />
+              <button
+                type="submit"
+                disabled={pwSaving}
+                className="w-full rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-sm font-semibold py-2.5 transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                {pwSaving ? "Updating password..." : "Update Password & Sign Out"}
+              </button>
+            </form>
+          </div>
+
+          {/* Active Sessions */}
+          <div className="bg-white rounded-2xl border border-neutral-200/90 p-6">
+            <div className="flex items-center justify-between gap-3 mb-4">
+              <div className="flex items-center gap-2">
+                <Laptop className="w-4 h-4 text-[#E91D27]" />
+                <h2 className="font-display text-base font-bold text-[#171717]">
+                  Active Sessions ({sessions.length})
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => void logoutAll()}
+                className="inline-flex items-center gap-1 text-xs font-semibold text-red-600 hover:text-red-800 cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Sign out all
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              {sessions.length === 0 ? (
+                <p className="text-xs text-neutral-400">No active refresh sessions recorded.</p>
+              ) : (
+                sessions.map((s) => (
+                  <div
+                    key={s.id}
+                    className="rounded-xl border border-neutral-200/80 p-3 flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-[#171717] truncate">
+                        {s.user_agent}
+                      </div>
+                      <div className="text-[11px] text-neutral-500 mt-0.5 tabular-nums">
+                        IP: {s.ip_address} &bull; Expires{" "}
+                        {new Date(s.expires_at).toLocaleDateString()}
+                        {s.is_current && (
+                          <span className="ml-2 text-emerald-700 font-semibold">Current</span>
+                        )}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleRevokeSession(s.id)}
+                      className="p-1.5 rounded-lg text-neutral-400 hover:text-red-600 hover:bg-red-50 transition cursor-pointer"
+                      title="Revoke session"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

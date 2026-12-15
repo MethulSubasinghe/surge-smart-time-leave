@@ -1,0 +1,12 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+sqlalchemy>=2.0.36
+pg8000>=1.31.2
+pydantic-settings>=2.6.0
+email-validator>=2.2.0
+PyJWT>=2.10.0
+bcrypt>=4.2.0
+cryptography>=44.0.0
+httpx>=0.28.0
+python-multipart>=0.0.18
+pytest>=8.3.0

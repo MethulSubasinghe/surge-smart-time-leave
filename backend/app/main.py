@@ -1,0 +1,67 @@
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.core.config import get_settings
+from app.core.database import Base, SessionLocal, engine
+from app.modules.identity import models as _identity_models  # noqa: F401
+from app.modules.identity.router import router as identity_router
+from app.seed import seed_surge_organization
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    settings = get_settings()
+    Base.metadata.create_all(bind=engine)
+    if settings.seed_demo_data:
+        db = SessionLocal()
+        try:
+            seed_surge_organization(db)
+        finally:
+            db.close()
+    yield
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+    app = FastAPI(
+        title=settings.app_name,
+        version="0.1.0-part1",
+        description="Modular Monolith API for Surge Global — Part 1: Identity, Hierarchy, Security & Account Portals",
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origin_list,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next):
+        response: Response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        return response
+
+    @app.get("/api/health", tags=["System"])
+    def health_check():
+        return {
+            "status": "ok",
+            "architecture": "modular_monolith",
+            "modules_loaded": ["identity"],
+            "environment": settings.environment,
+        }
+
+    # Wire vertical domain modules
+    app.include_router(identity_router)
+
+    return app
+
+
+app = create_app()
