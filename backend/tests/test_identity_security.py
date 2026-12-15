@@ -227,9 +227,29 @@ def test_lockout_it_unlock_password_reset_and_deactivation_kills_sessions(test_e
     )
     assert hr_unlock.status_code == 403
 
-    # IT unlocks account -> Rohan can log in again
+    # IT CANNOT edit user profile/contract details (strictly HR-only)
     it = _login(client, "it.manager@surge.global")
     it_headers = _auth_header(it["access_token"])
+    assert it["user"]["capabilities"]["can_edit_users"] is False
+    assert hr["user"]["capabilities"]["can_edit_users"] is True
+
+    it_edit = client.patch(
+        f"/api/users/{rohan_id}",
+        headers=it_headers,
+        json={"job_title": "Unauthorized IT Edit"},
+    )
+    assert it_edit.status_code == 403
+
+    # HR CAN edit user details
+    hr_edit = client.patch(
+        f"/api/users/{rohan_id}",
+        headers=_auth_header(hr["access_token"]),
+        json={"job_title": "Senior Growth Strategist"},
+    )
+    assert hr_edit.status_code == 200
+    assert hr_edit.json()["job_title"] == "Senior Growth Strategist"
+
+    # IT unlocks account -> Rohan can log in again
     it_unlock = client.patch(
         f"/api/users/{rohan_id}/status",
         headers=it_headers,

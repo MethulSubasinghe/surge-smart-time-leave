@@ -99,6 +99,7 @@ class IdentityService:
         is_pm = self.has_active_pm_elevation(user)
         return UserCapabilities(
             can_manage_users=it or hr,
+            can_edit_users=hr,
             can_run_security_ops=it,
             can_view_audit_logs=it or hr or leadership,
             can_view_full_directory=it or hr or leadership,
@@ -374,8 +375,8 @@ class IdentityService:
         if not settings.enable_demo_login:
             return []
         featured_emails = [
-            ("it.manager@surge.global", "IT Security & Admin", "Full user provisioning, unlocks, password resets & Audit Logs"),
-            ("hr.manager@surge.global", "HR Operations", "People lifecycle, contracts, Audit Logs & Payroll CSV (no capacity)"),
+            ("it.manager@surge.global", "IT Security & Access", "Account unlocks, password resets, session revocation & Audit Logs (no profile edits)"),
+            ("hr.manager@surge.global", "HR Operations", "User provisioning, profile/contract edits, Audit Logs & Payroll CSV (no capacity)"),
             ("tech.manager@surge.global", "Sector Manager (Tech)", "Technology roster, grant/revoke PM elevations & team capacity"),
             ("design.manager@surge.global", "Sector Manager (Design)", "Design roster & Design-scoped PM elevation isolation"),
             ("alex.rivera@surge.global", "Employee + Elevated PM", "Technology engineer with Manager-granted PM project scope"),
@@ -860,8 +861,14 @@ class IdentityService:
     def update_user(
         self, db: Session, actor: User, user_id: str, payload: UserUpdateRequest, ctx: RequestContext
     ) -> UserOut:
-        if not (self.is_it(actor) or self.is_hr(actor)):
-            self._deny(db, actor, ctx, "Only IT and HR may update user profiles and contracts.", target_user_id=user_id)
+        if not self.is_hr(actor):
+            self._deny(
+                db,
+                actor,
+                ctx,
+                "Only HR may edit user profile, role, department, and contract details.",
+                target_user_id=user_id,
+            )
 
         user = identity_repo.get_user_by_id(db, user_id)
         if user is None:

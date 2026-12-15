@@ -51,6 +51,7 @@ class PmElevationCreate(BaseModel):
 
 class UserCapabilities(BaseModel):
     can_manage_users: bool
+    can_edit_users: bool
     can_run_security_ops: bool
     can_view_audit_logs: bool
     can_view_full_directory: bool

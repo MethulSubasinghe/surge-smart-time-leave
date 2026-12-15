@@ -41,6 +41,7 @@ export interface PmElevation {
 
 export interface UserCapabilities {
   can_manage_users: boolean;
+  can_edit_users: boolean;
   can_run_security_ops: boolean;
   can_view_audit_logs: boolean;
   can_view_full_directory: boolean;

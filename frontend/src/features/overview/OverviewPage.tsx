@@ -164,9 +164,9 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
               </h3>
               <p className="text-xs text-neutral-500 mt-1.5 leading-relaxed">
                 {caps.can_run_security_ops
-                  ? "Provision accounts, manage contracts, unlock accounts, reset passwords & revoke sessions."
-                  : caps.can_manage_users
-                  ? "Onboard & offboard Surge staff, manage employment types & contracted weekly hours."
+                  ? "Unlock locked accounts, reset passwords, revoke sessions & manage security access (profile edits are HR-only)."
+                  : caps.can_edit_users
+                  ? "Onboard & offboard Surge staff, edit user details, employment types & contracted weekly hours."
                   : "Review your department team, contracted capacity baselines, and reporting lines."}
               </p>
             </button>

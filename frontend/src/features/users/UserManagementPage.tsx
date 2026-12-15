@@ -269,9 +269,9 @@ export const UserManagementPage: React.FC = () => {
             </h1>
             <p className="text-sm text-neutral-500 mt-1">
               {caps.can_run_security_ops
-                ? "Provision users, manage employment contracts, unlock locked accounts, reset passwords & revoke sessions."
-                : caps.can_manage_users
-                ? "Onboard & offboard Surge staff and manage contracted weekly capacity baselines."
+                ? "Security access controls: provision accounts, unlock accounts, reset passwords & revoke sessions (profile/contract edits are HR-only)."
+                : caps.can_edit_users
+                ? "Onboard & offboard Surge staff, edit employee details, roles & contracted weekly capacity baselines."
                 : "Read-only roster scoped to your department."}
             </p>
           </div>
@@ -473,14 +473,16 @@ export const UserManagementPage: React.FC = () => {
                       {caps.can_manage_users && (
                         <td className="py-3.5 px-5 text-right">
                           <div className="inline-flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => openEditModal(u)}
-                              title="Edit profile & contract"
-                              className="p-1.5 rounded-lg text-neutral-500 hover:text-[#171717] hover:bg-neutral-100 transition cursor-pointer"
-                            >
-                              <Edit3 className="w-4 h-4" />
-                            </button>
+                            {caps.can_edit_users && (
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(u)}
+                                title="HR Edit profile & contract"
+                                className="p-1.5 rounded-lg text-neutral-500 hover:text-[#171717] hover:bg-neutral-100 transition cursor-pointer"
+                              >
+                                <Edit3 className="w-4 h-4" />
+                              </button>
+                            )}
 
                             {caps.can_run_security_ops && u.is_locked && (
                               <button
