@@ -459,6 +459,24 @@ def test_manager_scoped_pm_elevation_and_cross_department_isolation(test_env):
     assert daniel_login["user"]["role"] == "employee"
     assert daniel_login["user"]["manager_name"] == "Sarah Chen"
     assert daniel_login["user"]["capabilities"]["is_project_manager"] is True
+    assert daniel_login["user"]["capabilities"]["can_grant_pm_elevation"] is False
+
+    # An elevated Project Manager CANNOT elevate another employee or revoke elevations -> 403
+    daniel_headers = _auth_header(daniel_login["access_token"])
+    maya = next(u for u in tech_staff.json() if u["email"] == "maya.fernando@surge.global")
+    assert (
+        client.post(
+            "/api/pm-elevations",
+            headers=daniel_headers,
+            json={
+                "user_id": maya["id"],
+                "project_scope_code": "SRG-PM-CHAIN",
+                "project_scope_name": "Unauthorized PM Elevation",
+            },
+        ).status_code
+        == 403
+    )
+    assert client.delete(f"/api/pm-elevations/{elev_id}", headers=daniel_headers).status_code == 403
 
     # Design manager CANNOT revoke Tech elevation -> 403
     assert client.delete(f"/api/pm-elevations/{elev_id}", headers=design_headers).status_code == 403
