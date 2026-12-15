@@ -53,6 +53,19 @@ class EmploymentType(str, Enum):
     CONSULTANT = "consultant"
 
 
+class AccountRequestType(str, Enum):
+    ONBOARDING = "onboarding"
+    DEACTIVATION = "deactivation"
+    REACTIVATION = "reactivation"
+
+
+class AccountRequestStatus(str, Enum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    CANCELLED = "cancelled"
+
+
 EMPLOYMENT_CONTRACT_DEFAULTS: dict[EmploymentType, dict[str, float | bool]] = {
     EmploymentType.FULL_TIME: {"weekly_capacity_hours": 40.0, "paid_leave_eligible": True},
     EmploymentType.PART_TIME: {"weekly_capacity_hours": 20.0, "paid_leave_eligible": True},
@@ -217,3 +230,37 @@ class SecurityAuditLog(Base):
     detail: Mapped[str] = mapped_column(Text, default="", nullable=False)
     metadata_json: Mapped[dict] = mapped_column(JSONDocument, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True, nullable=False)
+
+
+class AccountRequest(Base):
+    """
+    Dual-control HR -> IT account lifecycle workflow.
+    HR submits onboarding, deactivation, or reactivation requests as the source of truth;
+    IT reviews and approves/rejects to actually create or deactivate accounts.
+    """
+
+    __tablename__ = "identity_account_requests"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    request_type: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(24), default=AccountRequestStatus.PENDING.value, index=True, nullable=False
+    )
+    requested_by_user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("identity_users.id"), index=True, nullable=False
+    )
+    reviewed_by_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("identity_users.id"), nullable=True
+    )
+    target_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("identity_users.id"), index=True, nullable=True
+    )
+    payload_json: Mapped[dict] = mapped_column(JSONDocument, default=dict, nullable=False)
+    reason: Mapped[str] = mapped_column(String(255), nullable=False)
+    review_note: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True, nullable=False)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    requested_by: Mapped[User] = relationship("User", foreign_keys=[requested_by_user_id])
+    reviewed_by: Mapped[User | None] = relationship("User", foreign_keys=[reviewed_by_user_id])
+    target_user: Mapped[User | None] = relationship("User", foreign_keys=[target_user_id])

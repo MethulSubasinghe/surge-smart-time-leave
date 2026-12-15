@@ -4,6 +4,9 @@ from sqlalchemy.orm import Session
 
 from app.core.security import hash_password
 from app.modules.identity.models import (
+    AccountRequest,
+    AccountRequestStatus,
+    AccountRequestType,
     Department,
     DepartmentCode,
     DepartmentKind,
@@ -320,6 +323,31 @@ def seed_surge_organization(db: Session) -> None:
                 project_scope_code="SRG-DSYS",
                 project_scope_name="Global Design System 2026",
                 is_active=True,
+            )
+        )
+
+    # 6. Seed one pending HR -> IT onboarding request for live preview
+    existing_requests = identity_repo.list_account_requests(db)
+    if not existing_requests:
+        db.add(
+            AccountRequest(
+                request_type=AccountRequestType.ONBOARDING.value,
+                status=AccountRequestStatus.PENDING.value,
+                requested_by_user_id=hr_manager.id,
+                payload_json={
+                    "email": "zara.menon@surge.global",
+                    "full_name": "Zara Menon",
+                    "role": UserRole.EMPLOYEE.value,
+                    "department_code": DepartmentCode.DESIGN.value,
+                    "department_name": "Design",
+                    "job_title": "UX Research Intern",
+                    "employment_type": EmploymentType.INTERN.value,
+                    "weekly_capacity_hours": 30.0,
+                    "paid_leave_eligible": True,
+                    "contract_start_date": "2026-12-20",
+                    "contract_end_date": "2027-06-20",
+                },
+                reason="New Q1 Design cohort intern approved by HR; awaiting IT credential provisioning.",
             )
         )
 

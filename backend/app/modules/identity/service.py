@@ -1,6 +1,6 @@
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
@@ -16,6 +16,9 @@ from app.core.security import (
     verify_password,
 )
 from app.modules.identity.models import (
+    AccountRequest,
+    AccountRequestStatus,
+    AccountRequestType,
     Department,
     DepartmentCode,
     DepartmentKind,
@@ -30,10 +33,14 @@ from app.modules.identity.models import (
 )
 from app.modules.identity.repository import identity_repo
 from app.modules.identity.schemas import (
+    AccountRequestOut,
+    AccountRequestReview,
     AuditLogOut,
     DemoAccountOut,
     DepartmentHierarchyOut,
     DepartmentSummaryOut,
+    LifecycleRequestCreate,
+    OnboardingRequestCreate,
     PmElevationCreate,
     PmElevationOut,
     PrivacySettingsOut,
@@ -100,6 +107,8 @@ class IdentityService:
         return UserCapabilities(
             can_manage_users=it or hr,
             can_edit_users=hr,
+            can_submit_account_requests=hr,
+            can_review_account_requests=it,
             can_run_security_ops=it,
             can_view_audit_logs=it or hr or leadership,
             can_view_full_directory=it or hr or leadership,
@@ -375,8 +384,8 @@ class IdentityService:
         if not settings.enable_demo_login:
             return []
         featured_emails = [
-            ("it.manager@surge.global", "IT Security & Access", "Account unlocks, password resets, session revocation & Audit Logs (no profile edits)"),
-            ("hr.manager@surge.global", "HR Operations", "User provisioning, profile/contract edits, Audit Logs & Payroll CSV (no capacity)"),
+            ("it.manager@surge.global", "IT Security & Access", "Approve HR account requests, unlocks, password resets, sessions & Audit Logs"),
+            ("hr.manager@surge.global", "HR Source of Truth", "Submit onboarding/deactivation requests to IT, edit profiles/contracts & Audit Logs"),
             ("tech.manager@surge.global", "Sector Manager (Tech)", "Technology roster, grant/revoke PM elevations & team capacity"),
             ("design.manager@surge.global", "Sector Manager (Design)", "Design roster & Design-scoped PM elevation isolation"),
             ("alex.rivera@surge.global", "Employee + Elevated PM", "Technology engineer with Manager-granted PM project scope"),
@@ -783,80 +792,14 @@ class IdentityService:
     def create_user(
         self, db: Session, actor: User, payload: UserCreateRequest, ctx: RequestContext
     ) -> UserOut:
-        if not (self.is_it(actor) or self.is_hr(actor)):
-            self._deny(db, actor, ctx, "Only IT and HR may provision new user accounts.")
-
-        if identity_repo.get_user_by_email(db, payload.email):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="An account with this email address already exists.",
-            )
-
-        policy_error = validate_password_strength(payload.password)
-        if policy_error:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=policy_error)
-
-        department = identity_repo.get_department_by_code(db, payload.department_code.value)
-        if department is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Department not found.")
-
-        manager_id = self._validate_hierarchy_rules(db, department, payload.role)
-
-        defaults = EMPLOYMENT_CONTRACT_DEFAULTS[payload.employment_type]
-        weekly_hours = (
-            payload.weekly_capacity_hours
-            if payload.weekly_capacity_hours is not None
-            else float(defaults["weekly_capacity_hours"])
-        )
-        paid_leave = (
-            payload.paid_leave_eligible
-            if payload.paid_leave_eligible is not None
-            else bool(defaults["paid_leave_eligible"])
-        )
-
-        user = User(
-            email=payload.email.strip().lower(),
-            full_name=payload.full_name.strip(),
-            password_hash=hash_password(payload.password),
-            role=payload.role.value,
-            department_id=department.id,
-            job_title=payload.job_title.strip(),
-            employment_type=payload.employment_type.value,
-            weekly_capacity_hours=weekly_hours,
-            paid_leave_eligible=paid_leave,
-            contract_start_date=payload.contract_start_date,
-            contract_end_date=payload.contract_end_date,
-            manager_id=manager_id,
-            is_active=True,
-        )
-        db.add(user)
-        db.flush()
-        db.add(UserPrivacySetting(user_id=user.id))
-
-        if payload.role == UserRole.MANAGER:
-            self._sync_department_employee_managers(db, department.id)
-
-        identity_repo.add_audit_log(
+        self._deny(
             db,
-            event_type="user.created",
-            status="success",
-            detail=f"Provisioned {user.email} in {department.name} as {user.role}",
-            actor_user_id=actor.id,
-            actor_email=actor.email,
-            target_user_id=user.id,
-            ip_address=ctx.ip_address,
-            user_agent=ctx.user_agent,
-            metadata_json={
-                "department": department.code,
-                "role": user.role,
-                "employment_type": user.employment_type,
-                "weekly_capacity_hours": user.weekly_capacity_hours,
-            },
+            actor,
+            ctx,
+            "Direct account creation is disabled. HR must submit an onboarding request to IT for approval.",
+            metadata={"attempted_email": payload.email},
         )
-        db.commit()
-        created = identity_repo.get_user_by_id(db, user.id)
-        assert created is not None
-        return self.serialize_user(created)
+        raise AssertionError("Unreachable")
 
     def update_user(
         self, db: Session, actor: User, user_id: str, payload: UserUpdateRequest, ctx: RequestContext
@@ -953,102 +896,509 @@ class IdentityService:
     def update_user_status(
         self, db: Session, actor: User, user_id: str, payload: UserStatusRequest, ctx: RequestContext
     ) -> UserOut:
-        if payload.action == "unlock":
-            if not self.is_it(actor):
-                self._deny(db, actor, ctx, "Only IT may unlock locked accounts.", target_user_id=user_id)
-        else:
-            if not (self.is_it(actor) or self.is_hr(actor)):
-                self._deny(db, actor, ctx, "Only IT and HR may activate or deactivate accounts.", target_user_id=user_id)
+        if payload.action != "unlock":
+            self._deny(
+                db,
+                actor,
+                ctx,
+                "Direct account deactivation or reactivation is disabled. HR must submit a request to IT for approval.",
+                target_user_id=user_id,
+                metadata={"attempted_action": payload.action},
+            )
+
+        if not self.is_it(actor):
+            self._deny(db, actor, ctx, "Only IT may unlock locked accounts.", target_user_id=user_id)
 
         user = identity_repo.get_user_by_id(db, user_id)
         if user is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
 
-        if payload.action == "deactivate" and user.id == actor.id:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="You cannot deactivate your own active account.",
+        user.failed_login_attempts = 0
+        user.locked_until = None
+        identity_repo.add_audit_log(
+            db,
+            event_type="user.unlocked",
+            status="success",
+            detail=f"IT unlocked {user.email}: {payload.reason}",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            target_user_id=user.id,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={"reason": payload.reason},
+        )
+        db.commit()
+
+        refreshed = identity_repo.get_user_by_id(db, user.id)
+        assert refreshed is not None
+        return self.serialize_user(refreshed)
+
+    # ---------- HR -> IT Dual-Control Account Requests ----------
+
+    def serialize_account_request(self, req: AccountRequest) -> AccountRequestOut:
+        return AccountRequestOut(
+            id=req.id,
+            request_type=AccountRequestType(req.request_type),
+            status=AccountRequestStatus(req.status),
+            requested_by_user_id=req.requested_by_user_id,
+            requested_by_name=req.requested_by.full_name,
+            requested_by_email=req.requested_by.email,
+            reviewed_by_user_id=req.reviewed_by_user_id,
+            reviewed_by_name=req.reviewed_by.full_name if req.reviewed_by else None,
+            target_user_id=req.target_user_id,
+            target_user_name=req.target_user.full_name if req.target_user else None,
+            target_user_email=req.target_user.email if req.target_user else None,
+            payload_json=req.payload_json or {},
+            reason=req.reason,
+            review_note=req.review_note or "",
+            created_at=_as_utc(req.created_at) or _utcnow(),
+            reviewed_at=_as_utc(req.reviewed_at),
+        )
+
+    def list_account_requests(
+        self,
+        db: Session,
+        actor: User,
+        ctx: RequestContext,
+        *,
+        status_filter: str | None = None,
+        request_type: str | None = None,
+    ) -> list[AccountRequestOut]:
+        if not (self.is_it(actor) or self.is_hr(actor) or self.is_leadership(actor)):
+            self._deny(
+                db,
+                actor,
+                ctx,
+                "Account provisioning & deactivation requests are restricted to HR, IT, and Leadership.",
+            )
+        rows = identity_repo.list_account_requests(
+            db, status_filter=status_filter, request_type=request_type
+        )
+        return [self.serialize_account_request(r) for r in rows]
+
+    def submit_onboarding_request(
+        self, db: Session, actor: User, payload: OnboardingRequestCreate, ctx: RequestContext
+    ) -> AccountRequestOut:
+        if not self.is_hr(actor):
+            self._deny(
+                db,
+                actor,
+                ctx,
+                "Only HR may submit onboarding account requests to IT.",
+                metadata={"attempted_email": payload.email},
             )
 
-        if payload.action == "deactivate":
-            user.is_active = False
-            revoked_sessions = identity_repo.revoke_all_user_tokens(db, user.id)
-            for elev in user.pm_elevations:
+        normalized_email = payload.email.strip().lower()
+        if identity_repo.get_user_by_email(db, normalized_email):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with this email address already exists.",
+            )
+        if identity_repo.find_pending_onboarding_by_email(db, normalized_email):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A pending onboarding request already exists for this email address.",
+            )
+
+        department = identity_repo.get_department_by_code(db, payload.department_code.value)
+        if department is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Department not found.")
+
+        # Validate Surge hierarchy invariants before sending to IT
+        self._validate_hierarchy_rules(db, department, payload.role)
+
+        defaults = EMPLOYMENT_CONTRACT_DEFAULTS[payload.employment_type]
+        weekly_hours = (
+            payload.weekly_capacity_hours
+            if payload.weekly_capacity_hours is not None
+            else float(defaults["weekly_capacity_hours"])
+        )
+        paid_leave = (
+            payload.paid_leave_eligible
+            if payload.paid_leave_eligible is not None
+            else bool(defaults["paid_leave_eligible"])
+        )
+
+        req_payload = {
+            "email": normalized_email,
+            "full_name": payload.full_name.strip(),
+            "role": payload.role.value,
+            "department_code": department.code,
+            "department_name": department.name,
+            "job_title": payload.job_title.strip(),
+            "employment_type": payload.employment_type.value,
+            "weekly_capacity_hours": weekly_hours,
+            "paid_leave_eligible": paid_leave,
+            "contract_start_date": payload.contract_start_date.isoformat() if payload.contract_start_date else None,
+            "contract_end_date": payload.contract_end_date.isoformat() if payload.contract_end_date else None,
+        }
+
+        req = AccountRequest(
+            request_type=AccountRequestType.ONBOARDING.value,
+            status=AccountRequestStatus.PENDING.value,
+            requested_by_user_id=actor.id,
+            payload_json=req_payload,
+            reason=payload.reason.strip(),
+        )
+        db.add(req)
+        db.flush()
+
+        identity_repo.add_audit_log(
+            db,
+            event_type="account_request.onboarding_submitted",
+            status="success",
+            detail=f"HR requested new account for {normalized_email} ({department.name} • {payload.role.value})",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={"request_id": req.id, **req_payload},
+        )
+        db.commit()
+        loaded = identity_repo.get_account_request(db, req.id)
+        assert loaded is not None
+        return self.serialize_account_request(loaded)
+
+    def submit_lifecycle_request(
+        self, db: Session, actor: User, payload: LifecycleRequestCreate, ctx: RequestContext
+    ) -> AccountRequestOut:
+        if not self.is_hr(actor):
+            self._deny(
+                db,
+                actor,
+                ctx,
+                "Only HR may submit account deactivation or reactivation requests to IT.",
+                target_user_id=payload.target_user_id,
+            )
+
+        if payload.request_type not in (
+            AccountRequestType.DEACTIVATION,
+            AccountRequestType.REACTIVATION,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Lifecycle request_type must be 'deactivation' or 'reactivation'.",
+            )
+
+        target = identity_repo.get_user_by_id(db, payload.target_user_id)
+        if target is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target user not found.")
+
+        if payload.request_type == AccountRequestType.DEACTIVATION:
+            if target.id == actor.id:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="You cannot request deactivation of your own active account.",
+                )
+            if not target.is_active:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="This account is already deactivated.",
+                )
+        else:
+            if target.is_active:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="This account is already active.",
+                )
+
+        if identity_repo.find_pending_lifecycle_for_user(db, target.id, payload.request_type.value):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"A pending {payload.request_type.value} request already exists for {target.full_name}.",
+            )
+
+        req = AccountRequest(
+            request_type=payload.request_type.value,
+            status=AccountRequestStatus.PENDING.value,
+            requested_by_user_id=actor.id,
+            target_user_id=target.id,
+            payload_json={
+                "email": target.email,
+                "full_name": target.full_name,
+                "department_code": target.department.code,
+                "department_name": target.department.name,
+                "role": target.role,
+            },
+            reason=payload.reason.strip(),
+        )
+        db.add(req)
+        db.flush()
+
+        identity_repo.add_audit_log(
+            db,
+            event_type=f"account_request.{payload.request_type.value}_submitted",
+            status="success",
+            detail=f"HR requested {payload.request_type.value} for {target.email}: {req.reason}",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            target_user_id=target.id,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={"request_id": req.id, "reason": req.reason},
+        )
+        db.commit()
+        loaded = identity_repo.get_account_request(db, req.id)
+        assert loaded is not None
+        return self.serialize_account_request(loaded)
+
+    def cancel_account_request(
+        self, db: Session, actor: User, request_id: str, ctx: RequestContext
+    ) -> AccountRequestOut:
+        if not self.is_hr(actor):
+            self._deny(db, actor, ctx, "Only HR may cancel pending account requests.")
+
+        req = identity_repo.get_account_request(db, request_id)
+        if req is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account request not found.")
+        if req.status != AccountRequestStatus.PENDING.value:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Only pending requests can be cancelled.",
+            )
+
+        req.status = AccountRequestStatus.CANCELLED.value
+        req.reviewed_at = _utcnow()
+        identity_repo.add_audit_log(
+            db,
+            event_type="account_request.cancelled",
+            status="success",
+            detail=f"HR cancelled pending {req.request_type} request ({req.id})",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            target_user_id=req.target_user_id,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={"request_id": req.id},
+        )
+        db.commit()
+        loaded = identity_repo.get_account_request(db, req.id)
+        assert loaded is not None
+        return self.serialize_account_request(loaded)
+
+    def review_account_request(
+        self, db: Session, actor: User, request_id: str, payload: AccountRequestReview, ctx: RequestContext
+    ) -> AccountRequestOut:
+        if not self.is_it(actor):
+            self._deny(
+                db,
+                actor,
+                ctx,
+                "Only IT may approve or reject HR account requests.",
+                metadata={"request_id": request_id},
+            )
+
+        req = identity_repo.get_account_request(db, request_id)
+        if req is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account request not found.")
+        if req.status != AccountRequestStatus.PENDING.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"This request has already been {req.status}.",
+            )
+
+        now = _utcnow()
+        review_note = payload.review_note.strip()
+
+        if payload.decision == "reject":
+            if len(review_note) < 3:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="A review note (min 3 characters) is required when rejecting a request.",
+                )
+            req.status = AccountRequestStatus.REJECTED.value
+            req.reviewed_by_user_id = actor.id
+            req.review_note = review_note
+            req.reviewed_at = now
+            identity_repo.add_audit_log(
+                db,
+                event_type="account_request.rejected",
+                status="success",
+                detail=f"IT rejected HR {req.request_type} request: {review_note}",
+                actor_user_id=actor.id,
+                actor_email=actor.email,
+                target_user_id=req.target_user_id,
+                ip_address=ctx.ip_address,
+                user_agent=ctx.user_agent,
+                metadata_json={"request_id": req.id, "requested_by": req.requested_by.email, "review_note": review_note},
+            )
+            db.commit()
+            loaded = identity_repo.get_account_request(db, req.id)
+            assert loaded is not None
+            return self.serialize_account_request(loaded)
+
+        # ---- Decision == "approve": execute using HR's source-of-truth details ----
+        if req.request_type == AccountRequestType.ONBOARDING.value:
+            if not payload.initial_password:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="IT must set an initial temporary password to approve an onboarding request.",
+                )
+            pw_err = validate_password_strength(payload.initial_password)
+            if pw_err:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=pw_err)
+
+            data = req.payload_json or {}
+            email = str(data.get("email", "")).strip().lower()
+            if identity_repo.get_user_by_email(db, email):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="An account with this email already exists.",
+                )
+            dept = identity_repo.get_department_by_code(db, str(data.get("department_code", "")))
+            if dept is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Department not found.")
+
+            role_enum = UserRole(str(data["role"]))
+            manager_id = self._validate_hierarchy_rules(db, dept, role_enum)
+
+            start_date_raw = data.get("contract_start_date")
+            end_date_raw = data.get("contract_end_date")
+            user = User(
+                email=email,
+                full_name=str(data["full_name"]),
+                password_hash=hash_password(payload.initial_password),
+                role=role_enum.value,
+                department_id=dept.id,
+                job_title=str(data.get("job_title", "")),
+                employment_type=str(data.get("employment_type", EmploymentType.FULL_TIME.value)),
+                weekly_capacity_hours=float(data.get("weekly_capacity_hours", 40.0)),
+                paid_leave_eligible=bool(data.get("paid_leave_eligible", True)),
+                contract_start_date=date.fromisoformat(start_date_raw) if start_date_raw else None,
+                contract_end_date=date.fromisoformat(end_date_raw) if end_date_raw else None,
+                manager_id=manager_id,
+                is_active=True,
+            )
+            db.add(user)
+            db.flush()
+            db.add(UserPrivacySetting(user_id=user.id))
+
+            if role_enum == UserRole.MANAGER:
+                self._sync_department_employee_managers(db, dept.id)
+
+            req.status = AccountRequestStatus.APPROVED.value
+            req.reviewed_by_user_id = actor.id
+            req.target_user_id = user.id
+            req.review_note = review_note or "Approved and provisioned by IT"
+            req.reviewed_at = now
+
+            identity_repo.add_audit_log(
+                db,
+                event_type="user.created",
+                status="success",
+                detail=f"IT approved HR onboarding request and created {user.email} ({dept.name} • {user.role})",
+                actor_user_id=actor.id,
+                actor_email=actor.email,
+                target_user_id=user.id,
+                ip_address=ctx.ip_address,
+                user_agent=ctx.user_agent,
+                metadata_json={
+                    "request_id": req.id,
+                    "requested_by_hr": req.requested_by.email,
+                    "department": dept.code,
+                    "role": user.role,
+                    "employment_type": user.employment_type,
+                    "weekly_capacity_hours": user.weekly_capacity_hours,
+                },
+            )
+            db.commit()
+
+        elif req.request_type == AccountRequestType.DEACTIVATION.value:
+            target = identity_repo.get_user_by_id(db, req.target_user_id or "")
+            if target is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target user not found.")
+            if target.id == actor.id:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="An IT reviewer cannot approve deactivation of their own active account.",
+                )
+
+            target.is_active = False
+            revoked_sessions = identity_repo.revoke_all_user_tokens(db, target.id)
+            for elev in target.pm_elevations:
                 if elev.is_active:
                     elev.is_active = False
-                    elev.revoked_at = _utcnow()
+                    elev.revoked_at = now
                     elev.revoked_by_user_id = actor.id
-            if user.role == UserRole.MANAGER.value:
+            if target.role == UserRole.MANAGER.value:
                 db.flush()
-                self._sync_department_employee_managers(db, user.department_id)
+                self._sync_department_employee_managers(db, target.department_id)
+
+            req.status = AccountRequestStatus.APPROVED.value
+            req.reviewed_by_user_id = actor.id
+            req.review_note = review_note or "Approved and deactivated by IT"
+            req.reviewed_at = now
 
             identity_repo.add_audit_log(
                 db,
                 event_type="user.deactivated",
                 status="success",
-                detail=f"Deactivated {user.email}: {payload.reason}",
+                detail=f"IT approved HR deactivation request for {target.email}: {req.reason}",
                 actor_user_id=actor.id,
                 actor_email=actor.email,
-                target_user_id=user.id,
+                target_user_id=target.id,
                 ip_address=ctx.ip_address,
                 user_agent=ctx.user_agent,
-                metadata_json={"reason": payload.reason, "revoked_sessions": revoked_sessions},
+                metadata_json={
+                    "request_id": req.id,
+                    "requested_by_hr": req.requested_by.email,
+                    "reason": req.reason,
+                    "revoked_sessions": revoked_sessions,
+                },
             )
             db.commit()
             event_bus.publish(
                 DomainEvent(
                     name="identity.user_deactivated",
-                    payload={"user_id": user.id, "department_code": user.department.code},
+                    payload={"user_id": target.id, "department_code": target.department.code},
                 )
             )
-        elif payload.action == "activate":
-            if user.role == UserRole.MANAGER.value:
+
+        elif req.request_type == AccountRequestType.REACTIVATION.value:
+            target = identity_repo.get_user_by_id(db, req.target_user_id or "")
+            if target is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target user not found.")
+
+            if target.role == UserRole.MANAGER.value:
                 self._validate_hierarchy_rules(
-                    db, user.department, UserRole.MANAGER, exclude_user_id=user.id
+                    db, target.department, UserRole.MANAGER, exclude_user_id=target.id
                 )
-            user.is_active = True
-            user.failed_login_attempts = 0
-            user.locked_until = None
+            target.is_active = True
+            target.failed_login_attempts = 0
+            target.locked_until = None
             db.flush()
-            if user.role == UserRole.MANAGER.value:
-                self._sync_department_employee_managers(db, user.department_id)
-            elif user.role == UserRole.EMPLOYEE.value:
-                mgr = identity_repo.get_department_manager(db, user.department_id)
-                user.manager_id = mgr.id if mgr else None
+            if target.role == UserRole.MANAGER.value:
+                self._sync_department_employee_managers(db, target.department_id)
+            elif target.role == UserRole.EMPLOYEE.value:
+                mgr = identity_repo.get_department_manager(db, target.department_id)
+                target.manager_id = mgr.id if mgr else None
+
+            req.status = AccountRequestStatus.APPROVED.value
+            req.reviewed_by_user_id = actor.id
+            req.review_note = review_note or "Approved and reactivated by IT"
+            req.reviewed_at = now
 
             identity_repo.add_audit_log(
                 db,
                 event_type="user.activated",
                 status="success",
-                detail=f"Reactivated {user.email}: {payload.reason}",
+                detail=f"IT approved HR reactivation request for {target.email}: {req.reason}",
                 actor_user_id=actor.id,
                 actor_email=actor.email,
-                target_user_id=user.id,
+                target_user_id=target.id,
                 ip_address=ctx.ip_address,
                 user_agent=ctx.user_agent,
-                metadata_json={"reason": payload.reason},
-            )
-            db.commit()
-        elif payload.action == "unlock":
-            user.failed_login_attempts = 0
-            user.locked_until = None
-            identity_repo.add_audit_log(
-                db,
-                event_type="user.unlocked",
-                status="success",
-                detail=f"IT unlocked {user.email}: {payload.reason}",
-                actor_user_id=actor.id,
-                actor_email=actor.email,
-                target_user_id=user.id,
-                ip_address=ctx.ip_address,
-                user_agent=ctx.user_agent,
-                metadata_json={"reason": payload.reason},
+                metadata_json={
+                    "request_id": req.id,
+                    "requested_by_hr": req.requested_by.email,
+                    "reason": req.reason,
+                },
             )
             db.commit()
 
-        refreshed = identity_repo.get_user_by_id(db, user.id)
-        assert refreshed is not None
-        return self.serialize_user(refreshed)
+        loaded = identity_repo.get_account_request(db, req.id)
+        assert loaded is not None
+        return self.serialize_account_request(loaded)
 
     def reset_user_password(
         self,

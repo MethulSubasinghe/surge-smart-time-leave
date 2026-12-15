@@ -100,6 +100,9 @@ export const AuditLogPage: React.FC = () => {
           <option value="user.created">user.created</option>
           <option value="user.deactivated">user.deactivated</option>
           <option value="user.password_reset">user.password_reset</option>
+          <option value="account_request.onboarding_submitted">account_request.onboarding_submitted</option>
+          <option value="account_request.deactivation_submitted">account_request.deactivation_submitted</option>
+          <option value="account_request.rejected">account_request.rejected</option>
         </select>
 
         <select

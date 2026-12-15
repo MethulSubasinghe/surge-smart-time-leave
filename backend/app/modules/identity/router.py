@@ -9,14 +9,18 @@ from app.core.security import decode_access_token
 from app.modules.identity.models import User
 from app.modules.identity.repository import identity_repo
 from app.modules.identity.schemas import (
+    AccountRequestOut,
+    AccountRequestReview,
     AuditLogOut,
     ChangePasswordRequest,
     DemoAccountOut,
     DemoLoginRequest,
     DepartmentHierarchyOut,
     DepartmentSummaryOut,
+    LifecycleRequestCreate,
     LoginRequest,
     LogoutRequest,
+    OnboardingRequestCreate,
     PmElevationCreate,
     PmElevationOut,
     PrivacySettingsOut,
@@ -334,6 +338,71 @@ def revoke_user_sessions(
     ctx: RequestContext = Depends(get_request_context),
 ):
     return identity_service.revoke_user_sessions_by_it(db, actor, user_id, ctx)
+
+
+# ---------- HR -> IT Dual-Control Account Request Endpoints ----------
+
+
+@router.get("/api/account-requests", response_model=list[AccountRequestOut])
+def list_account_requests(
+    status_filter: str | None = Query(default=None, alias="status"),
+    request_type: str | None = Query(default=None),
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return identity_service.list_account_requests(
+        db, actor, ctx, status_filter=status_filter, request_type=request_type
+    )
+
+
+@router.post(
+    "/api/account-requests/onboarding",
+    response_model=AccountRequestOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def submit_onboarding_request(
+    payload: OnboardingRequestCreate,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return identity_service.submit_onboarding_request(db, actor, payload, ctx)
+
+
+@router.post(
+    "/api/account-requests/lifecycle",
+    response_model=AccountRequestOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def submit_lifecycle_request(
+    payload: LifecycleRequestCreate,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return identity_service.submit_lifecycle_request(db, actor, payload, ctx)
+
+
+@router.delete("/api/account-requests/{request_id}", response_model=AccountRequestOut)
+def cancel_account_request(
+    request_id: str,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return identity_service.cancel_account_request(db, actor, request_id, ctx)
+
+
+@router.post("/api/account-requests/{request_id}/review", response_model=AccountRequestOut)
+def review_account_request(
+    request_id: str,
+    payload: AccountRequestReview,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return identity_service.review_account_request(db, actor, request_id, payload, ctx)
 
 
 # ---------- Project Manager Elevation Endpoints ----------

@@ -94,83 +94,153 @@ def test_surge_seven_departments_and_hierarchy_invariants(test_env):
     assert by_code["leadership"]["has_manager"] is False
     assert by_code["leadership"]["manager_id"] is None
 
-    # Leadership rejects manager or employee roles
+    # Direct POST /api/users is blocked for BOTH HR and IT (dual-control required)
+    it = _login(client, "it.manager@surge.global")
+    it_headers = _auth_header(it["access_token"])
+    for actor_headers in (headers, it_headers):
+        direct_create = client.post(
+            "/api/users",
+            headers=actor_headers,
+            json={
+                "email": "bypass.attempt@surge.global",
+                "full_name": "Bypass Attempt",
+                "password": "Password123",
+                "role": "employee",
+                "department_code": "design",
+                "job_title": "Designer",
+            },
+        )
+        assert direct_create.status_code == 403
+
+    # HR onboarding requests enforce Leadership & single-manager invariants up front
     bad_leadership_emp = client.post(
-        "/api/users",
+        "/api/account-requests/onboarding",
         headers=headers,
         json={
             "email": "invalid.lead@surge.global",
             "full_name": "Invalid Lead",
-            "password": "Password123",
             "role": "employee",
             "department_code": "leadership",
             "job_title": "Assistant",
+            "reason": "Testing invariant",
         },
     )
     assert bad_leadership_emp.status_code == 400
 
     # Non-leadership department rejects duplicate active manager
     dup_mgr = client.post(
-        "/api/users",
+        "/api/account-requests/onboarding",
         headers=headers,
         json={
             "email": "second.design.mgr@surge.global",
             "full_name": "Second Design Mgr",
-            "password": "Password123",
             "role": "manager",
             "department_code": "design",
             "job_title": "Co-Manager",
+            "reason": "Testing duplicate manager",
         },
     )
     assert dup_mgr.status_code == 409
 
 
-def test_employment_types_contracted_hours_and_hr_customization(test_env):
+def test_hr_to_it_dual_control_onboarding_and_contract_defaults(test_env):
     client, _ = test_env
     hr = _login(client, "hr.manager@surge.global")
-    headers = _auth_header(hr["access_token"])
+    it = _login(client, "it.manager@surge.global")
+    hr_headers = _auth_header(hr["access_token"])
+    it_headers = _auth_header(it["access_token"])
 
-    # Create a part-time employee without explicit hours -> defaults to 20h/wk
-    pt_resp = client.post(
-        "/api/users",
-        headers=headers,
+    # IT CANNOT submit an onboarding request on its own
+    it_onboard = client.post(
+        "/api/account-requests/onboarding",
+        headers=it_headers,
+        json={
+            "email": "shadow.it@surge.global",
+            "full_name": "Shadow Account",
+            "role": "employee",
+            "department_code": "it",
+            "job_title": "Admin",
+            "reason": "IT trying to self-create",
+        },
+    )
+    assert it_onboard.status_code == 403
+
+    # HR submits part-time onboarding request without explicit hours -> defaults to 20h/wk
+    pt_req_resp = client.post(
+        "/api/account-requests/onboarding",
+        headers=hr_headers,
         json={
             "email": "parttime.mkt@surge.global",
             "full_name": "Tariq Fernando",
-            "password": "Password123",
             "role": "employee",
             "department_code": "marketing",
             "job_title": "Content Specialist",
             "employment_type": "part_time",
+            "reason": "Approved Marketing Q1 hire",
         },
     )
-    assert pt_resp.status_code == 201, pt_resp.text
-    pt = pt_resp.json()
-    assert pt["weekly_capacity_hours"] == 20.0
-    assert pt["paid_leave_eligible"] is True
-    assert pt["manager_name"] == "Kavya Silva"  # auto-linked to Marketing Manager
+    assert pt_req_resp.status_code == 201, pt_req_resp.text
+    pt_req = pt_req_resp.json()
+    assert pt_req["status"] == "pending"
+    assert pt_req["payload_json"]["weekly_capacity_hours"] == 20.0
+    assert pt_req["payload_json"]["paid_leave_eligible"] is True
 
-    # Create a consultant -> defaults to 40h/wk and paid_leave_eligible=False
-    cons_resp = client.post(
-        "/api/users",
-        headers=headers,
+    # HR CANNOT approve its own onboarding request
+    hr_self_approve = client.post(
+        f"/api/account-requests/{pt_req['id']}/review",
+        headers=hr_headers,
+        json={"decision": "approve", "initial_password": "Password123"},
+    )
+    assert hr_self_approve.status_code == 403
+
+    # IT approves & sets initial credentials -> account created strictly from HR details
+    it_approve = client.post(
+        f"/api/account-requests/{pt_req['id']}/review",
+        headers=it_headers,
+        json={
+            "decision": "approve",
+            "initial_password": "Password123",
+            "review_note": "Provisioned SSO & email",
+        },
+    )
+    assert it_approve.status_code == 200, it_approve.text
+    approved = it_approve.json()
+    assert approved["status"] == "approved"
+    assert approved["target_user_id"] is not None
+
+    # New employee can immediately sign in and is linked to Marketing Manager (Kavya Silva)
+    tariq_login = _login(client, "parttime.mkt@surge.global", "Password123")
+    assert tariq_login["user"]["weekly_capacity_hours"] == 20.0
+    assert tariq_login["user"]["paid_leave_eligible"] is True
+    assert tariq_login["user"]["manager_name"] == "Kavya Silva"
+
+    # Consultant onboarding with custom 24h cap & fixed end date
+    cons_req = client.post(
+        "/api/account-requests/onboarding",
+        headers=hr_headers,
         json={
             "email": "consultant.tech@surge.global",
             "full_name": "Sora Takahashi",
-            "password": "Password123",
             "role": "employee",
             "department_code": "technology",
             "job_title": "Cloud Advisor",
             "employment_type": "consultant",
             "weekly_capacity_hours": 24.0,
             "contract_end_date": "2027-06-30",
+            "reason": "Cloud architecture consulting engagement",
         },
     )
-    assert cons_resp.status_code == 201
-    cons = cons_resp.json()
-    assert cons["weekly_capacity_hours"] == 24.0
-    assert cons["paid_leave_eligible"] is False
-    assert cons["contract_end_date"] == "2027-06-30"
+    assert cons_req.status_code == 201
+    cons_approve = client.post(
+        f"/api/account-requests/{cons_req.json()['id']}/review",
+        headers=it_headers,
+        json={"decision": "approve", "initial_password": "Password123"},
+    )
+    assert cons_approve.status_code == 200
+    sora = _login(client, "consultant.tech@surge.global", "Password123")["user"]
+    assert sora["weekly_capacity_hours"] == 24.0
+    assert sora["paid_leave_eligible"] is False
+    assert sora["contract_end_date"] == "2027-06-30"
 
 
 def test_jwt_refresh_rotation_replay_detection_and_logout(test_env):
@@ -262,14 +332,44 @@ def test_lockout_it_unlock_password_reset_and_deactivation_kills_sessions(test_e
     rohan_access = rohan_session["access_token"]
     rohan_refresh = rohan_session["refresh_token"]
 
-    # Deactivating Rohan immediately blocks BOTH access token and refresh token
-    deact = client.patch(
-        f"/api/users/{rohan_id}/status",
-        headers=it_headers,
-        json={"action": "deactivate", "reason": "Offboarding completed"},
+    # Neither HR nor IT can directly deactivate an account without the request workflow
+    for actor_hdrs in (_auth_header(hr["access_token"]), it_headers):
+        direct_deact = client.patch(
+            f"/api/users/{rohan_id}/status",
+            headers=actor_hdrs,
+            json={"action": "deactivate", "reason": "Trying direct bypass"},
+        )
+        assert direct_deact.status_code == 403
+
+    # IT cannot submit a deactivation request (HR is source of truth)
+    assert (
+        client.post(
+            "/api/account-requests/lifecycle",
+            headers=it_headers,
+            json={"target_user_id": rohan_id, "request_type": "deactivation", "reason": "IT attempt"},
+        ).status_code
+        == 403
     )
-    assert deact.status_code == 200
-    assert deact.json()["is_active"] is False
+
+    # HR submits deactivation request -> IT approves -> kills BOTH access & refresh tokens immediately
+    deact_req = client.post(
+        "/api/account-requests/lifecycle",
+        headers=_auth_header(hr["access_token"]),
+        json={
+            "target_user_id": rohan_id,
+            "request_type": "deactivation",
+            "reason": "Offboarding completed",
+        },
+    )
+    assert deact_req.status_code == 201, deact_req.text
+
+    deact_approve = client.post(
+        f"/api/account-requests/{deact_req.json()['id']}/review",
+        headers=it_headers,
+        json={"decision": "approve", "review_note": "Revoked access and disabled SSO"},
+    )
+    assert deact_approve.status_code == 200
+    assert deact_approve.json()["status"] == "approved"
 
     assert client.get("/api/auth/me", headers=_auth_header(rohan_access)).status_code == 401
     assert client.post("/api/auth/refresh", json={"refresh_token": rohan_refresh}).status_code == 401

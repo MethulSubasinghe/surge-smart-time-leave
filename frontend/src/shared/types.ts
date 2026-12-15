@@ -42,6 +42,8 @@ export interface PmElevation {
 export interface UserCapabilities {
   can_manage_users: boolean;
   can_edit_users: boolean;
+  can_submit_account_requests: boolean;
+  can_review_account_requests: boolean;
   can_run_security_ops: boolean;
   can_view_audit_logs: boolean;
   can_view_full_directory: boolean;
@@ -121,6 +123,28 @@ export interface DepartmentSummary {
   active_employee_count: number;
   active_pm_count: number;
   total_contracted_hours: number;
+}
+
+export type AccountRequestType = "onboarding" | "deactivation" | "reactivation";
+export type AccountRequestStatus = "pending" | "approved" | "rejected" | "cancelled";
+
+export interface AccountRequest {
+  id: string;
+  request_type: AccountRequestType;
+  status: AccountRequestStatus;
+  requested_by_user_id: string;
+  requested_by_name: string;
+  requested_by_email: string;
+  reviewed_by_user_id?: string | null;
+  reviewed_by_name?: string | null;
+  target_user_id?: string | null;
+  target_user_name?: string | null;
+  target_user_email?: string | null;
+  payload_json: Record<string, unknown>;
+  reason: string;
+  review_note: string;
+  created_at: string;
+  reviewed_at?: string | null;
 }
 
 export interface AuditLogEntry {

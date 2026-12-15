@@ -3,7 +3,14 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
-from app.modules.identity.models import DepartmentCode, DepartmentKind, EmploymentType, UserRole
+from app.modules.identity.models import (
+    AccountRequestStatus,
+    AccountRequestType,
+    DepartmentCode,
+    DepartmentKind,
+    EmploymentType,
+    UserRole,
+)
 
 
 class PrivacySettingsOut(BaseModel):
@@ -52,6 +59,8 @@ class PmElevationCreate(BaseModel):
 class UserCapabilities(BaseModel):
     can_manage_users: bool
     can_edit_users: bool
+    can_submit_account_requests: bool
+    can_review_account_requests: bool
     can_run_security_ops: bool
     can_view_audit_logs: bool
     can_view_full_directory: bool
@@ -196,6 +205,51 @@ class DepartmentHierarchyOut(BaseModel):
     manager: UserOut | None = None
     members: list[UserOut] = Field(default_factory=list)
     active_pm_elevations: list[PmElevationOut] = Field(default_factory=list)
+
+
+class OnboardingRequestCreate(BaseModel):
+    email: EmailStr
+    full_name: str = Field(..., min_length=2, max_length=160)
+    role: UserRole
+    department_code: DepartmentCode
+    job_title: str = Field(default="", max_length=120)
+    employment_type: EmploymentType = EmploymentType.FULL_TIME
+    weekly_capacity_hours: float | None = Field(default=None, gt=0, le=80)
+    paid_leave_eligible: bool | None = None
+    contract_start_date: date | None = None
+    contract_end_date: date | None = None
+    reason: str = Field(..., min_length=3, max_length=255)
+
+
+class LifecycleRequestCreate(BaseModel):
+    target_user_id: str
+    request_type: AccountRequestType
+    reason: str = Field(..., min_length=3, max_length=255)
+
+
+class AccountRequestReview(BaseModel):
+    decision: str = Field(..., pattern="^(approve|reject)$")
+    initial_password: str | None = Field(default=None, min_length=8, max_length=128)
+    review_note: str = Field(default="", max_length=255)
+
+
+class AccountRequestOut(BaseModel):
+    id: str
+    request_type: AccountRequestType
+    status: AccountRequestStatus
+    requested_by_user_id: str
+    requested_by_name: str
+    requested_by_email: str
+    reviewed_by_user_id: str | None = None
+    reviewed_by_name: str | None = None
+    target_user_id: str | None = None
+    target_user_name: str | None = None
+    target_user_email: str | None = None
+    payload_json: dict[str, Any] = Field(default_factory=dict)
+    reason: str
+    review_note: str
+    created_at: datetime
+    reviewed_at: datetime | None = None
 
 
 class AuditLogOut(BaseModel):

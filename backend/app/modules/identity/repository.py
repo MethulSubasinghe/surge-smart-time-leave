@@ -4,6 +4,8 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.modules.identity.models import (
+    AccountRequest,
+    AccountRequestStatus,
     Department,
     PmElevation,
     RefreshToken,
@@ -249,6 +251,60 @@ class IdentityRepository:
         if actor_email:
             stmt = stmt.where(func.lower(SecurityAuditLog.actor_email).like(f"%{actor_email.strip().lower()}%"))
         return list(db.scalars(stmt).all())
+
+    def list_account_requests(
+        self,
+        db: Session,
+        *,
+        status_filter: str | None = None,
+        request_type: str | None = None,
+    ) -> list[AccountRequest]:
+        stmt = (
+            select(AccountRequest)
+            .options(
+                joinedload(AccountRequest.requested_by),
+                joinedload(AccountRequest.reviewed_by),
+                joinedload(AccountRequest.target_user),
+            )
+            .order_by(AccountRequest.created_at.desc())
+        )
+        if status_filter:
+            stmt = stmt.where(AccountRequest.status == status_filter)
+        if request_type:
+            stmt = stmt.where(AccountRequest.request_type == request_type)
+        return list(db.execute(stmt).unique().scalars().all())
+
+    def get_account_request(self, db: Session, request_id: str) -> AccountRequest | None:
+        stmt = (
+            select(AccountRequest)
+            .options(
+                joinedload(AccountRequest.requested_by),
+                joinedload(AccountRequest.reviewed_by),
+                joinedload(AccountRequest.target_user),
+            )
+            .where(AccountRequest.id == request_id)
+        )
+        return db.execute(stmt).unique().scalar_one_or_none()
+
+    def find_pending_onboarding_by_email(self, db: Session, email: str) -> AccountRequest | None:
+        normalized = email.strip().lower()
+        pending = self.list_account_requests(
+            db, status_filter=AccountRequestStatus.PENDING.value, request_type="onboarding"
+        )
+        for req in pending:
+            if str(req.payload_json.get("email", "")).strip().lower() == normalized:
+                return req
+        return None
+
+    def find_pending_lifecycle_for_user(
+        self, db: Session, target_user_id: str, request_type: str
+    ) -> AccountRequest | None:
+        stmt = select(AccountRequest).where(
+            AccountRequest.target_user_id == target_user_id,
+            AccountRequest.request_type == request_type,
+            AccountRequest.status == AccountRequestStatus.PENDING.value,
+        )
+        return db.scalar(stmt)
 
 
 identity_repo = IdentityRepository()
