@@ -304,8 +304,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
             </div>
           )}
 
-          {/* Upcoming Module: Estimated vs Actual Effort (Part 4 — PM & Manager) */}
-          {(caps.is_project_manager || user.role === "manager") && (
+          {/* Upcoming Module: Estimated vs Actual Effort (Part 4 — Sector Managers & Elevated PMs ONLY) */}
+          {(caps.is_project_manager || caps.can_grant_pm_elevation) && (
             <div className="bg-white/70 rounded-2xl border border-dashed border-neutral-300 p-6">
               <div className="flex items-center justify-between mb-4">
                 <div className="w-10 h-10 rounded-xl bg-neutral-100 text-neutral-500 flex items-center justify-center">

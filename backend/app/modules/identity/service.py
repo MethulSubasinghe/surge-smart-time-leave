@@ -95,6 +95,12 @@ class IdentityService:
     def is_department_manager(self, user: User) -> bool:
         return user.role == UserRole.MANAGER.value
 
+    def is_sector_manager(self, user: User) -> bool:
+        return (
+            user.role == UserRole.MANAGER.value
+            and user.department.kind == DepartmentKind.SECTOR.value
+        )
+
     def has_active_pm_elevation(self, user: User) -> bool:
         return any(e.is_active for e in user.pm_elevations)
 
@@ -103,6 +109,7 @@ class IdentityService:
         hr = self.is_hr(user)
         leadership = self.is_leadership(user)
         mgr = self.is_department_manager(user)
+        sector_mgr = self.is_sector_manager(user)
         is_pm = self.has_active_pm_elevation(user)
         return UserCapabilities(
             can_manage_users=it or hr,
@@ -112,7 +119,7 @@ class IdentityService:
             can_run_security_ops=it,
             can_view_audit_logs=it or hr or leadership,
             can_view_full_directory=it or hr or leadership,
-            can_grant_pm_elevation=mgr,
+            can_grant_pm_elevation=sector_mgr,
             can_export_payroll=hr,
             # Strictly scoped capacity visibility: ONLY Department Managers (non-HR) and active PMs
             can_view_team_capacity=(mgr and not hr) or is_pm,
@@ -1493,12 +1500,12 @@ class IdentityService:
     def grant_pm_elevation(
         self, db: Session, actor: User, payload: PmElevationCreate, ctx: RequestContext
     ) -> PmElevationOut:
-        if not self.is_department_manager(actor):
+        if not self.is_sector_manager(actor):
             self._deny(
                 db,
                 actor,
                 ctx,
-                "Only a Department Manager may grant Project Manager elevation.",
+                "Only Sector Managers (Design, Marketing, Technology, Robotics) may grant Project Manager elevation.",
                 target_user_id=payload.user_id,
             )
 
@@ -1586,12 +1593,12 @@ class IdentityService:
     def revoke_pm_elevation(
         self, db: Session, actor: User, elevation_id: str, ctx: RequestContext
     ) -> PmElevationOut:
-        if not self.is_department_manager(actor):
+        if not self.is_sector_manager(actor):
             self._deny(
                 db,
                 actor,
                 ctx,
-                "Only a Department Manager may revoke Project Manager elevation.",
+                "Only Sector Managers (Design, Marketing, Technology, Robotics) may revoke Project Manager elevation.",
             )
 
         elevation = identity_repo.get_pm_elevation(db, elevation_id)

@@ -407,15 +407,35 @@ def test_manager_scoped_pm_elevation_and_cross_department_isolation(test_env):
     )
     assert cross_elev.status_code == 403
 
-    # HR manager CANNOT elevate Technology employee -> 403
+    # HR manager & IT manager CANNOT grant PM elevations (internal depts have no delivery projects)
+    it_mgr = _login(client, "it.manager@surge.global")
+    it_headers = _auth_header(it_mgr["access_token"])
+    assert it_mgr["user"]["capabilities"]["can_grant_pm_elevation"] is False
+    assert hr_mgr["user"]["capabilities"]["can_grant_pm_elevation"] is False
+
+    it_staff = client.get("/api/users?department_code=it&role=employee", headers=it_headers).json()
+    hr_staff = client.get("/api/users?department_code=hr&role=employee", headers=hr_headers).json()
+
+    assert (
+        client.post(
+            "/api/pm-elevations",
+            headers=it_headers,
+            json={
+                "user_id": it_staff[0]["id"],
+                "project_scope_code": "SRG-IT",
+                "project_scope_name": "Internal IT Attempt",
+            },
+        ).status_code
+        == 403
+    )
     assert (
         client.post(
             "/api/pm-elevations",
             headers=hr_headers,
             json={
-                "user_id": daniel["id"],
+                "user_id": hr_staff[0]["id"],
                 "project_scope_code": "SRG-HR",
-                "project_scope_name": "HR Attempt",
+                "project_scope_name": "Internal HR Attempt",
             },
         ).status_code
         == 403
