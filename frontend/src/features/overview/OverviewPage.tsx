@@ -1,7 +1,5 @@
 import React, { useEffect, useState } from "react";
 import {
-  ArrowUpRight,
-  Award,
   Briefcase,
   Building2,
   Clock,
@@ -11,7 +9,7 @@ import {
 } from "lucide-react";
 import { apiRequest } from "../../shared/api/client";
 import type { NavTab } from "../../shared/components/Layout";
-import { EMPLOYMENT_DEFAULTS, type DepartmentSummary } from "../../shared/types";
+import { EMPLOYMENT_DEFAULTS, ROLE_LABELS, type DepartmentSummary } from "../../shared/types";
 import { useAuth } from "../auth/AuthContext";
 
 interface OverviewPageProps {
@@ -48,14 +46,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
               </span>
               <span className="text-neutral-300">&bull;</span>
               <span className="text-xs font-semibold uppercase tracking-wider text-neutral-500">
-                {user.role}
+                {ROLE_LABELS[user.role]}
               </span>
-              {caps.is_project_manager && (
-                <span className="inline-flex items-center gap-1 rounded-full bg-[#E91D27]/10 text-[#E91D27] text-[11px] font-bold px-2.5 py-0.5">
-                  <Award className="w-3 h-3" />
-                  Elevated Project Manager
-                </span>
-              )}
             </div>
             <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-[#171717]">
               Welcome back, {user.full_name}
@@ -90,45 +82,6 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
           </div>
         </div>
       </div>
-
-      {/* Active PM Scope Callout (if employee holds active PM elevation) */}
-      {user.active_pm_elevations.length > 0 && (
-        <div className="rounded-2xl bg-[#171717] text-white p-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-          <div className="flex items-start gap-3.5">
-            <div className="w-10 h-10 rounded-xl bg-[#E91D27] flex items-center justify-center shrink-0">
-              <Award className="w-5 h-5 text-white" />
-            </div>
-            <div>
-              <h2 className="font-display text-base font-bold">
-                Active Project Manager Elevation
-              </h2>
-              <p className="text-xs text-white/70 mt-0.5">
-                Granted by your Department Manager ({user.manager_name}). You retain your reporting
-                line while holding elevated project controls for:
-              </p>
-              <div className="flex flex-wrap gap-2 mt-3">
-                {user.active_pm_elevations.map((el) => (
-                  <span
-                    key={el.id}
-                    className="inline-flex items-center gap-1.5 rounded-full bg-white/10 border border-white/15 px-3 py-1 text-xs font-semibold"
-                  >
-                    <span className="text-[#E91D27]">{el.project_scope_code}</span>
-                    <span>{el.project_scope_name}</span>
-                  </span>
-                ))}
-              </div>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => onNavigate("pm_elevations")}
-            className="shrink-0 inline-flex items-center gap-1.5 rounded-full bg-white text-[#171717] hover:bg-[#E91D27] hover:text-white text-xs font-bold px-4 py-2 transition cursor-pointer"
-          >
-            View PM Scopes
-            <ArrowUpRight className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      )}
 
       {/* Active Part 1 Portals & Modular Monolith Roadmap */}
       <div>
@@ -166,32 +119,6 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
                   : caps.can_edit_users
                   ? "Edit employee details & contracts (source of truth) and send onboarding/termination requests to IT for execution."
                   : "Review your department team, contracted weekly hours, and reporting lines."}
-              </p>
-            </button>
-          )}
-
-          {/* Active: PM Elevations (Sector Managers & Elevated PMs only) */}
-          {(caps.can_grant_pm_elevation || caps.is_project_manager) && (
-            <button
-              type="button"
-              onClick={() => onNavigate("pm_elevations")}
-              className="text-left bg-white rounded-2xl border border-neutral-200/90 hover:border-[#171717] p-6 transition group cursor-pointer"
-            >
-              <div className="flex items-center justify-between mb-4">
-                <div className="w-10 h-10 rounded-xl bg-[#171717] text-white flex items-center justify-center group-hover:bg-[#E91D27] transition-colors">
-                  <Award className="w-5 h-5" />
-                </div>
-                <span className="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700">
-                  Live • Part 1
-                </span>
-              </div>
-              <h3 className="font-display text-base font-bold text-[#171717]">
-                Project Manager Elevations
-              </h3>
-              <p className="text-xs text-neutral-500 mt-1.5 leading-relaxed">
-                {caps.can_grant_pm_elevation
-                  ? `Elevate or revoke employees inside ${user.department_name} for project-scoped PM controls.`
-                  : "Inspect active manager-granted Project Manager elevations across departments."}
               </p>
             </button>
           )}
@@ -332,7 +259,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
                   </span>
                   {dept.active_pm_count > 0 && (
                     <span className="font-semibold text-[#E91D27] tabular-nums">
-                      {dept.active_pm_count} Active PM
+                      {dept.active_pm_count} PM(s)
                     </span>
                   )}
                 </div>

@@ -95,8 +95,6 @@ export const AuditLogPage: React.FC = () => {
           <option value="auth.account_locked">auth.account_locked</option>
           <option value="auth.token_reuse_detected">auth.token_reuse_detected</option>
           <option value="rbac.denied">rbac.denied</option>
-          <option value="pm_elevation.granted">pm_elevation.granted</option>
-          <option value="pm_elevation.revoked">pm_elevation.revoked</option>
           <option value="user.created">user.created</option>
           <option value="user.deactivated">user.deactivated</option>
           <option value="user.password_reset">user.password_reset</option>

@@ -15,9 +15,9 @@ backend/app/
 ```
 
 ## Surge Organizational Model
-- **4 Client-Facing Sectors**: `Design`, `Marketing`, `Technology`, `Robotics` (each has 1 Department Manager + Employees).
+- **4 Client-Facing Sectors**: `Design`, `Marketing`, `Technology`, `Robotics` (each has 1 Department Manager, standalone `project_manager` roles, and `employee`s).
 - **3 Internal Departments**: `HR`, `IT` (each has 1 Department Manager + Employees), and `Leadership` (executive level — no separate manager or standard employees).
-- **Project Manager Elevation**: Department Managers grant/revoke project-scoped PM elevation to employees *within their own department*; elevated PMs retain their reporting line to their Department Manager while receiving scoped project controls.
+- **Project Manager (`project_manager`)**: Standalone role within the 4 client sectors, provisioned via HR → IT onboarding and reporting directly to their Sector Manager.
 - **Employment Types (Contracted Capacity Baseline)**: `full_time` (40h/wk), `part_time` (20h/wk), `intern` (30h/wk, fixed-term), `consultant` (40h/wk, fixed-term).
 
 ## Quick Start
@@ -53,9 +53,9 @@ npm run build
 ## Demo Accounts (Password: `SurgeGlobal2026!`, requires `ENABLE_DEMO_LOGIN=true`)
 - **IT Manager**: `it.manager@surge.global` (Security ops, user provisioning, unlocks, password resets, Audit Logs)
 - **HR Manager**: `hr.manager@surge.global` (People lifecycle, onboarding/offboarding, employment contracts, Audit Logs)
-- **Technology Manager**: `tech.manager@surge.global` (Department roster + grant/revoke PM elevation for Technology employees)
-- **Design Manager**: `design.manager@surge.global` (Department roster + grant/revoke PM elevation for Design employees)
-- **Technology Employee (Elevated PM)**: `alex.rivera@surge.global` (Reports to Technology Manager, holds active PM elevation)
+- **Technology Manager**: `tech.manager@surge.global` (Department roster & sector oversight)
+- **Design Manager**: `design.manager@surge.global` (Department roster & sector isolation)
+- **Technology Project Manager**: `alex.rivera@surge.global` (Standalone `project_manager` role reporting to Technology Manager)
 - **Technology Employee (Intern)**: `maya.fernando@surge.global` (30h/wk contracted intern)
 - **Design Employee (Part-Time)**: `liam.perera@surge.global` (20h/wk contracted part-time)
 - **Robotics Employee (Consultant)**: `devon.silva@surge.global` (40h/wk fixed-term consultant)

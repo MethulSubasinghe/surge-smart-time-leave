@@ -32,30 +32,6 @@ class PrivacySettingsUpdate(BaseModel):
     share_activity_titles_with_manager: bool | None = None
 
 
-class PmElevationOut(BaseModel):
-    id: str
-    user_id: str
-    user_name: str
-    user_email: str
-    department_code: str
-    department_name: str
-    granted_by_manager_id: str
-    granted_by_manager_name: str
-    project_scope_code: str
-    project_scope_name: str
-    project_id: str | None = None
-    is_active: bool
-    granted_at: datetime
-    revoked_at: datetime | None = None
-
-
-class PmElevationCreate(BaseModel):
-    user_id: str
-    project_scope_code: str = Field(..., min_length=2, max_length=40)
-    project_scope_name: str = Field(..., min_length=2, max_length=160)
-    project_id: str | None = None
-
-
 class UserCapabilities(BaseModel):
     can_manage_users: bool
     can_edit_users: bool
@@ -64,7 +40,6 @@ class UserCapabilities(BaseModel):
     can_run_security_ops: bool
     can_view_audit_logs: bool
     can_view_full_directory: bool
-    can_grant_pm_elevation: bool
     can_export_payroll: bool
     is_project_manager: bool
 
@@ -91,7 +66,6 @@ class UserOut(BaseModel):
     failed_login_attempts: int
     last_login_at: datetime | None = None
     created_at: datetime
-    active_pm_elevations: list[PmElevationOut] = Field(default_factory=list)
     privacy: PrivacySettingsOut | None = None
     capabilities: UserCapabilities | None = None
 
@@ -203,7 +177,6 @@ class DepartmentHierarchyOut(BaseModel):
     department: DepartmentSummaryOut
     manager: UserOut | None = None
     members: list[UserOut] = Field(default_factory=list)
-    active_pm_elevations: list[PmElevationOut] = Field(default_factory=list)
 
 
 class OnboardingRequestCreate(BaseModel):

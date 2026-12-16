@@ -1,6 +1,5 @@
 import React from "react";
 import {
-  Award,
   LayoutDashboard,
   LogOut,
   ShieldAlert,
@@ -10,7 +9,7 @@ import {
 import { useAuth } from "../../features/auth/AuthContext";
 import { SurgeLogo } from "./SurgeLogo";
 
-export type NavTab = "overview" | "users" | "pm_elevations" | "audit_logs" | "account";
+export type NavTab = "overview" | "users" | "audit_logs" | "account";
 
 interface LayoutProps {
   activeTab: NavTab;
@@ -24,7 +23,6 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
 
   const caps = user.capabilities;
   const canSeeDirectory = caps.can_view_full_directory || user.role === "manager";
-  const canSeePmTab = caps.can_grant_pm_elevation || caps.is_project_manager;
 
   const navItems: { id: NavTab; label: string; icon: React.ReactNode; visible: boolean }[] = [
     {
@@ -38,12 +36,6 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
       label: caps.can_manage_users ? "User Portal" : "Department Roster",
       icon: <Users className="w-4 h-4" />,
       visible: canSeeDirectory,
-    },
-    {
-      id: "pm_elevations",
-      label: "PM Elevations",
-      icon: <Award className="w-4 h-4" />,
-      visible: canSeePmTab,
     },
     {
       id: "audit_logs",
@@ -64,8 +56,8 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
       ? "Leadership"
       : user.role === "manager"
       ? `${user.department_name} Manager`
-      : caps.is_project_manager
-      ? `${user.department_name} • Elevated PM`
+      : user.role === "project_manager"
+      ? `${user.department_name} Project Manager`
       : `${user.department_name} Employee`;
 
   return (

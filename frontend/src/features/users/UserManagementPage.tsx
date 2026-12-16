@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
-  Award,
   Check,
   CheckCircle2,
   ClipboardList,
@@ -25,6 +24,8 @@ import {
 } from "../../shared/components/PasswordPolicyChecklist";
 import {
   EMPLOYMENT_DEFAULTS,
+  ROLE_LABELS,
+  SECTOR_CODES,
   type AccountRequest,
   type DepartmentCode,
   type DepartmentSummary,
@@ -58,6 +59,7 @@ export const UserManagementPage: React.FC = () => {
 
   // Filters
   const [deptFilter, setDeptFilter] = useState<string>("");
+  const [roleFilter, setRoleFilter] = useState<string>("");
   const [employmentFilter, setEmploymentFilter] = useState<string>("");
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
@@ -119,6 +121,7 @@ export const UserManagementPage: React.FC = () => {
     try {
       const params = new URLSearchParams();
       if (deptFilter) params.set("department_code", deptFilter);
+      if (roleFilter) params.set("role", roleFilter);
       if (employmentFilter) params.set("employment_type", employmentFilter);
       if (statusFilter === "active") params.set("is_active", "true");
       if (statusFilter === "inactive") params.set("is_active", "false");
@@ -142,7 +145,7 @@ export const UserManagementPage: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [deptFilter, employmentFilter, statusFilter, search, canSeeRequests, requestStatusFilter]);
+  }, [deptFilter, roleFilter, employmentFilter, statusFilter, search, canSeeRequests, requestStatusFilter]);
 
   useEffect(() => {
     void loadDirectory();
@@ -516,6 +519,17 @@ export const UserManagementPage: React.FC = () => {
               />
             </div>
             <select
+              value={roleFilter}
+              onChange={(e) => setRoleFilter(e.target.value)}
+              className="px-3.5 py-2 rounded-xl border border-neutral-200 bg-[#FAFAFB] text-sm focus:outline-none focus:border-[#171717]"
+            >
+              <option value="">All Roles</option>
+              <option value="leadership">Leadership</option>
+              <option value="manager">Manager</option>
+              <option value="project_manager">Project Manager</option>
+              <option value="employee">Employee</option>
+            </select>
+            <select
               value={employmentFilter}
               onChange={(e) => setEmploymentFilter(e.target.value)}
               className="px-3.5 py-2 rounded-xl border border-neutral-200 bg-[#FAFAFB] text-sm focus:outline-none focus:border-[#171717]"
@@ -587,22 +601,13 @@ export const UserManagementPage: React.FC = () => {
                                     ? "bg-[#171717] text-white"
                                     : u.role === "manager"
                                     ? "bg-amber-100 text-amber-900"
+                                    : u.role === "project_manager"
+                                    ? "bg-[#E91D27]/10 text-[#E91D27]"
                                     : "bg-neutral-100 text-neutral-600"
                                 }`}
                               >
-                                {u.role}
+                                {ROLE_LABELS[u.role]}
                               </span>
-                              {u.active_pm_elevations.length > 0 && (
-                                <span
-                                  title={u.active_pm_elevations
-                                    .map((e) => `${e.project_scope_code}: ${e.project_scope_name}`)
-                                    .join(", ")}
-                                  className="inline-flex items-center gap-1 rounded-full bg-[#E91D27]/10 text-[#E91D27] text-[10px] font-bold uppercase tracking-wider px-2 py-0.5"
-                                >
-                                  <Award className="w-2.5 h-2.5" />
-                                  PM
-                                </span>
-                              )}
                             </div>
                           </td>
 
@@ -958,15 +963,17 @@ export const UserManagementPage: React.FC = () => {
                     value={onboardingForm.department_code}
                     onChange={(e) => {
                       const dept = e.target.value as DepartmentCode;
+                      const isSector = SECTOR_CODES.includes(dept);
+                      let nextRole: UserRole = onboardingForm.role;
+                      if (dept === "leadership") {
+                        nextRole = "leadership";
+                      } else if (nextRole === "leadership" || (!isSector && nextRole === "project_manager")) {
+                        nextRole = "employee";
+                      }
                       setOnboardingForm({
                         ...onboardingForm,
                         department_code: dept,
-                        role:
-                          dept === "leadership"
-                            ? "leadership"
-                            : onboardingForm.role === "leadership"
-                            ? "employee"
-                            : onboardingForm.role,
+                        role: nextRole,
                       });
                     }}
                     className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
@@ -993,6 +1000,9 @@ export const UserManagementPage: React.FC = () => {
                     ) : (
                       <>
                         <option value="employee">Employee</option>
+                        {SECTOR_CODES.includes(onboardingForm.department_code) && (
+                          <option value="project_manager">Project Manager</option>
+                        )}
                         <option value="manager">Department Manager</option>
                       </>
                     )}
@@ -1156,15 +1166,17 @@ export const UserManagementPage: React.FC = () => {
                     value={editForm.department_code}
                     onChange={(e) => {
                       const dept = e.target.value as DepartmentCode;
+                      const isSector = SECTOR_CODES.includes(dept);
+                      let nextRole: UserRole = editForm.role;
+                      if (dept === "leadership") {
+                        nextRole = "leadership";
+                      } else if (nextRole === "leadership" || (!isSector && nextRole === "project_manager")) {
+                        nextRole = "employee";
+                      }
                       setEditForm({
                         ...editForm,
                         department_code: dept,
-                        role:
-                          dept === "leadership"
-                            ? "leadership"
-                            : editForm.role === "leadership"
-                            ? "employee"
-                            : editForm.role,
+                        role: nextRole,
                       });
                     }}
                     className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
@@ -1189,6 +1201,9 @@ export const UserManagementPage: React.FC = () => {
                     ) : (
                       <>
                         <option value="employee">Employee</option>
+                        {SECTOR_CODES.includes(editForm.department_code) && (
+                          <option value="project_manager">Project Manager</option>
+                        )}
                         <option value="manager">Department Manager</option>
                       </>
                     )}

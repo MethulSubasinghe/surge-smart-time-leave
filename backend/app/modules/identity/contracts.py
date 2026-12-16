@@ -1,24 +1,16 @@
 """
 Public contract facade for modules/identity.
 
-Downstream modules (integrations, timesheets, capacity, projects, leave, analytics)
+Downstream modules (integrations, timesheets, projects, leave, analytics)
 MUST import only from this module instead of touching identity repositories/tables directly.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
+from app.modules.identity.models import UserRole
 from app.modules.identity.repository import identity_repo
-
-
-@dataclass(frozen=True)
-class PmScopeDTO:
-    elevation_id: str
-    department_code: str
-    project_scope_code: str
-    project_scope_name: str
-    project_id: str | None
 
 
 @dataclass(frozen=True)
@@ -34,11 +26,10 @@ class UserSummaryDTO:
     paid_leave_eligible: bool
     manager_id: str | None
     is_active: bool
-    active_pm_scopes: tuple[PmScopeDTO, ...] = field(default_factory=tuple)
 
     @property
     def is_project_manager(self) -> bool:
-        return len(self.active_pm_scopes) > 0
+        return self.role == UserRole.PROJECT_MANAGER.value
 
 
 @dataclass(frozen=True)
@@ -57,17 +48,6 @@ class IdentityContract:
         user = identity_repo.get_user_by_id(db, user_id)
         if user is None:
             return None
-        active_scopes = tuple(
-            PmScopeDTO(
-                elevation_id=e.id,
-                department_code=e.department.code,
-                project_scope_code=e.project_scope_code,
-                project_scope_name=e.project_scope_name,
-                project_id=e.project_id,
-            )
-            for e in user.pm_elevations
-            if e.is_active
-        )
         return UserSummaryDTO(
             id=user.id,
             email=user.email,
@@ -80,7 +60,6 @@ class IdentityContract:
             paid_leave_eligible=user.paid_leave_eligible,
             manager_id=user.manager_id,
             is_active=user.is_active,
-            active_pm_scopes=active_scopes,
         )
 
     def get_privacy_flags(self, db: Session, user_id: str) -> PrivacyFlagsDTO:

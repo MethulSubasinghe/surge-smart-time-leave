@@ -12,7 +12,6 @@ from app.modules.identity.models import (
     DepartmentKind,
     EMPLOYMENT_CONTRACT_DEFAULTS,
     EmploymentType,
-    PmElevation,
     User,
     UserPrivacySetting,
     UserRole,
@@ -212,13 +211,13 @@ def seed_surge_organization(db: Session) -> None:
         contract_start=date(2023, 8, 1),
     )
 
-    # 4. Sector Employees across all 4 employment types
-    alex = ensure_user(
+    # 4. Sector Project Managers & Employees across all 4 employment types
+    ensure_user(
         email="alex.rivera@surge.global",
         full_name="Alex Rivera",
-        role=UserRole.EMPLOYEE,
+        role=UserRole.PROJECT_MANAGER,
         dept_code=DepartmentCode.TECHNOLOGY,
-        job_title="Senior Software Engineer",
+        job_title="Technical Project Manager",
         employment_type=EmploymentType.FULL_TIME,
         contract_start=date(2024, 1, 8),
         manager=tech_manager,
@@ -255,12 +254,12 @@ def seed_surge_organization(db: Session) -> None:
         contract_start=date(2025, 2, 1),
         manager=design_manager,
     )
-    nina = ensure_user(
+    ensure_user(
         email="nina.kaur@surge.global",
         full_name="Nina Kaur",
-        role=UserRole.EMPLOYEE,
+        role=UserRole.PROJECT_MANAGER,
         dept_code=DepartmentCode.DESIGN,
-        job_title="Brand & Systems Designer",
+        job_title="Design Project Manager",
         employment_type=EmploymentType.FULL_TIME,
         contract_start=date(2024, 3, 1),
         manager=design_manager,
@@ -299,34 +298,7 @@ def seed_surge_organization(db: Session) -> None:
         manager=robotics_manager,
     )
 
-    # 5. Seed Manager-granted PM elevations (employees retain reporting line to their Dept Manager)
-    existing_alex_pms = identity_repo.list_pm_elevations(db, user_id=alex.id, active_only=False)
-    if not existing_alex_pms:
-        db.add(
-            PmElevation(
-                user_id=alex.id,
-                department_id=dept_map[DepartmentCode.TECHNOLOGY.value].id,
-                granted_by_manager_id=tech_manager.id,
-                project_scope_code="SRG-CORE",
-                project_scope_name="Surge Client Portal Revamp",
-                is_active=True,
-            )
-        )
-
-    existing_nina_pms = identity_repo.list_pm_elevations(db, user_id=nina.id, active_only=False)
-    if not existing_nina_pms:
-        db.add(
-            PmElevation(
-                user_id=nina.id,
-                department_id=dept_map[DepartmentCode.DESIGN.value].id,
-                granted_by_manager_id=design_manager.id,
-                project_scope_code="SRG-DSYS",
-                project_scope_name="Global Design System 2026",
-                is_active=True,
-            )
-        )
-
-    # 6. Seed one pending HR -> IT onboarding request for live preview
+    # 5. Seed one pending HR -> IT onboarding request for live preview
     existing_requests = identity_repo.list_account_requests(db)
     if not existing_requests:
         db.add(

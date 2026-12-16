@@ -21,8 +21,6 @@ from app.modules.identity.schemas import (
     LoginRequest,
     LogoutRequest,
     OnboardingRequestCreate,
-    PmElevationCreate,
-    PmElevationOut,
     PrivacySettingsOut,
     PrivacySettingsUpdate,
     RefreshRequest,
@@ -403,38 +401,6 @@ def review_account_request(
     ctx: RequestContext = Depends(get_request_context),
 ):
     return identity_service.review_account_request(db, actor, request_id, payload, ctx)
-
-
-# ---------- Project Manager Elevation Endpoints ----------
-
-
-@router.get("/api/pm-elevations", response_model=list[PmElevationOut])
-def list_pm_elevations(
-    active_only: bool = Query(default=True),
-    actor: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    return identity_service.list_pm_elevations(db, actor, active_only=active_only)
-
-
-@router.post("/api/pm-elevations", response_model=PmElevationOut, status_code=status.HTTP_201_CREATED)
-def grant_pm_elevation(
-    payload: PmElevationCreate,
-    actor: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-    ctx: RequestContext = Depends(get_request_context),
-):
-    return identity_service.grant_pm_elevation(db, actor, payload, ctx)
-
-
-@router.delete("/api/pm-elevations/{elevation_id}", response_model=PmElevationOut)
-def revoke_pm_elevation(
-    elevation_id: str,
-    actor: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-    ctx: RequestContext = Depends(get_request_context),
-):
-    return identity_service.revoke_pm_elevation(db, actor, elevation_id, ctx)
 
 
 # ---------- Security Audit Log Endpoints ----------

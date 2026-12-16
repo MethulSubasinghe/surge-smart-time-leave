@@ -16,6 +16,7 @@ import {
 } from "../../shared/components/PasswordPolicyChecklist";
 import {
   EMPLOYMENT_DEFAULTS,
+  ROLE_LABELS,
   type PrivacySettings,
   type SessionInfo,
 } from "../../shared/types";
@@ -171,7 +172,7 @@ export const AccountSecurityPage: React.FC = () => {
                   Department &amp; Role
                 </dt>
                 <dd className="text-neutral-700 mt-0.5">
-                  {user.department_name} &bull; <span className="capitalize">{user.role}</span>
+                  {user.department_name} &bull; {ROLE_LABELS[user.role]}
                 </dd>
               </div>
               <div>

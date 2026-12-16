@@ -24,7 +24,6 @@ from app.modules.identity.models import (
     DepartmentKind,
     EMPLOYMENT_CONTRACT_DEFAULTS,
     EmploymentType,
-    PmElevation,
     RefreshToken,
     SecurityAuditLog,
     User,
@@ -41,8 +40,6 @@ from app.modules.identity.schemas import (
     DepartmentSummaryOut,
     LifecycleRequestCreate,
     OnboardingRequestCreate,
-    PmElevationCreate,
-    PmElevationOut,
     PrivacySettingsOut,
     PrivacySettingsUpdate,
     SessionOut,
@@ -101,16 +98,14 @@ class IdentityService:
             and user.department.kind == DepartmentKind.SECTOR.value
         )
 
-    def has_active_pm_elevation(self, user: User) -> bool:
-        return any(e.is_active for e in user.pm_elevations)
+    def is_project_manager(self, user: User) -> bool:
+        return user.role == UserRole.PROJECT_MANAGER.value
 
     def compute_capabilities(self, user: User) -> UserCapabilities:
         it = self.is_it(user)
         hr = self.is_hr(user)
         leadership = self.is_leadership(user)
-        mgr = self.is_department_manager(user)
-        sector_mgr = self.is_sector_manager(user)
-        is_pm = self.has_active_pm_elevation(user)
+        is_pm = self.is_project_manager(user)
         return UserCapabilities(
             can_manage_users=it or hr,
             can_edit_users=hr,
@@ -119,36 +114,14 @@ class IdentityService:
             can_run_security_ops=it,
             can_view_audit_logs=it or hr or leadership,
             can_view_full_directory=it or hr or leadership,
-            can_grant_pm_elevation=sector_mgr,
             can_export_payroll=hr,
             is_project_manager=is_pm,
-        )
-
-    def serialize_pm_elevation(self, elevation: PmElevation) -> PmElevationOut:
-        return PmElevationOut(
-            id=elevation.id,
-            user_id=elevation.user_id,
-            user_name=elevation.user.full_name,
-            user_email=elevation.user.email,
-            department_code=elevation.department.code,
-            department_name=elevation.department.name,
-            granted_by_manager_id=elevation.granted_by_manager_id,
-            granted_by_manager_name=elevation.granted_by.full_name,
-            project_scope_code=elevation.project_scope_code,
-            project_scope_name=elevation.project_scope_name,
-            project_id=elevation.project_id,
-            is_active=elevation.is_active,
-            granted_at=_as_utc(elevation.granted_at) or _utcnow(),
-            revoked_at=_as_utc(elevation.revoked_at),
         )
 
     def serialize_user(self, user: User, *, include_privacy: bool = False) -> UserOut:
         now = _utcnow()
         locked_until = _as_utc(user.locked_until)
         is_locked = bool(locked_until and locked_until > now)
-        active_pms = [
-            self.serialize_pm_elevation(e) for e in user.pm_elevations if e.is_active
-        ]
         privacy_out = None
         if include_privacy and user.privacy_setting is not None:
             privacy_out = PrivacySettingsOut.model_validate(user.privacy_setting)
@@ -175,7 +148,6 @@ class IdentityService:
             failed_login_attempts=user.failed_login_attempts,
             last_login_at=_as_utc(user.last_login_at),
             created_at=_as_utc(user.created_at) or now,
-            active_pm_elevations=active_pms,
             privacy=privacy_out,
             capabilities=self.compute_capabilities(user),
         )
@@ -391,9 +363,9 @@ class IdentityService:
         featured_emails = [
             ("it.manager@surge.global", "IT Security & Access", "Approve HR onboarding/termination requests, unlocks, password resets & Audit Logs"),
             ("hr.manager@surge.global", "HR Source of Truth", "Submit onboarding/termination requests to IT, edit profiles/contracts & Audit Logs"),
-            ("tech.manager@surge.global", "Sector Manager (Tech)", "Technology roster, grant/revoke PM elevations & department oversight"),
-            ("design.manager@surge.global", "Sector Manager (Design)", "Design roster & Design-scoped PM elevation isolation"),
-            ("alex.rivera@surge.global", "Employee + Elevated PM", "Technology engineer with Manager-granted PM project scope"),
+            ("tech.manager@surge.global", "Sector Manager (Tech)", "Technology department roster & oversight"),
+            ("design.manager@surge.global", "Sector Manager (Design)", "Design department roster & sector isolation"),
+            ("alex.rivera@surge.global", "Project Manager (Tech)", "Standalone Technology Project Manager reporting to Sector Manager"),
             ("maya.fernando@surge.global", "Intern (30h/wk)", "Technology intern with fixed-term contract & 30h contracted hours"),
             ("liam.perera@surge.global", "Part-Time (20h/wk)", "Design employee with 20h/wk contracted hours"),
             ("devon.silva@surge.global", "Consultant (40h/wk)", "Robotics fixed-term consultant (unpaid leave terms)"),
@@ -635,9 +607,9 @@ class IdentityService:
         """
         Enforces Surge's exact 7-unit hierarchy invariants:
         - Leadership department ONLY holds 'leadership' role (no manager, no employees).
-        - Non-leadership departments ONLY hold 'manager' or 'employee'.
+        - Non-leadership departments hold 'manager', 'employee', and (for the 4 client sectors) 'project_manager'.
         - Each non-leadership department has at most 1 active Department Manager.
-        - Returns the manager_id that should be assigned to the user.
+        - Employees and Project Managers answer directly to their department's active Manager.
         """
         if department.code == DepartmentCode.LEADERSHIP.value:
             if role != UserRole.LEADERSHIP:
@@ -653,6 +625,12 @@ class IdentityService:
                 detail="Only the Leadership department may hold the 'leadership' role.",
             )
 
+        if role == UserRole.PROJECT_MANAGER and department.kind != DepartmentKind.SECTOR.value:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Project Manager role is only available in the 4 client sectors (Design, Marketing, Technology, Robotics).",
+            )
+
         existing_manager = identity_repo.get_department_manager(db, department.id)
         if role == UserRole.MANAGER:
             if existing_manager and existing_manager.id != exclude_user_id:
@@ -662,27 +640,27 @@ class IdentityService:
                 )
             return None
 
-        # Employee answers directly to their department's manager
+        # Employees & Project Managers answer directly to their department's manager
         return existing_manager.id if existing_manager else None
 
     def _sync_department_employee_managers(self, db: Session, department_id: str) -> None:
-        """Keeps all employees in a department aligned with its current active manager."""
+        """Keeps all employees and PMs in a department aligned with its current active manager."""
         active_manager = identity_repo.get_department_manager(db, department_id)
         manager_id = active_manager.id if active_manager else None
-        employees = [
+        reports = [
             u
             for u in identity_repo.list_users(db)
-            if u.department_id == department_id and u.role == UserRole.EMPLOYEE.value
+            if u.department_id == department_id
+            and u.role in (UserRole.EMPLOYEE.value, UserRole.PROJECT_MANAGER.value)
         ]
-        for emp in employees:
-            emp.manager_id = manager_id
+        for member in reports:
+            member.manager_id = manager_id
 
     # ---------- Departments & Hierarchy Endpoints ----------
 
     def list_departments(self, db: Session, actor: User) -> list[DepartmentSummaryOut]:
         departments = identity_repo.list_departments(db)
         all_users = identity_repo.list_users(db, is_active=True)
-        all_pms = identity_repo.list_pm_elevations(db, active_only=True)
 
         # Department Managers & Employees only see summary stats for their own department (or full for IT/HR/Leadership)
         visible_depts = departments
@@ -694,7 +672,7 @@ class IdentityService:
             dept_users = [u for u in all_users if u.department_id == dept.id]
             mgr = next((u for u in dept_users if u.role == UserRole.MANAGER.value), None)
             emp_count = sum(1 for u in dept_users if u.role != UserRole.MANAGER.value)
-            pm_count = sum(1 for p in all_pms if p.department_id == dept.id)
+            pm_count = sum(1 for u in dept_users if u.role == UserRole.PROJECT_MANAGER.value)
             total_hours = sum(u.weekly_capacity_hours for u in dept_users)
             summaries.append(
                 DepartmentSummaryOut(
@@ -739,13 +717,11 @@ class IdentityService:
         users = identity_repo.list_users(db, department_code=department_code)
         mgr = next((u for u in users if u.role == UserRole.MANAGER.value and u.is_active), None)
         members = [u for u in users if u.id != (mgr.id if mgr else None)]
-        pms = identity_repo.list_pm_elevations(db, department_id=dept.id, active_only=True)
 
         return DepartmentHierarchyOut(
             department=summary,
             manager=self.serialize_user(mgr) if mgr else None,
             members=[self.serialize_user(m) for m in members],
-            active_pm_elevations=[self.serialize_pm_elevation(p) for p in pms],
         )
 
     # ---------- User Management Portal (IT & HR + Dept Manager Scoped View) ----------
@@ -861,14 +837,6 @@ class IdentityService:
         user.department_id = target_dept.id
         user.role = target_role.value
         user.manager_id = new_manager_id
-
-        # If moving departments or no longer an employee, revoke any old-department PM elevations
-        if old_department_id != target_dept.id or target_role != UserRole.EMPLOYEE:
-            for elev in user.pm_elevations:
-                if elev.is_active:
-                    elev.is_active = False
-                    elev.revoked_at = _utcnow()
-                    elev.revoked_by_user_id = actor.id
 
         db.flush()
         if old_role == UserRole.MANAGER.value or target_role == UserRole.MANAGER:
@@ -1320,11 +1288,6 @@ class IdentityService:
 
             target.is_active = False
             revoked_sessions = identity_repo.revoke_all_user_tokens(db, target.id)
-            for elev in target.pm_elevations:
-                if elev.is_active:
-                    elev.is_active = False
-                    elev.revoked_at = now
-                    elev.revoked_by_user_id = actor.id
             if target.role == UserRole.MANAGER.value:
                 db.flush()
                 self._sync_department_employee_managers(db, target.department_id)
@@ -1374,7 +1337,7 @@ class IdentityService:
             db.flush()
             if target.role == UserRole.MANAGER.value:
                 self._sync_department_employee_managers(db, target.department_id)
-            elif target.role == UserRole.EMPLOYEE.value:
+            elif target.role in (UserRole.EMPLOYEE.value, UserRole.PROJECT_MANAGER.value):
                 mgr = identity_repo.get_department_manager(db, target.department_id)
                 target.manager_id = mgr.id if mgr else None
 
@@ -1479,165 +1442,6 @@ class IdentityService:
         )
         db.commit()
         return {"revoked_sessions": revoked}
-
-    # ---------- Project Manager Elevations (Manager-Granted, Department-Scoped) ----------
-
-    def list_pm_elevations(
-        self, db: Session, actor: User, active_only: bool = True
-    ) -> list[PmElevationOut]:
-        if self.is_it(actor) or self.is_hr(actor) or self.is_leadership(actor):
-            rows = identity_repo.list_pm_elevations(db, active_only=active_only)
-        elif self.is_department_manager(actor):
-            rows = identity_repo.list_pm_elevations(
-                db, department_id=actor.department_id, active_only=active_only
-            )
-        else:
-            rows = identity_repo.list_pm_elevations(db, user_id=actor.id, active_only=active_only)
-        return [self.serialize_pm_elevation(r) for r in rows]
-
-    def grant_pm_elevation(
-        self, db: Session, actor: User, payload: PmElevationCreate, ctx: RequestContext
-    ) -> PmElevationOut:
-        if not self.is_sector_manager(actor):
-            self._deny(
-                db,
-                actor,
-                ctx,
-                "Only Sector Managers (Design, Marketing, Technology, Robotics) may grant Project Manager elevation.",
-                target_user_id=payload.user_id,
-            )
-
-        target = identity_repo.get_user_by_id(db, payload.user_id)
-        if target is None or not target.is_active:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Active employee not found.")
-
-        if target.department_id != actor.department_id:
-            self._deny(
-                db,
-                actor,
-                ctx,
-                f"Department Managers can only elevate employees within their own department ({actor.department.name}).",
-                target_user_id=target.id,
-                metadata={
-                    "actor_department": actor.department.code,
-                    "target_department": target.department.code,
-                },
-            )
-
-        if target.role != UserRole.EMPLOYEE.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Only employees in the department can be elevated to Project Manager.",
-            )
-
-        scope_code = payload.project_scope_code.strip().upper()
-        existing = [
-            e
-            for e in target.pm_elevations
-            if e.is_active and e.project_scope_code.upper() == scope_code
-        ]
-        if existing:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"{target.full_name} already holds active PM elevation for '{scope_code}'.",
-            )
-
-        elevation = PmElevation(
-            user_id=target.id,
-            department_id=actor.department_id,
-            granted_by_manager_id=actor.id,
-            project_scope_code=scope_code,
-            project_scope_name=payload.project_scope_name.strip(),
-            project_id=payload.project_id,
-            is_active=True,
-        )
-        db.add(elevation)
-        db.flush()
-
-        identity_repo.add_audit_log(
-            db,
-            event_type="pm_elevation.granted",
-            status="success",
-            detail=f"Granted PM elevation to {target.email} for {scope_code} ({elevation.project_scope_name})",
-            actor_user_id=actor.id,
-            actor_email=actor.email,
-            target_user_id=target.id,
-            ip_address=ctx.ip_address,
-            user_agent=ctx.user_agent,
-            metadata_json={
-                "elevation_id": elevation.id,
-                "department": actor.department.code,
-                "project_scope_code": scope_code,
-                "project_scope_name": elevation.project_scope_name,
-            },
-        )
-        db.commit()
-
-        event_bus.publish(
-            DomainEvent(
-                name="identity.pm_elevation_granted",
-                payload={
-                    "elevation_id": elevation.id,
-                    "user_id": target.id,
-                    "department_code": actor.department.code,
-                    "project_scope_code": scope_code,
-                },
-            )
-        )
-        loaded = identity_repo.get_pm_elevation(db, elevation.id)
-        assert loaded is not None
-        return self.serialize_pm_elevation(loaded)
-
-    def revoke_pm_elevation(
-        self, db: Session, actor: User, elevation_id: str, ctx: RequestContext
-    ) -> PmElevationOut:
-        if not self.is_sector_manager(actor):
-            self._deny(
-                db,
-                actor,
-                ctx,
-                "Only Sector Managers (Design, Marketing, Technology, Robotics) may revoke Project Manager elevation.",
-            )
-
-        elevation = identity_repo.get_pm_elevation(db, elevation_id)
-        if elevation is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="PM elevation not found.")
-
-        if elevation.department_id != actor.department_id:
-            self._deny(
-                db,
-                actor,
-                ctx,
-                "You can only revoke Project Manager elevations within your own department.",
-                target_user_id=elevation.user_id,
-            )
-
-        elevation.is_active = False
-        elevation.revoked_at = _utcnow()
-        elevation.revoked_by_user_id = actor.id
-
-        identity_repo.add_audit_log(
-            db,
-            event_type="pm_elevation.revoked",
-            status="success",
-            detail=f"Revoked PM elevation for {elevation.user.email} ({elevation.project_scope_code})",
-            actor_user_id=actor.id,
-            actor_email=actor.email,
-            target_user_id=elevation.user_id,
-            ip_address=ctx.ip_address,
-            user_agent=ctx.user_agent,
-            metadata_json={"elevation_id": elevation.id, "project_scope_code": elevation.project_scope_code},
-        )
-        db.commit()
-        event_bus.publish(
-            DomainEvent(
-                name="identity.pm_elevation_revoked",
-                payload={"elevation_id": elevation.id, "user_id": elevation.user_id},
-            )
-        )
-        loaded = identity_repo.get_pm_elevation(db, elevation.id)
-        assert loaded is not None
-        return self.serialize_pm_elevation(loaded)
 
     # ---------- Security Audit Logs ----------
 

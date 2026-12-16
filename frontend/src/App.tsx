@@ -4,7 +4,6 @@ import { LoginPage } from "./features/auth/LoginPage";
 import { OverviewPage } from "./features/overview/OverviewPage";
 import { AuditLogPage } from "./features/security/AuditLogPage";
 import { AccountSecurityPage } from "./features/users/AccountSecurityPage";
-import { PmElevationsPage } from "./features/users/PmElevationsPage";
 import { UserManagementPage } from "./features/users/UserManagementPage";
 import { Layout, type NavTab } from "./shared/components/Layout";
 
@@ -35,7 +34,6 @@ const AuthenticatedShell: React.FC = () => {
     <Layout activeTab={activeTab} onSelectTab={setActiveTab}>
       {activeTab === "overview" && <OverviewPage onNavigate={setActiveTab} />}
       {activeTab === "users" && <UserManagementPage />}
-      {activeTab === "pm_elevations" && <PmElevationsPage />}
       {activeTab === "audit_logs" && <AuditLogPage />}
       {activeTab === "account" && <AccountSecurityPage />}
     </Layout>

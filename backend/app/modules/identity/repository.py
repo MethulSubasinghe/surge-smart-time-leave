@@ -7,7 +7,6 @@ from app.modules.identity.models import (
     AccountRequest,
     AccountRequestStatus,
     Department,
-    PmElevation,
     RefreshToken,
     SecurityAuditLog,
     User,
@@ -48,12 +47,10 @@ class IdentityRepository:
                 joinedload(User.department),
                 joinedload(User.manager),
                 joinedload(User.privacy_setting),
-                joinedload(User.pm_elevations).joinedload(PmElevation.granted_by),
-                joinedload(User.pm_elevations).joinedload(PmElevation.department),
             )
             .where(User.id == user_id)
         )
-        return db.unique().scalar_one_or_none() if False else db.execute(stmt).unique().scalar_one_or_none()
+        return db.execute(stmt).unique().scalar_one_or_none()
 
     def get_user_by_email(self, db: Session, email: str) -> User | None:
         normalized = email.strip().lower()
@@ -63,8 +60,6 @@ class IdentityRepository:
                 joinedload(User.department),
                 joinedload(User.manager),
                 joinedload(User.privacy_setting),
-                joinedload(User.pm_elevations).joinedload(PmElevation.granted_by),
-                joinedload(User.pm_elevations).joinedload(PmElevation.department),
             )
             .where(func.lower(User.email) == normalized)
         )
@@ -87,8 +82,6 @@ class IdentityRepository:
                 joinedload(User.department),
                 joinedload(User.manager),
                 joinedload(User.privacy_setting),
-                joinedload(User.pm_elevations).joinedload(PmElevation.granted_by),
-                joinedload(User.pm_elevations).joinedload(PmElevation.department),
             )
             .order_by(Department.kind.desc(), Department.name.asc(), User.role.desc(), User.full_name.asc())
         )
@@ -116,43 +109,6 @@ class IdentityRepository:
             db.add(setting)
             db.flush()
         return setting
-
-    def list_pm_elevations(
-        self,
-        db: Session,
-        *,
-        department_id: str | None = None,
-        user_id: str | None = None,
-        active_only: bool = True,
-    ) -> list[PmElevation]:
-        stmt = (
-            select(PmElevation)
-            .options(
-                joinedload(PmElevation.user),
-                joinedload(PmElevation.department),
-                joinedload(PmElevation.granted_by),
-            )
-            .order_by(PmElevation.granted_at.desc())
-        )
-        if department_id:
-            stmt = stmt.where(PmElevation.department_id == department_id)
-        if user_id:
-            stmt = stmt.where(PmElevation.user_id == user_id)
-        if active_only:
-            stmt = stmt.where(PmElevation.is_active.is_(True))
-        return list(db.execute(stmt).unique().scalars().all())
-
-    def get_pm_elevation(self, db: Session, elevation_id: str) -> PmElevation | None:
-        stmt = (
-            select(PmElevation)
-            .options(
-                joinedload(PmElevation.user),
-                joinedload(PmElevation.department),
-                joinedload(PmElevation.granted_by),
-            )
-            .where(PmElevation.id == elevation_id)
-        )
-        return db.execute(stmt).unique().scalar_one_or_none()
 
     def get_refresh_token_by_hash(self, db: Session, token_hash: str) -> RefreshToken | None:
         return db.scalar(select(RefreshToken).where(RefreshToken.token_hash == token_hash))

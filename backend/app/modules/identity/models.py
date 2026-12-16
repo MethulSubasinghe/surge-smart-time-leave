@@ -43,6 +43,7 @@ class DepartmentCode(str, Enum):
 class UserRole(str, Enum):
     LEADERSHIP = "leadership"
     MANAGER = "manager"
+    PROJECT_MANAGER = "project_manager"
     EMPLOYEE = "employee"
 
 
@@ -96,7 +97,7 @@ class User(Base):
     full_name: Mapped[str] = mapped_column(String(160), nullable=False)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
 
-    # Organizational hierarchy role: leadership | manager | employee
+    # Organizational hierarchy role: leadership | manager | project_manager | employee
     role: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
     department_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("identity_departments.id"), index=True, nullable=False
@@ -112,7 +113,7 @@ class User(Base):
     contract_start_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     contract_end_date: Mapped[date | None] = mapped_column(Date, nullable=True)
 
-    # Reporting line: Employees answer to their Department Manager
+    # Reporting line: Employees & Project Managers answer to their Department Manager
     manager_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("identity_users.id"), index=True, nullable=True
     )
@@ -133,49 +134,9 @@ class User(Base):
     privacy_setting: Mapped["UserPrivacySetting | None"] = relationship(
         "UserPrivacySetting", back_populates="user", uselist=False, cascade="all, delete-orphan"
     )
-    pm_elevations: Mapped[list["PmElevation"]] = relationship(
-        "PmElevation",
-        back_populates="user",
-        foreign_keys="PmElevation.user_id",
-        cascade="all, delete-orphan",
-    )
     refresh_tokens: Mapped[list["RefreshToken"]] = relationship(
         "RefreshToken", back_populates="user", cascade="all, delete-orphan"
     )
-
-
-class PmElevation(Base):
-    """
-    Manager-granted, project-scoped Project Manager elevation for an employee within
-    the manager's own department. The elevated employee still answers to their Department Manager.
-    """
-
-    __tablename__ = "identity_pm_elevations"
-
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
-    user_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("identity_users.id"), index=True, nullable=False
-    )
-    department_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("identity_departments.id"), index=True, nullable=False
-    )
-    granted_by_manager_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("identity_users.id"), nullable=False
-    )
-    project_scope_code: Mapped[str] = mapped_column(String(40), nullable=False)
-    project_scope_name: Mapped[str] = mapped_column(String(160), nullable=False)
-    # Populated when linked to modules/projects in Part 4
-    project_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
-    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    granted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
-    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    revoked_by_user_id: Mapped[str | None] = mapped_column(
-        String(36), ForeignKey("identity_users.id"), nullable=True
-    )
-
-    user: Mapped[User] = relationship("User", back_populates="pm_elevations", foreign_keys=[user_id])
-    department: Mapped[Department] = relationship("Department")
-    granted_by: Mapped[User] = relationship("User", foreign_keys=[granted_by_manager_id])
 
 
 class RefreshToken(Base):

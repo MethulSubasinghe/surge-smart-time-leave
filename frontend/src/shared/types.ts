@@ -9,9 +9,18 @@ export type DepartmentCode =
 
 export type DepartmentKind = "sector" | "internal";
 
-export type UserRole = "leadership" | "manager" | "employee";
+export type UserRole = "leadership" | "manager" | "project_manager" | "employee";
 
 export type EmploymentType = "full_time" | "part_time" | "intern" | "consultant";
+
+export const ROLE_LABELS: Record<UserRole, string> = {
+  leadership: "Leadership",
+  manager: "Manager",
+  project_manager: "Project Manager",
+  employee: "Employee",
+};
+
+export const SECTOR_CODES: DepartmentCode[] = ["design", "marketing", "technology", "robotics"];
 
 export interface PrivacySettings {
   timesheet_suggestions_enabled: boolean;
@@ -22,23 +31,6 @@ export interface PrivacySettings {
   updated_at?: string | null;
 }
 
-export interface PmElevation {
-  id: string;
-  user_id: string;
-  user_name: string;
-  user_email: string;
-  department_code: DepartmentCode;
-  department_name: string;
-  granted_by_manager_id: string;
-  granted_by_manager_name: string;
-  project_scope_code: string;
-  project_scope_name: string;
-  project_id?: string | null;
-  is_active: boolean;
-  granted_at: string;
-  revoked_at?: string | null;
-}
-
 export interface UserCapabilities {
   can_manage_users: boolean;
   can_edit_users: boolean;
@@ -47,7 +39,6 @@ export interface UserCapabilities {
   can_run_security_ops: boolean;
   can_view_audit_logs: boolean;
   can_view_full_directory: boolean;
-  can_grant_pm_elevation: boolean;
   can_export_payroll: boolean;
   is_project_manager: boolean;
 }
@@ -74,7 +65,6 @@ export interface User {
   failed_login_attempts: number;
   last_login_at?: string | null;
   created_at: string;
-  active_pm_elevations: PmElevation[];
   privacy?: PrivacySettings | null;
   capabilities: UserCapabilities;
 }

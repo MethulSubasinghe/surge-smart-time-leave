@@ -372,17 +372,17 @@ def test_lockout_it_unlock_password_reset_and_deactivation_kills_sessions(test_e
     assert client.post("/api/auth/refresh", json={"refresh_token": rohan_refresh}).status_code == 401
 
 
-def test_manager_scoped_pm_elevation_and_cross_department_isolation(test_env):
+def test_standalone_project_manager_role_and_sector_isolation(test_env):
     client, _ = test_env
     tech_mgr = _login(client, "tech.manager@surge.global")
-    design_mgr = _login(client, "design.manager@surge.global")
     hr_mgr = _login(client, "hr.manager@surge.global")
+    it_mgr = _login(client, "it.manager@surge.global")
 
     tech_headers = _auth_header(tech_mgr["access_token"])
-    design_headers = _auth_header(design_mgr["access_token"])
     hr_headers = _auth_header(hr_mgr["access_token"])
+    it_headers = _auth_header(it_mgr["access_token"])
 
-    # Tech manager sees only Technology users
+    # Tech manager sees only Technology users (including Technology Project Managers)
     tech_staff = client.get("/api/users", headers=tech_headers)
     assert tech_staff.status_code == 200
     assert all(u["department_code"] == "technology" for u in tech_staff.json())
@@ -390,98 +390,54 @@ def test_manager_scoped_pm_elevation_and_cross_department_isolation(test_env):
     # Tech manager cannot query Design users -> 403
     assert client.get("/api/users?department_code=design", headers=tech_headers).status_code == 403
 
-    daniel = next(u for u in tech_staff.json() if u["email"] == "daniel.okafor@surge.global")
+    # Seeded Alex Rivera is a standalone project_manager answering directly to Sarah Chen
+    alex_login = _login(client, "alex.rivera@surge.global")
+    assert alex_login["user"]["role"] == "project_manager"
+    assert alex_login["user"]["manager_name"] == "Sarah Chen"
+    assert alex_login["user"]["capabilities"]["is_project_manager"] is True
 
-    # Design manager CANNOT elevate Technology employee -> 403
-    cross_elev = client.post(
-        "/api/pm-elevations",
-        headers=design_headers,
-        json={
-            "user_id": daniel["id"],
-            "project_scope_code": "SRG-CROSS",
-            "project_scope_name": "Unauthorized Cross Dept",
-        },
-    )
-    assert cross_elev.status_code == 403
-
-    # HR manager & IT manager CANNOT grant PM elevations (internal depts have no delivery projects)
-    it_mgr = _login(client, "it.manager@surge.global")
-    it_headers = _auth_header(it_mgr["access_token"])
-    assert it_mgr["user"]["capabilities"]["can_grant_pm_elevation"] is False
-    assert hr_mgr["user"]["capabilities"]["can_grant_pm_elevation"] is False
-
-    it_staff = client.get("/api/users?department_code=it&role=employee", headers=it_headers).json()
-    hr_staff = client.get("/api/users?department_code=hr&role=employee", headers=hr_headers).json()
-
-    assert (
-        client.post(
-            "/api/pm-elevations",
-            headers=it_headers,
-            json={
-                "user_id": it_staff[0]["id"],
-                "project_scope_code": "SRG-IT",
-                "project_scope_name": "Internal IT Attempt",
-            },
-        ).status_code
-        == 403
-    )
-    assert (
-        client.post(
-            "/api/pm-elevations",
+    # Internal departments (IT, HR, Leadership) CANNOT have project_manager role -> 400
+    for internal_dept in ("it", "hr", "leadership"):
+        bad_pm = client.post(
+            "/api/account-requests/onboarding",
             headers=hr_headers,
             json={
-                "user_id": hr_staff[0]["id"],
-                "project_scope_code": "SRG-HR",
-                "project_scope_name": "Internal HR Attempt",
+                "email": f"pm.{internal_dept}@surge.global",
+                "full_name": "Invalid Internal PM",
+                "role": "project_manager",
+                "department_code": internal_dept,
+                "job_title": "PM",
+                "reason": "Testing internal department PM block",
             },
-        ).status_code
-        == 403
-    )
+        )
+        assert bad_pm.status_code == 400
 
-    # Technology manager elevates Daniel within Technology
-    elev = client.post(
-        "/api/pm-elevations",
-        headers=tech_headers,
+    # HR submits onboarding request for a standalone Project Manager in Robotics -> IT approves
+    pm_req = client.post(
+        "/api/account-requests/onboarding",
+        headers=hr_headers,
         json={
-            "user_id": daniel["id"],
-            "project_scope_code": "SRG-AI",
-            "project_scope_name": "AI Platform Rollout",
+            "email": "robotics.pm@surge.global",
+            "full_name": "Kiran Fernando",
+            "role": "project_manager",
+            "department_code": "robotics",
+            "job_title": "Robotics Delivery PM",
+            "reason": "New Robotics Project Manager hire",
         },
     )
-    assert elev.status_code == 201, elev.text
-    elev_id = elev.json()["id"]
-
-    # Daniel still answers to Sarah Chen (role remains employee + active PM scope)
-    daniel_login = _login(client, "daniel.okafor@surge.global")
-    assert daniel_login["user"]["role"] == "employee"
-    assert daniel_login["user"]["manager_name"] == "Sarah Chen"
-    assert daniel_login["user"]["capabilities"]["is_project_manager"] is True
-    assert daniel_login["user"]["capabilities"]["can_grant_pm_elevation"] is False
-
-    # An elevated Project Manager CANNOT elevate another employee or revoke elevations -> 403
-    daniel_headers = _auth_header(daniel_login["access_token"])
-    maya = next(u for u in tech_staff.json() if u["email"] == "maya.fernando@surge.global")
-    assert (
-        client.post(
-            "/api/pm-elevations",
-            headers=daniel_headers,
-            json={
-                "user_id": maya["id"],
-                "project_scope_code": "SRG-PM-CHAIN",
-                "project_scope_name": "Unauthorized PM Elevation",
-            },
-        ).status_code
-        == 403
+    assert pm_req.status_code == 201, pm_req.text
+    approve = client.post(
+        f"/api/account-requests/{pm_req.json()['id']}/review",
+        headers=it_headers,
+        json={"decision": "approve", "initial_password": "SurgeValid#2026"},
     )
-    assert client.delete(f"/api/pm-elevations/{elev_id}", headers=daniel_headers).status_code == 403
+    assert approve.status_code == 200
 
-    # Design manager CANNOT revoke Tech elevation -> 403
-    assert client.delete(f"/api/pm-elevations/{elev_id}", headers=design_headers).status_code == 403
-
-    # Technology manager revokes Daniel's PM elevation
-    revoked = client.delete(f"/api/pm-elevations/{elev_id}", headers=tech_headers)
-    assert revoked.status_code == 200
-    assert revoked.json()["is_active"] is False
+    kiran = _login(client, "robotics.pm@surge.global", "SurgeValid#2026")["user"]
+    assert kiran["role"] == "project_manager"
+    assert kiran["department_code"] == "robotics"
+    assert kiran["manager_name"] == "Dineth Jayawardena"
+    assert kiran["capabilities"]["is_project_manager"] is True
 
 
 def test_audit_log_rbac(test_env):

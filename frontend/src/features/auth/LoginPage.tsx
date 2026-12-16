@@ -84,10 +84,10 @@ export const LoginPage: React.FC = () => {
             <div className="rounded-xl bg-white/[0.07] border border-white/10 p-3.5 backdrop-blur-sm">
               <div className="flex items-center gap-2 font-semibold text-white mb-1">
                 <Users className="w-4 h-4 text-[#E91D27]" />
-                Org &amp; PM Elevation
+                Surge Org &amp; Roles
               </div>
               <p className="text-white/65 leading-relaxed">
-                7-unit hierarchy, HR &rarr; IT onboarding/termination &amp; sector-scoped PM controls.
+                7-unit hierarchy, HR &rarr; IT onboarding/termination &amp; standalone sector PM roles.
               </p>
             </div>
           </div>
