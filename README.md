@@ -8,12 +8,10 @@ Modular monolithic web platform built for **Surge Global** with **React + TypeSc
 backend/app/
 ├── core/                 # Shared kernel: config, PostgreSQL engine, security/JWT/RBAC, event bus
 └── modules/
-    ├── identity/         # Part 1: 7-unit Surge org hierarchy, auth, JWT refresh rotation, RBAC, PM elevations, audit logs
-    ├── integrations/     # Part 2: Live Google Calendar, GitHub & Jira connectors
-    ├── timesheets/       # Part 2: Prefilled timesheets, validation loop & HR payroll CSV export
-    ├── capacity/         # Part 3: Strictly scoped employee capacity & time-sensitive task assignment
-    ├── projects/         # Part 4: Estimated vs. actual effort & two-way Worktool sync
-    └── (Sprint 2)        # leave/ (HR policies, balances, dropdown, unified manager approval) & analytics/ (Leadership BI)
+    ├── identity/         # Part 1: 7-unit Surge org hierarchy, auth, JWT refresh rotation, RBAC, HR->IT onboarding/termination, PM elevations, audit logs
+    ├── integrations/     # Part 2: Live Google Calendar, GitHub & Jira worktool log connectors
+    ├── timesheets/       # Part 2: Pre-filled timesheets, validation loop, two-tier approvals & HR payroll CSV export
+    └── (Sprint 2)        # leave/ (HR policies, balances, dropdown, unified manager approval), analytics/ (Leadership BI), projects/ (estimated vs actual)
 ```
 
 ## Surge Organizational Model

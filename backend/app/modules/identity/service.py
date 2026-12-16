@@ -121,8 +121,6 @@ class IdentityService:
             can_view_full_directory=it or hr or leadership,
             can_grant_pm_elevation=sector_mgr,
             can_export_payroll=hr,
-            # Strictly scoped capacity visibility: ONLY Department Managers (non-HR) and active PMs
-            can_view_team_capacity=(mgr and not hr) or is_pm,
             is_project_manager=is_pm,
         )
 
@@ -391,14 +389,14 @@ class IdentityService:
         if not settings.enable_demo_login:
             return []
         featured_emails = [
-            ("it.manager@surge.global", "IT Security & Access", "Approve HR account requests, unlocks, password resets, sessions & Audit Logs"),
-            ("hr.manager@surge.global", "HR Source of Truth", "Submit onboarding/deactivation requests to IT, edit profiles/contracts & Audit Logs"),
-            ("tech.manager@surge.global", "Sector Manager (Tech)", "Technology roster, grant/revoke PM elevations & team capacity"),
+            ("it.manager@surge.global", "IT Security & Access", "Approve HR onboarding/termination requests, unlocks, password resets & Audit Logs"),
+            ("hr.manager@surge.global", "HR Source of Truth", "Submit onboarding/termination requests to IT, edit profiles/contracts & Audit Logs"),
+            ("tech.manager@surge.global", "Sector Manager (Tech)", "Technology roster, grant/revoke PM elevations & department oversight"),
             ("design.manager@surge.global", "Sector Manager (Design)", "Design roster & Design-scoped PM elevation isolation"),
             ("alex.rivera@surge.global", "Employee + Elevated PM", "Technology engineer with Manager-granted PM project scope"),
-            ("maya.fernando@surge.global", "Intern (30h/wk)", "Technology intern with fixed-term contract & 30h capacity"),
-            ("liam.perera@surge.global", "Part-Time (20h/wk)", "Design employee with 20h/wk contracted baseline"),
-            ("devon.silva@surge.global", "Consultant (40h/wk)", "Robotics fixed-term consultant (no paid leave)"),
+            ("maya.fernando@surge.global", "Intern (30h/wk)", "Technology intern with fixed-term contract & 30h contracted hours"),
+            ("liam.perera@surge.global", "Part-Time (20h/wk)", "Design employee with 20h/wk contracted hours"),
+            ("devon.silva@surge.global", "Consultant (40h/wk)", "Robotics fixed-term consultant (unpaid leave terms)"),
             ("elena.vance@surge.global", "Leadership", "Executive read-only org directory & security audit overview"),
         ]
         result: list[DemoAccountOut] = []

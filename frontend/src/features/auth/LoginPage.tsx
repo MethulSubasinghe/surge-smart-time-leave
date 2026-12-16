@@ -61,7 +61,7 @@ export const LoginPage: React.FC = () => {
                 Surge Global Workforce Platform
               </p>
               <h1 className="font-display text-3xl sm:text-4xl font-extrabold leading-[1.12] tracking-tight">
-                Smart time, capacity &amp; leave in one consistent picture.
+                Smart time &amp; leave in one consistent picture.
               </h1>
             </div>
           </div>
@@ -87,7 +87,7 @@ export const LoginPage: React.FC = () => {
                 Org &amp; PM Elevation
               </div>
               <p className="text-white/65 leading-relaxed">
-                7-unit hierarchy, contracted capacity baselines &amp; manager-scoped PM controls.
+                7-unit hierarchy, HR &rarr; IT onboarding/termination &amp; sector-scoped PM controls.
               </p>
             </div>
           </div>

@@ -4,10 +4,8 @@ import {
   Award,
   Briefcase,
   Building2,
-  CalendarClock,
   Clock,
   FileSpreadsheet,
-  FolderKanban,
   ShieldCheck,
   Users,
 } from "lucide-react";
@@ -164,10 +162,10 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
               </h3>
               <p className="text-xs text-neutral-500 mt-1.5 leading-relaxed">
                 {caps.can_run_security_ops
-                  ? "Approve/reject HR onboarding & deactivation requests, unlock accounts, reset passwords & revoke sessions (profile edits are HR-only)."
+                  ? "Approve/reject HR onboarding & termination requests, unlock accounts, reset passwords & revoke sessions (profile edits are HR-only)."
                   : caps.can_edit_users
-                  ? "Edit employee details & contracts (source of truth) and send onboarding/deactivation requests to IT for execution."
-                  : "Review your department team, contracted capacity baselines, and reporting lines."}
+                  ? "Edit employee details & contracts (source of truth) and send onboarding/termination requests to IT for execution."
+                  : "Review your department team, contracted weekly hours, and reporting lines."}
               </p>
             </button>
           )}
@@ -280,46 +278,6 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
               </h3>
               <p className="text-xs text-neutral-500 mt-1.5 leading-relaxed">
                 Generate payroll-ready `.csv` exports from approved employee timesheets for Surge&apos;s payroll software.
-              </p>
-            </div>
-          )}
-
-          {/* Upcoming Module: Strictly Scoped Capacity (Part 3 — Dept Manager & PM ONLY, hidden from HR) */}
-          {caps.can_view_team_capacity && (
-            <div className="bg-white/70 rounded-2xl border border-dashed border-neutral-300 p-6">
-              <div className="flex items-center justify-between mb-4">
-                <div className="w-10 h-10 rounded-xl bg-neutral-100 text-neutral-500 flex items-center justify-center">
-                  <CalendarClock className="w-5 h-5" />
-                </div>
-                <span className="text-[11px] font-semibold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-neutral-100 text-neutral-500">
-                  Part 3
-                </span>
-              </div>
-              <h3 className="font-display text-base font-bold text-neutral-700">
-                Check Capacity &amp; Assign Work
-              </h3>
-              <p className="text-xs text-neutral-500 mt-1.5 leading-relaxed">
-                Strictly scoped to your department/project team: contracted hours check, overcapacity flags &amp; time-sensitive overlap resolution.
-              </p>
-            </div>
-          )}
-
-          {/* Upcoming Module: Estimated vs Actual Effort (Part 4 — Sector Managers & Elevated PMs ONLY) */}
-          {(caps.is_project_manager || caps.can_grant_pm_elevation) && (
-            <div className="bg-white/70 rounded-2xl border border-dashed border-neutral-300 p-6">
-              <div className="flex items-center justify-between mb-4">
-                <div className="w-10 h-10 rounded-xl bg-neutral-100 text-neutral-500 flex items-center justify-center">
-                  <FolderKanban className="w-5 h-5" />
-                </div>
-                <span className="text-[11px] font-semibold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-neutral-100 text-neutral-500">
-                  Part 4
-                </span>
-              </div>
-              <h3 className="font-display text-base font-bold text-neutral-700">
-                Estimated vs. Actual Effort
-              </h3>
-              <p className="text-xs text-neutral-500 mt-1.5 leading-relaxed">
-                Assign subtask estimates, two-way sync with Jira/Git, flag overruns &amp; push revised estimates.
               </p>
             </div>
           )}

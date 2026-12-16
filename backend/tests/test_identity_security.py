@@ -7,9 +7,6 @@ from sqlalchemy.pool import StaticPool
 from app.core.database import Base, get_db
 from app.core.security import decrypt_secret, encrypt_secret
 from app.main import create_app
-from app.modules.identity.contracts import identity_contract
-from app.modules.identity.models import PmElevation
-from app.modules.identity.repository import identity_repo
 from app.seed import DEFAULT_DEMO_PASSWORD, seed_surge_organization
 
 
@@ -487,8 +484,8 @@ def test_manager_scoped_pm_elevation_and_cross_department_isolation(test_env):
     assert revoked.json()["is_active"] is False
 
 
-def test_strict_capacity_visibility_contract_and_audit_log_rbac(test_env):
-    client, SessionFactory = test_env
+def test_audit_log_rbac(test_env):
+    client, _ = test_env
 
     # Audit logs: IT, HR, Leadership allowed; Sector Manager & Employee denied
     for allowed_email in ("it.manager@surge.global", "hr.manager@surge.global", "elena.vance@surge.global"):
@@ -498,35 +495,6 @@ def test_strict_capacity_visibility_contract_and_audit_log_rbac(test_env):
     for denied_email in ("tech.manager@surge.global", "alex.rivera@surge.global"):
         sess = _login(client, denied_email)
         assert client.get("/api/security/audit-logs", headers=_auth_header(sess["access_token"])).status_code == 403
-
-    # Verify strict capacity visibility contract
-    db = SessionFactory()
-    try:
-        tech_mgr = identity_repo.get_user_by_email(db, "tech.manager@surge.global")
-        design_mgr = identity_repo.get_user_by_email(db, "design.manager@surge.global")
-        hr_mgr = identity_repo.get_user_by_email(db, "hr.manager@surge.global")
-        alex_pm = identity_repo.get_user_by_email(db, "alex.rivera@surge.global")
-        maya_emp = identity_repo.get_user_by_email(db, "maya.fernando@surge.global")
-        assert tech_mgr and design_mgr and hr_mgr and alex_pm and maya_emp
-
-        # Link Alex's seeded PM elevation to a concrete project_id
-        alex_elev = db.query(PmElevation).filter(PmElevation.user_id == alex_pm.id, PmElevation.is_active.is_(True)).first()
-        assert alex_elev is not None
-        alex_elev.project_id = "proj-surge-core-001"
-        db.commit()
-
-        # Own Department Manager -> True
-        assert identity_contract.can_view_employee_capacity(db, tech_mgr.id, maya_emp.id, {"proj-surge-core-001"}) is True
-        # Elevated PM on Maya's project -> True
-        assert identity_contract.can_view_employee_capacity(db, alex_pm.id, maya_emp.id, {"proj-surge-core-001"}) is True
-        # Elevated PM when Maya is NOT on Alex's project -> False
-        assert identity_contract.can_view_employee_capacity(db, alex_pm.id, maya_emp.id, {"proj-other-999"}) is False
-        # HR -> NEVER allowed to view individual employee capacity
-        assert identity_contract.can_view_employee_capacity(db, hr_mgr.id, maya_emp.id, {"proj-surge-core-001"}) is False
-        # Unrelated Department Manager -> False
-        assert identity_contract.can_view_employee_capacity(db, design_mgr.id, maya_emp.id, {"proj-surge-core-001"}) is False
-    finally:
-        db.close()
 
 
 def test_strong_password_policy_enforcement(test_env):

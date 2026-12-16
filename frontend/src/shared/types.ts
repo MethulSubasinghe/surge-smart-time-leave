@@ -49,7 +49,6 @@ export interface UserCapabilities {
   can_view_full_directory: boolean;
   can_grant_pm_elevation: boolean;
   can_export_payroll: boolean;
-  can_view_team_capacity: boolean;
   is_project_manager: boolean;
 }
 

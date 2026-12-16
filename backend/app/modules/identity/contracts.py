@@ -9,7 +9,6 @@ from dataclasses import dataclass, field
 
 from sqlalchemy.orm import Session
 
-from app.modules.identity.models import DepartmentCode, UserRole
 from app.modules.identity.repository import identity_repo
 
 
@@ -102,40 +101,6 @@ class IdentityContract:
             if summary:
                 result.append(summary)
         return result
-
-    def can_view_employee_capacity(
-        self,
-        db: Session,
-        viewer_user_id: str,
-        target_employee_id: str,
-        target_employee_project_ids: set[str] | None = None,
-    ) -> bool:
-        """
-        Enforces Surge's strict capacity visibility rule:
-        Only an employee's own Department Manager OR an elevated Project Manager
-        whose active project team includes that employee may view their capacity.
-        HR, Leadership, unrelated managers, and standard employees cannot.
-        """
-        viewer = self.get_user_summary(db, viewer_user_id)
-        target = self.get_user_summary(db, target_employee_id)
-        if not viewer or not target or not viewer.is_active:
-            return False
-
-        # HR explicitly cannot view individual employee capacity
-        if viewer.department_code == DepartmentCode.HR.value:
-            return False
-
-        # Own Department Manager
-        if viewer.role == UserRole.MANAGER.value and viewer.department_code == target.department_code:
-            return True
-
-        # Elevated Project Manager whose active project includes the target employee
-        if viewer.is_project_manager and target_employee_project_ids:
-            pm_project_ids = {s.project_id for s in viewer.active_pm_scopes if s.project_id}
-            if pm_project_ids.intersection(target_employee_project_ids):
-                return True
-
-        return False
 
 
 identity_contract = IdentityContract()

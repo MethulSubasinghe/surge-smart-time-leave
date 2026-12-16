@@ -66,7 +66,6 @@ class UserCapabilities(BaseModel):
     can_view_full_directory: bool
     can_grant_pm_elevation: bool
     can_export_payroll: bool
-    can_view_team_capacity: bool
     is_project_manager: bool
 
 
