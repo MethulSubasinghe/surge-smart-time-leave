@@ -1,3 +1,4 @@
+# Integrations vertical domain module: signed GitHub/Jira webhooks, .ics calendar import and employee evidence (US15, US16, US17).
 import uuid
 from datetime import date, datetime, timezone
 from enum import Enum

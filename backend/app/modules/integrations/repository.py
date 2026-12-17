@@ -30,6 +30,9 @@ class IntegrationsRepository:
             is not None
         )
 
+    def get_activity_by_external_id(self, db: Session, *, external_event_id: str) -> ActivityLog | None:
+        return db.scalar(select(ActivityLog).where(ActivityLog.external_event_id == external_event_id))
+
     def add_activity(self, db: Session, row: ActivityLog) -> None:
         db.add(row)
         db.flush()  # sessions do not autoflush: later lookups in the same delivery must see it

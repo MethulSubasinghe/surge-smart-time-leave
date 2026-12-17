@@ -1,6 +1,6 @@
 from datetime import date
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
@@ -9,11 +9,12 @@ from app.modules.identity.models import User
 from app.modules.identity.router import get_current_user, get_request_context
 from app.modules.identity.service import RequestContext
 from app.modules.integrations.schemas import (
+    CalendarImportOut,
     EvidenceAssignRequest,
     EvidenceOut,
     EvidencePresenceOut,
 )
-from app.modules.integrations.service import integrations_service
+from app.modules.integrations.service import CALENDAR_MAX_BYTES, integrations_service
 
 router = APIRouter(tags=["Integrations & Evidence"])
 
@@ -35,6 +36,19 @@ async def jira_webhook(request: Request, db: Session = Depends(get_db)):
     return await run_in_threadpool(
         integrations_service.ingest_jira, db, raw=raw, headers=request.headers
     )
+
+
+# ---------- Employee calendar import (.ics bytes; the service parses them) ----------
+
+
+@router.post("/api/integrations/calendar/import", response_model=CalendarImportOut)
+async def import_calendar(
+    file: UploadFile = File(...),
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    data = await file.read(CALENDAR_MAX_BYTES + 1)  # one byte past the limit is enough to refuse
+    return await run_in_threadpool(integrations_service.import_calendar, db, actor.id, data)
 
 
 # ---------- Employee evidence (own rows, with detail) ----------

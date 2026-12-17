@@ -1,11 +1,14 @@
 import hashlib
 import hmac
 import json
+import re
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 
 from fastapi import HTTPException, status
+from icalendar import Calendar, Event
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -21,6 +24,7 @@ from app.modules.integrations.models import (
 )
 from app.modules.integrations.repository import integrations_repo
 from app.modules.integrations.schemas import (
+    CalendarImportOut,
     DayPresenceOut,
     EvidenceAssignRequest,
     EvidenceOut,
@@ -31,6 +35,9 @@ from app.modules.projects.contracts import ProjectSummaryDTO, projects_contract
 
 _DETAIL_MAX = 1000
 _STATUS_MAX = 100
+CALENDAR_MAX_BYTES = 1024 * 1024
+_UID_MAX = 150  # keeps calendar:<user id>:<UID>:<start> inside the 255-char external_event_id
+_KEPT_PARTSTATS = {"ACCEPTED", "TENTATIVE", "NEEDS-ACTION"}
 
 # Jira sends X-Hub-Signature as "<method>=<hex>"; anything but sha256 is refused.
 _JIRA_DIGESTS = {"sha256": hashlib.sha256}
@@ -236,6 +243,22 @@ def _jira_events(p: dict) -> list[_Event]:
     ]
 
 
+def _calendar_utc(value: datetime) -> datetime:
+    """
+    Calendar instant -> aware UTC. Floating (naive) times are the employee's local time; users have
+    no timezone field yet, so every employee is assumed to be in Asia/Colombo (BUSINESS_TZ).
+    An unknown TZID also parses as naive and is read the same way.
+    """
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=BUSINESS_TZ)
+    return value.astimezone(timezone.utc)
+
+
+def _mentions(text: str, term: str) -> bool:
+    """Case-insensitive whole-word match ('TECH-ATLAS' does not match 'TECH-ATLASX')."""
+    return bool(term) and re.search(rf"(?<!\w){re.escape(term)}(?!\w)", text, re.IGNORECASE) is not None
+
+
 def _week_bounds(week_start: date) -> tuple[list[date], datetime, datetime]:
     """Saturday-Friday business week: its days and the UTC instants [start, end)."""
     if week_start.weekday() != 5:
@@ -384,6 +407,131 @@ class IntegrationsService:
         if len(candidates) == 1:
             return next(iter(candidates)), MatchStatus.MATCHED.value
         return None, (MatchStatus.AMBIGUOUS if candidates else MatchStatus.NEEDS_PROJECT).value
+
+    # ---------- Calendar import (US16) ----------
+
+    def import_calendar(self, db: Session, actor_user_id: str, data: bytes) -> CalendarImportOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        # The employee's own switch, not an access violation: plain 409, no rbac.denied audit row.
+        if not identity_contract.get_privacy_flags(db, actor.id).calendar_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Calendar collection is switched off in your privacy settings. Turn it on to import.",
+            )
+        if len(data) > CALENDAR_MAX_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="Calendar file is larger than 1 MB."
+            )
+        try:
+            cal = Calendar.from_ical(data)
+        except Exception:  # untrusted bytes: any parser failure is a bad file (400), never a 500
+            cal = None
+        if not isinstance(cal, Calendar):  # a bare VEVENT parses as an Event
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="File is not an iCalendar (.ics) calendar."
+            )
+        counts = Counter(self._import_event(db, actor, ev) for ev in cal.events)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()  # a concurrent import of the same file stored a row first
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Another import is running; try again.")
+        return CalendarImportOut(**counts)
+
+    def _import_event(self, db: Session, actor: UserSummaryDTO, ev: Event) -> str:
+        """Store or refresh one VEVENT; returns the CalendarImportOut counter it falls under."""
+        cancelled = str(ev.get("STATUS", "")).upper() == "CANCELLED"
+        try:
+            start = ev.start
+            if not isinstance(start, datetime):  # datetime subclasses date: check datetime first
+                return "skipped_all_day"
+            # ev.end silently returns start when both DTEND and DURATION are missing.
+            if "DTEND" not in ev and ev.DURATION is None:
+                return "skipped_no_end"
+            end = ev.end
+        except ValueError:  # icalendar's InvalidCalendar / IncompleteComponent: broken or missing DTSTART etc.
+            return "skipped_invalid"
+        uid = str(ev.get("UID", "")).strip()
+        if not uid or not isinstance(end, datetime):
+            return "skipped_invalid"
+        start_utc, end_utc = _calendar_utc(start), _calendar_utc(end)
+        if end_utc < start_utc:
+            return "skipped_invalid"
+
+        uid_key = uid if len(uid) <= _UID_MAX else hashlib.sha256(uid.encode()).hexdigest()
+        # shortcut: start is part of the key, so a rescheduled meeting becomes a new row and the old one stays;
+        # match on UID alone (plus RECURRENCE-ID) if that shows up in timesheets.
+        key = f"calendar:{actor.id}:{uid_key}:{start_utc.isoformat()}"
+        row = integrations_repo.get_activity_by_external_id(db, external_event_id=key)
+        # Unconfirmed = needs_project / ambiguous. matched may be the employee's own assignment
+        # (assign_evidence sets the same value) and dismissed is their decision: re-import leaves both alone.
+        unconfirmed = row is not None and row.match_status in (MatchStatus.NEEDS_PROJECT.value, MatchStatus.AMBIGUOUS.value)
+
+        email = actor.email.lower()
+        partstat = next(
+            (str(a.params.get("PARTSTAT", "NEEDS-ACTION")).upper() for a in ev.attendees if a.email.lower() == email),
+            None,
+        )
+        # The organizer of a meeting they did not list themselves in is taken as attending.
+        if partstat is None and str(getattr(ev.get("ORGANIZER"), "email", "")).lower() == email:
+            partstat = "ACCEPTED"
+        if cancelled:
+            skip = "skipped_cancelled"
+        elif partstat is None:
+            skip = "skipped_not_invited"
+        elif partstat not in _KEPT_PARTSTATS:
+            skip = "skipped_declined"  # DECLINED, or DELEGATED to someone else
+        else:
+            skip = None
+        if skip:
+            if not unconfirmed:
+                return skip
+            # Stored earlier, now off for this employee: keep the row but mark it, so the
+            # suggestion builder (which ignores declined/cancelled meetings) stops asking about it.
+            row.response = "cancelled" if cancelled else "declined"
+            return "updated"
+
+        summary = _text(str(ev.get("SUMMARY", "")))
+        text = f"{summary}\n{str(ev.get('DESCRIPTION', ''))}"
+        day = business_date(start_utc)
+        hits: dict[str, str] = {}
+        for m in projects_contract.list_active_memberships(db, user_id=actor.id, on_date=day):
+            p = projects_contract.get_project_summary(db, m.project_id)
+            if p is not None and (_mentions(text, p.code) or _mentions(text, p.name)):
+                hits[p.id] = p.code
+        if len(hits) == 1:
+            (project_id, resource_ref), match_status = next(iter(hits.items())), MatchStatus.MATCHED.value
+        else:
+            project_id, resource_ref = None, ""
+            match_status = (MatchStatus.AMBIGUOUS if hits else MatchStatus.NEEDS_PROJECT).value
+
+        fields = dict(
+            ends_at=end_utc,
+            response=partstat.lower(),
+            detail=summary,
+            project_id=project_id,
+            resource_ref=resource_ref,
+            match_status=match_status,
+        )
+        if row is not None:
+            if not unconfirmed:
+                return "unchanged"
+            for name, value in fields.items():
+                setattr(row, name, value)
+            return "updated"
+        integrations_repo.add_activity(
+            db,
+            ActivityLog(
+                source=EvidenceSource.CALENDAR.value,
+                external_event_id=key,
+                event_type=EvidenceEventType.MEETING.value,
+                external_actor=actor.email,
+                occurred_at=start_utc,
+                user_id=actor.id,
+                **fields,
+            ),
+        )
+        return "imported"
 
     # ---------- Employee evidence ----------
 

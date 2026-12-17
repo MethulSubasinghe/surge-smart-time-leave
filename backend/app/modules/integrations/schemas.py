@@ -34,6 +34,20 @@ class EvidenceAssignRequest(BaseModel):
         return self
 
 
+class CalendarImportOut(BaseModel):
+    """Per-event outcome counts of one .ics import (employee's own; no titles)."""
+
+    imported: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    skipped_cancelled: int = 0
+    skipped_all_day: int = 0
+    skipped_declined: int = 0
+    skipped_not_invited: int = 0
+    skipped_no_end: int = 0
+    skipped_invalid: int = 0
+
+
 # Manager-safe schemas: deliberately no detail, actor, resource or count fields.
 
 
