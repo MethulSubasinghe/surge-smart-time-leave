@@ -55,5 +55,22 @@ class ProjectsContract:
             for p in rows
         ]
 
+    def list_user_active_projects(self, db: Session, user_id: str) -> list[ProjectSummaryDTO]:
+        """Returns active projects where user is an assigned member or the assigned Project Manager."""
+        member_proj_ids = set(project_repo.list_user_active_project_ids(db, user_id))
+        active_projects = project_repo.list_projects(db, status=ProjectStatus.ACTIVE.value)
+        return [
+            ProjectSummaryDTO(
+                id=p.id,
+                code=p.code,
+                name=p.name,
+                department_code=p.department_code,
+                status=p.status,
+                project_manager_id=p.project_manager_id,
+            )
+            for p in active_projects
+            if p.id in member_proj_ids or p.project_manager_id == user_id
+        ]
+
 
 projects_contract = ProjectsContract()

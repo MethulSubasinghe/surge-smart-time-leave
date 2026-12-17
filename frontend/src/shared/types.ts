@@ -37,6 +37,7 @@ export interface UserCapabilities {
   can_submit_account_requests: boolean;
   can_review_account_requests: boolean;
   can_run_security_ops: boolean;
+  can_manage_integrations: boolean;
   can_view_audit_logs: boolean;
   can_view_full_directory: boolean;
   can_export_payroll: boolean;
@@ -195,4 +196,104 @@ export interface Project {
   reviewed_at?: string | null;
   created_at: string;
   updated_at: string;
+  member_count: number;
+  pending_access_request_count: number;
+}
+
+export type WorktoolProvider = "jira" | "github" | "google_calendar";
+export type ConnectionStatus = "disconnected" | "connected" | "error";
+
+export interface OrgConnection {
+  provider: WorktoolProvider;
+  display_name: string;
+  status: ConnectionStatus;
+  base_url: string;
+  organization_name: string;
+  account_email: string;
+  auth_mode: "api_token" | "oauth2" | "service_account";
+  has_secret: boolean;
+  secret_hint: string;
+  has_secondary_secret: boolean;
+  secondary_secret_hint: string;
+  config_json: Record<string, unknown>;
+  connected_by_user_id?: string | null;
+  connected_by_name?: string | null;
+  last_tested_at?: string | null;
+  last_test_status: string;
+  last_test_message: string;
+  updated_at?: string | null;
+}
+
+export interface OrgConnectionPublicStatus {
+  provider: WorktoolProvider;
+  display_name: string;
+  status: ConnectionStatus;
+  target_label: string;
+  discovered_resources: string[];
+}
+
+export interface ConnectionTestResult {
+  provider: WorktoolProvider;
+  reachable: boolean;
+  status: ConnectionStatus;
+  message: string;
+  discovered_resources: string[];
+  tested_at: string;
+}
+
+export interface SectorEmployeeOption {
+  id: string;
+  email: string;
+  full_name: string;
+  role: UserRole;
+  department_code: DepartmentCode;
+  department_name: string;
+  employment_type: EmploymentType;
+  weekly_capacity_hours: number;
+}
+
+export interface ProjectMember {
+  id: string;
+  project_id: string;
+  user_id: string;
+  user_name: string;
+  user_email: string;
+  user_role: UserRole;
+  employment_type: EmploymentType;
+  weekly_capacity_hours: number;
+  role_on_project: string;
+  assigned_by_user_id: string;
+  assigned_by_name: string;
+  is_active: boolean;
+  assigned_at: string;
+}
+
+export type ResourceAccessLevel = "read" | "write" | "admin";
+export type ResourceAccessStatus = "pending" | "granted" | "rejected" | "revoked" | "cancelled";
+
+export interface ResourceAccessRequest {
+  id: string;
+  project_id: string;
+  project_code: string;
+  project_name: string;
+  department_code: DepartmentCode;
+  department_name: string;
+  target_user_id: string;
+  target_user_name: string;
+  target_user_email: string;
+  requested_by_pm_id: string;
+  requested_by_pm_name: string;
+  reviewed_by_it_id?: string | null;
+  reviewed_by_it_name?: string | null;
+  provider: WorktoolProvider;
+  resource_identifier: string;
+  access_level: ResourceAccessLevel;
+  external_username: string;
+  justification: string;
+  status: ResourceAccessStatus;
+  worktool_sync_status: string;
+  worktool_sync_detail: string;
+  review_note: string;
+  created_at: string;
+  reviewed_at?: string | null;
 }

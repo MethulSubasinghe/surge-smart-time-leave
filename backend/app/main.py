@@ -7,6 +7,8 @@ from app.core.config import get_settings
 from app.core.database import Base, SessionLocal, engine
 from app.modules.identity import models as _identity_models  # noqa: F401
 from app.modules.identity.router import router as identity_router
+from app.modules.integrations import models as _integrations_models  # noqa: F401
+from app.modules.integrations.router import router as integrations_router
 from app.modules.projects import models as _projects_models  # noqa: F401
 from app.modules.projects.router import router as projects_router
 from app.seed import seed_surge_organization
@@ -56,12 +58,13 @@ def create_app() -> FastAPI:
         return {
             "status": "ok",
             "architecture": "modular_monolith",
-            "modules_loaded": ["identity", "projects"],
+            "modules_loaded": ["identity", "integrations", "projects"],
             "environment": settings.environment,
         }
 
     # Wire vertical domain modules
     app.include_router(identity_router)
+    app.include_router(integrations_router)
     app.include_router(projects_router)
 
     return app

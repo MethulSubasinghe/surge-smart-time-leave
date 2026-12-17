@@ -113,6 +113,7 @@ class IdentityService:
             can_submit_account_requests=hr,
             can_review_account_requests=it,
             can_run_security_ops=it,
+            can_manage_integrations=it,
             can_view_audit_logs=it or hr or leadership,
             can_view_full_directory=it or hr or leadership,
             can_export_payroll=hr,

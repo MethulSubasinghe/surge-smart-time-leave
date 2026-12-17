@@ -101,6 +101,15 @@ export const AuditLogPage: React.FC = () => {
           <option value="account_request.onboarding_submitted">account_request.onboarding_submitted</option>
           <option value="account_request.deactivation_submitted">account_request.deactivation_submitted</option>
           <option value="account_request.rejected">account_request.rejected</option>
+          <option value="integrations.org_connected">integrations.org_connected</option>
+          <option value="integrations.org_tested">integrations.org_tested</option>
+          <option value="integrations.org_disconnected">integrations.org_disconnected</option>
+          <option value="project.member_assigned">project.member_assigned</option>
+          <option value="project.member_removed">project.member_removed</option>
+          <option value="project.resource_access_requested">project.resource_access_requested</option>
+          <option value="project.resource_access_granted">project.resource_access_granted</option>
+          <option value="project.resource_access_rejected">project.resource_access_rejected</option>
+          <option value="project.resource_access_revoked">project.resource_access_revoked</option>
         </select>
 
         <select

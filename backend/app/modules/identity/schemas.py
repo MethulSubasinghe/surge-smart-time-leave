@@ -38,6 +38,7 @@ class UserCapabilities(BaseModel):
     can_submit_account_requests: bool
     can_review_account_requests: bool
     can_run_security_ops: bool
+    can_manage_integrations: bool
     can_view_audit_logs: bool
     can_view_full_directory: bool
     can_export_payroll: bool

@@ -40,6 +40,14 @@ class UserSummaryDTO:
     def is_leadership(self) -> bool:
         return self.role == UserRole.LEADERSHIP.value and self.department_code == "leadership"
 
+    @property
+    def is_it(self) -> bool:
+        return self.department_code == "it"
+
+    @property
+    def is_hr(self) -> bool:
+        return self.department_code == "hr"
+
 
 @dataclass(frozen=True)
 class PrivacyFlagsDTO:

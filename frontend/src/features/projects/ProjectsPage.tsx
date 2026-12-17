@@ -8,6 +8,7 @@ import {
   Search,
   Send,
   UserCheck,
+  Users,
   X,
   XCircle,
 } from "lucide-react";
@@ -19,6 +20,7 @@ import type {
   ProjectStatus,
 } from "../../shared/types";
 import { useAuth } from "../auth/AuthContext";
+import { ProjectTeamDrawer } from "./ProjectTeamDrawer";
 
 const SECTOR_OPTIONS: { code: DepartmentCode; label: string }[] = [
   { code: "design", label: "Design" },
@@ -56,6 +58,7 @@ export const ProjectsPage: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [teamDrawerProject, setTeamDrawerProject] = useState<Project | null>(null);
 
   // Filters & Sub-tabs
   const [subTab, setSubTab] = useState<ProjectsSubTab>("all");
@@ -520,6 +523,22 @@ export const ProjectsPage: React.FC = () => {
                       </>
                     )}
 
+                    {project.status === "active" && (
+                      <button
+                        type="button"
+                        onClick={() => setTeamDrawerProject(project)}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-4 py-2 transition cursor-pointer"
+                      >
+                        <Users className="w-3.5 h-3.5" />
+                        Team &amp; Access ({project.member_count})
+                        {project.pending_access_request_count > 0 && (
+                          <span className="ml-0.5 rounded-full bg-[#E91D27] text-white text-[10px] font-bold px-1.5 py-0.5">
+                            {project.pending_access_request_count}
+                          </span>
+                        )}
+                      </button>
+                    )}
+
                     {isSectorManager &&
                       (project.status === "pending_approval" || project.status === "active") && (
                         <button
@@ -950,6 +969,15 @@ export const ProjectsPage: React.FC = () => {
             </form>
           </div>
         </div>
+      )}
+
+      {/* Team Staffing & PM -> IT Resource Access Drawer */}
+      {teamDrawerProject && (
+        <ProjectTeamDrawer
+          project={teamDrawerProject}
+          onClose={() => setTeamDrawerProject(null)}
+          onChanged={() => void loadData()}
+        />
       )}
     </div>
   );

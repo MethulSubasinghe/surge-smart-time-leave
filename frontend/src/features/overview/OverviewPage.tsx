@@ -5,12 +5,19 @@ import {
   Clock,
   FileSpreadsheet,
   FolderKanban,
+  Link2,
   ShieldCheck,
   Users,
 } from "lucide-react";
 import { apiRequest } from "../../shared/api/client";
 import type { NavTab } from "../../shared/components/Layout";
-import { EMPLOYMENT_DEFAULTS, ROLE_LABELS, type DepartmentSummary } from "../../shared/types";
+import {
+  EMPLOYMENT_DEFAULTS,
+  ROLE_LABELS,
+  type DepartmentSummary,
+  type Project,
+  type ResourceAccessRequest,
+} from "../../shared/types";
 import { useAuth } from "../auth/AuthContext";
 
 interface OverviewPageProps {
@@ -20,12 +27,24 @@ interface OverviewPageProps {
 export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
   const { user } = useAuth();
   const [departments, setDepartments] = useState<DepartmentSummary[]>([]);
+  const [myProjects, setMyProjects] = useState<Project[]>([]);
+  const [myAccess, setMyAccess] = useState<ResourceAccessRequest[]>([]);
 
   useEffect(() => {
     apiRequest<DepartmentSummary[]>("/api/departments")
       .then(setDepartments)
       .catch(() => setDepartments([]));
-  }, []);
+    if (user && user.role === "employee") {
+      apiRequest<Project[]>("/api/projects/my-assignments")
+        .then(setMyProjects)
+        .catch(() => setMyProjects([]));
+      if (user.department_code !== "hr") {
+        apiRequest<ResourceAccessRequest[]>("/api/projects/resource-requests")
+          .then(setMyAccess)
+          .catch(() => setMyAccess([]));
+      }
+    }
+  }, [user]);
 
   if (!user) return null;
   const caps = user.capabilities;
@@ -156,6 +175,30 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
             </button>
           )}
 
+          {/* Active: IT Worktools & Resource Access */}
+          {caps.can_manage_integrations && (
+            <button
+              type="button"
+              onClick={() => onNavigate("worktools")}
+              className="text-left bg-white rounded-2xl border border-neutral-200/90 hover:border-[#171717] p-6 transition group cursor-pointer"
+            >
+              <div className="flex items-center justify-between mb-4">
+                <div className="w-10 h-10 rounded-xl bg-[#171717] text-white flex items-center justify-center group-hover:bg-[#E91D27] transition-colors">
+                  <Link2 className="w-5 h-5" />
+                </div>
+                <span className="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700">
+                  Live • IT Only
+                </span>
+              </div>
+              <h3 className="font-display text-base font-bold text-[#171717]">
+                Company Worktools &amp; Access
+              </h3>
+              <p className="text-xs text-neutral-500 mt-1.5 leading-relaxed">
+                Connect Surge&apos;s Jira Cloud site, GitHub organization &amp; company calendar and grant PM resource access requests.
+              </p>
+            </button>
+          )}
+
           {/* Active: Security Audit Logs */}
           {caps.can_view_audit_logs && (
             <button
@@ -243,6 +286,54 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
           )}
         </div>
       </div>
+
+      {/* Assigned Projects & Granted Worktool Access (Base Employees) */}
+      {user.role === "employee" && myProjects.length > 0 && (
+        <div className="bg-white rounded-2xl border border-neutral-200/90 p-6 space-y-4">
+          <div className="flex items-center gap-2">
+            <FolderKanban className="w-4 h-4 text-[#E91D27]" />
+            <h2 className="font-display text-base font-bold text-[#171717]">
+              My Assigned Projects &amp; Worktool Access
+            </h2>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            {myProjects.map((proj) => {
+              const projAccess = myAccess.filter((a) => a.project_id === proj.id);
+              return (
+                <div key={proj.id} className="rounded-xl border border-neutral-200/80 p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-bold px-2 py-0.5 rounded bg-neutral-100 text-[#171717]">
+                      {proj.code}
+                    </span>
+                    <span className="text-[11px] font-semibold text-neutral-500">
+                      PM: {proj.project_manager_name}
+                    </span>
+                  </div>
+                  <div className="font-display text-sm font-bold text-[#171717]">{proj.name}</div>
+                  {projAccess.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {projAccess.map((a) => (
+                        <span
+                          key={a.id}
+                          className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                            a.status === "granted"
+                              ? "bg-emerald-50 text-emerald-700"
+                              : a.status === "pending"
+                              ? "bg-amber-100 text-amber-800"
+                              : "bg-neutral-100 text-neutral-500"
+                          }`}
+                        >
+                          {a.provider}: {a.resource_identifier} ({a.status})
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Surge Organizational Units Snapshot */}
       {departments.length > 0 && (
