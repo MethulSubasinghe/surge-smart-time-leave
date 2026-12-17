@@ -1,5 +1,5 @@
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
@@ -30,6 +30,7 @@ from app.modules.projects.schemas import (
     MemberAddRequest,
     MembershipOut,
     ProjectAssignPMRequest,
+    ProjectBriefOut,
     ProjectCreateRequest,
     ProjectManagerOptionOut,
     ProjectOut,
@@ -193,6 +194,21 @@ class ProjectService:
         ]
 
     # ---------- Project Listing & Detail ----------
+
+    def list_my_projects(
+        self, db: Session, actor_user_id: str, ctx: RequestContext, *, on_date: date | None = None
+    ) -> list[ProjectBriefOut]:
+        """Projects the actor is a member of on on_date (default today); any signed-in user."""
+        actor = self._get_actor_summary(db, actor_user_id)
+        day = on_date or business_today()
+        project_ids = {
+            m.project_id for m in project_repo.list_memberships_on(db, user_id=actor.id, on_date=day)
+        }
+        projects = [p for p in (project_repo.get_by_id(db, pid) for pid in project_ids) if p]
+        return [
+            ProjectBriefOut(id=p.id, code=p.code, name=p.name)
+            for p in sorted(projects, key=lambda p: p.code)
+        ]
 
     def list_projects(
         self,

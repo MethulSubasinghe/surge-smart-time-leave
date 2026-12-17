@@ -1,0 +1,55 @@
+from datetime import date
+
+from fastapi import APIRouter, Depends, Query, status
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.modules.identity.models import User
+from app.modules.identity.router import get_current_user, get_request_context
+from app.modules.identity.service import RequestContext
+from app.modules.timesheets.schemas import LineUpdateRequest, ManualLineRequest, SubmitRequest, TimesheetOut
+from app.modules.timesheets.service import timesheet_service
+
+router = APIRouter(tags=["Timesheets"])
+
+
+@router.get("/api/timesheets/me", response_model=TimesheetOut)
+def get_my_timesheet(
+    week_start: date = Query(...),
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return timesheet_service.get_my_week(db, actor.id, week_start)
+
+
+@router.patch("/api/timesheets/lines/{line_id}", response_model=TimesheetOut)
+def update_line(
+    line_id: str,
+    payload: LineUpdateRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return timesheet_service.update_line(db, actor.id, line_id, payload, ctx)
+
+
+@router.post("/api/timesheets/{timesheet_id}/lines", response_model=TimesheetOut, status_code=status.HTTP_201_CREATED)
+def add_manual_line(
+    timesheet_id: str,
+    payload: ManualLineRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return timesheet_service.add_manual_line(db, actor.id, timesheet_id, payload, ctx)
+
+
+@router.post("/api/timesheets/{timesheet_id}/submit", response_model=TimesheetOut)
+def submit_timesheet(
+    timesheet_id: str,
+    payload: SubmitRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return timesheet_service.submit(db, actor.id, timesheet_id, payload, ctx)

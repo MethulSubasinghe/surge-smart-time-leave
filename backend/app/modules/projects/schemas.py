@@ -42,6 +42,12 @@ class ProjectManagerOptionOut(BaseModel):
     weekly_capacity_hours: float
 
 
+class ProjectBriefOut(BaseModel):
+    id: str
+    code: str
+    name: str
+
+
 class ProjectOut(BaseModel):
     id: str
     code: str

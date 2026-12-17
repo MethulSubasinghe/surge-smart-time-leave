@@ -172,6 +172,13 @@ export interface ProjectManagerOption {
   weekly_capacity_hours: number;
 }
 
+// GET /api/projects/mine: projects the caller is a member of on a date.
+export interface ProjectBrief {
+  id: string;
+  code: string;
+  name: string;
+}
+
 export interface Project {
   id: string;
   code: string;
@@ -263,4 +270,88 @@ export interface AccessRequest {
   expires_at?: string | null;
   created_at: string;
   reviewed_at?: string | null;
+}
+
+// ---------- Timesheets (backend/app/modules/timesheets/schemas.py) ----------
+
+export type TimesheetStatus = "draft" | "submitted" | "pm_approved" | "approved" | "returned";
+export type TimesheetLineSource = "calendar" | "jira" | "github" | "manual";
+export type TimesheetLineStatus = "suggested" | "confirmed" | "edited" | "removed";
+
+export interface TimesheetLine {
+  id: string;
+  day: string;
+  project_id: string | null;
+  type: string;
+  hours: number;
+  source: TimesheetLineSource;
+  status: TimesheetLineStatus;
+  was_hours: number | null;
+  note: string;
+  evidence_ids: string[];
+  flags: string[]; // did_you_attend | weak | overlap | estimate
+}
+
+export interface TimesheetDay {
+  day: string;
+  cap_hours: number;
+  total_hours: number;
+  unassigned_hours: number;
+}
+
+export interface TimesheetGroup {
+  project_id: string | null; // null = Internal
+  name: string;
+  lines: TimesheetLine[];
+}
+
+export interface Timesheet {
+  id: string;
+  user_id: string;
+  week_start: string;
+  status: TimesheetStatus;
+  submitted_at: string | null;
+  return_reason: string;
+  days: TimesheetDay[];
+  groups: TimesheetGroup[];
+}
+
+// Body of the submit 422: per-day problems.
+export interface TimesheetSubmitProblems {
+  message: string;
+  days: { day: string; flags: string[] }[]; // over_cap | unanswered_meeting | unassigned
+}
+
+// ---------- Evidence (backend/app/modules/integrations/schemas.py) ----------
+
+export type EvidenceMatchStatus = "matched" | "needs_project" | "ambiguous" | "dismissed";
+
+export interface Evidence {
+  id: string;
+  external_event_id: string;
+  source: "github" | "jira" | "calendar";
+  event_type: "commit" | "pull_request" | "review" | "issue_transition" | "meeting";
+  external_actor: string;
+  resource_ref: string;
+  occurred_at: string;
+  ends_at: string | null;
+  response: string | null;
+  status_from: string | null;
+  status_to: string | null;
+  detail: string;
+  project_id: string | null;
+  match_status: EvidenceMatchStatus;
+  is_demo: boolean;
+}
+
+export interface CalendarImportResult {
+  imported: number;
+  updated: number;
+  unchanged: number;
+  skipped_cancelled: number;
+  skipped_all_day: number;
+  skipped_declined: number;
+  skipped_not_invited: number;
+  skipped_no_end: number;
+  skipped_invalid: number;
 }

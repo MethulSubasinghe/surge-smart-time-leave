@@ -6,11 +6,13 @@ const REFRESH_TOKEN_KEY = "surge_refresh_fallback";
 export class ApiError extends Error {
   status: number;
   detail: string;
+  body: unknown; // raw `detail` from the server, e.g. the submit 422's per-day flags
 
-  constructor(status: number, detail: string) {
+  constructor(status: number, detail: string, body?: unknown) {
     super(detail);
     this.status = status;
     this.detail = detail;
+    this.body = body;
   }
 }
 
@@ -75,7 +77,8 @@ export async function apiRequest<T>(
   { skipAuthRetry = false }: { skipAuthRetry?: boolean } = {}
 ): Promise<T> {
   const headers = new Headers(options.headers || {});
-  if (!headers.has("Content-Type") && options.body) {
+  // FormData needs the browser to set the multipart boundary itself.
+  if (!headers.has("Content-Type") && options.body && !(options.body instanceof FormData)) {
     headers.set("Content-Type", "application/json");
   }
 
@@ -106,7 +109,7 @@ export async function apiRequest<T>(
       if (retry.status === 401 && unauthorizedHandler) {
         unauthorizedHandler();
       }
-      throw new ApiError(retry.status, retryErr);
+      throw retryErr;
     }
     if (unauthorizedHandler) {
       unauthorizedHandler();
@@ -114,8 +117,7 @@ export async function apiRequest<T>(
   }
 
   if (!response.ok) {
-    const detail = await parseError(response);
-    throw new ApiError(response.status, detail);
+    throw await parseError(response);
   }
 
   if (response.status === 204) {
@@ -125,17 +127,20 @@ export async function apiRequest<T>(
   return (await response.json()) as T;
 }
 
-async function parseError(response: Response): Promise<string> {
+async function parseError(response: Response): Promise<ApiError> {
+  const fallback = `Request failed (${response.status})`;
+  let detail: unknown;
   try {
-    const body = await response.json();
-    if (typeof body?.detail === "string") {
-      return body.detail;
-    }
-    if (Array.isArray(body?.detail) && body.detail[0]?.msg) {
-      return String(body.detail[0].msg);
-    }
-    return `Request failed (${response.status})`;
+    detail = (await response.json())?.detail;
   } catch {
-    return `Request failed (${response.status})`;
+    return new ApiError(response.status, fallback);
   }
+  if (typeof detail === "string") {
+    return new ApiError(response.status, detail, detail);
+  }
+  if (Array.isArray(detail) && detail[0]?.msg) {
+    return new ApiError(response.status, String(detail[0].msg), detail);
+  }
+  const message = (detail as { message?: unknown } | null)?.message;
+  return new ApiError(response.status, typeof message === "string" ? message : fallback, detail);
 }

@@ -1,5 +1,6 @@
 import React from "react";
 import {
+  Clock,
   FolderKanban,
   KeyRound,
   LayoutDashboard,
@@ -15,6 +16,7 @@ export type NavTab =
   | "overview"
   | "users"
   | "projects"
+  | "timesheet"
   | "access_requests"
   | "audit_logs"
   | "account";
@@ -50,6 +52,13 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
       label: caps.can_approve_projects ? "Project Approvals" : "Projects",
       icon: <FolderKanban className="w-4 h-4" />,
       visible: caps.can_view_projects,
+    },
+    {
+      id: "timesheet",
+      label: "My timesheet",
+      icon: <Clock className="w-4 h-4" />,
+      // No capability for this yet: everyone but Leadership keeps a weekly timesheet.
+      visible: user.role !== "leadership",
     },
     {
       id: "access_requests",

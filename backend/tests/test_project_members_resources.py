@@ -219,3 +219,41 @@ def test_resources_rbac_duplicates_and_lookup(test_env):
         "/api/security/audit-logs?event_type=project.resource_registered", headers=lead_hdrs
     ).json()
     assert len(events) == 4
+
+
+def test_my_projects_lists_memberships_covering_the_date(test_env):
+    client, _ = test_env
+    tech_hdrs = _auth(_login(client, "tech.manager@surge.global")["access_token"])
+    lead_hdrs = _auth(_login(client, "elena.vance@surge.global")["access_token"])
+    alex = _login(client, "alex.rivera@surge.global")
+    daniel = _login(client, "daniel.okafor@surge.global")
+    daniel_hdrs = _auth(daniel["access_token"])
+
+    vega = _create_tech_vega(client, tech_hdrs, alex["user"]["id"])
+    client.post(f"/api/projects/{vega['id']}/review", headers=lead_hdrs, json={"decision": "approve"})
+
+    # Not a member yet: empty list (also proves "mine" is not captured as a project id)
+    before = client.get("/api/projects/mine", headers=daniel_hdrs)
+    assert before.status_code == 200, before.text
+    assert before.json() == []
+
+    added = client.post(
+        f"/api/projects/{vega['id']}/members", headers=tech_hdrs, json={"user_id": daniel["user"]["id"]}
+    )
+    assert added.status_code == 201, added.text
+
+    today = business_today()
+    mine = client.get("/api/projects/mine", headers=daniel_hdrs).json()
+    assert mine == [{"id": vega["id"], "code": "TECH-VEGA", "name": "Vega Telemetry Engine"}]
+    explicit = client.get(f"/api/projects/mine?on_date={today.isoformat()}", headers=daniel_hdrs)
+    assert explicit.json() == mine
+
+    # Membership starts today: yesterday is outside it
+    yesterday = (today - timedelta(days=1)).isoformat()
+    assert client.get(f"/api/projects/mine?on_date={yesterday}", headers=daniel_hdrs).json() == []
+
+    # Other employees do not see it
+    liam_hdrs = _auth(_login(client, "liam.perera@surge.global")["access_token"])
+    assert vega["id"] not in [p["id"] for p in client.get("/api/projects/mine", headers=liam_hdrs).json()]
+
+    assert client.get("/api/projects/mine").status_code == 401

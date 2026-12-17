@@ -1,3 +1,5 @@
+from datetime import date
+
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
@@ -13,6 +15,7 @@ from app.modules.projects.schemas import (
     MemberAddRequest,
     MembershipOut,
     ProjectAssignPMRequest,
+    ProjectBriefOut,
     ProjectCreateRequest,
     ProjectManagerOptionOut,
     ProjectOut,
@@ -32,6 +35,17 @@ def list_sector_pms(
     ctx: RequestContext = Depends(get_request_context),
 ):
     return project_service.list_sector_pms(db, actor.id, ctx)
+
+
+# Declared before /api/projects/{project_id} so "mine" is not read as an id.
+@router.get("/api/projects/mine", response_model=list[ProjectBriefOut])
+def list_my_projects(
+    on_date: date | None = Query(default=None),
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.list_my_projects(db, actor.id, ctx, on_date=on_date)
 
 
 @router.get("/api/projects", response_model=list[ProjectOut])

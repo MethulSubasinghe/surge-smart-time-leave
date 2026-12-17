@@ -1,0 +1,375 @@
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
+
+from fastapi import HTTPException, status
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.dates import BUSINESS_TZ, business_today
+from app.modules.identity.contracts import UserSummaryDTO, identity_contract
+from app.modules.identity.service import RequestContext
+from app.modules.integrations.contracts import EvidenceDTO, integrations_contract
+from app.modules.projects.contracts import projects_contract
+from app.modules.timesheets.models import (
+    LineSource,
+    LineStatus,
+    Timesheet,
+    TimesheetLine,
+    TimesheetStatus,
+)
+from app.modules.timesheets.repository import timesheet_repo
+from app.modules.timesheets.schemas import (
+    DayOut,
+    GroupOut,
+    LineOut,
+    LineUpdateRequest,
+    ManualLineRequest,
+    SubmitRequest,
+    TimesheetOut,
+)
+from app.modules.timesheets.suggestions import EvidenceItem, build_suggestions
+
+QUARTER = Decimal("0.25")
+EDITABLE = {TimesheetStatus.DRAFT.value, TimesheetStatus.RETURNED.value}
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _week_start_utc(week_start: date) -> datetime:
+    return datetime.combine(week_start, time.min, tzinfo=BUSINESS_TZ).astimezone(timezone.utc)
+
+
+def _week_days(week_start: date) -> list[date]:
+    return [week_start + timedelta(days=n) for n in range(7)]
+
+
+def _day_cap(weekly_capacity_hours: float, day: date) -> Decimal:
+    """weekly / 5 on weekdays in whole quarters, floored (as in suggestions.py); weekends 0."""
+    if day.weekday() >= 5:
+        return Decimal(0)
+    return Decimal(int(Decimal(str(weekly_capacity_hours)) * 4 / 5)) / 4
+
+
+def _item(e: EvidenceDTO) -> EvidenceItem:
+    return EvidenceItem(
+        id=e.id,
+        kind=e.event_type,
+        project_id=e.project_id,
+        start=e.occurred_at,
+        end=e.ends_at,
+        response=e.response,
+        ref=e.issue_key,
+        status_to=e.status_to,
+    )
+
+
+def _day_totals(lines: list[TimesheetLine]) -> dict[date, Decimal]:
+    totals: dict[date, Decimal] = {}
+    for ln in lines:
+        if ln.status != LineStatus.REMOVED.value:
+            totals[ln.day] = totals.get(ln.day, Decimal(0)) + ln.hours
+    return totals
+
+
+def _unprocessable(detail) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=detail)
+
+
+def _line_out(ln: TimesheetLine) -> LineOut:
+    return LineOut(
+        id=ln.id,
+        day=ln.day,
+        project_id=ln.project_id,
+        type=ln.type,
+        hours=float(ln.hours),
+        source=LineSource(ln.source),
+        status=LineStatus(ln.status),
+        was_hours=float(ln.was_hours) if ln.was_hours is not None else None,
+        note=ln.note,
+        evidence_ids=list(ln.evidence_ids or []),
+        flags=list(ln.flags or []),
+    )
+
+
+class TimesheetService:
+    """Weekly timesheet: suggestions refreshed on every open of an editable sheet, line edits, manual lines and submission."""
+
+    def _get_actor_summary(self, db: Session, user_id: str) -> UserSummaryDTO:
+        summary = identity_contract.get_user_summary(db, user_id)
+        if summary is None or not summary.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Account is inactive or no longer exists.",
+            )
+        return summary
+
+    def _deny(
+        self, db: Session, actor: UserSummaryDTO, ctx: RequestContext, detail: str, *, metadata: dict | None = None
+    ) -> None:
+        identity_contract.record_audit_log(
+            db,
+            event_type="rbac.denied",
+            status="denied",
+            detail=detail,
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json=metadata or {},
+        )
+        db.commit()
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+
+    def _audit(self, db: Session, actor: UserSummaryDTO, ctx: RequestContext, event_type: str, metadata: dict) -> None:
+        identity_contract.record_audit_log(
+            db,
+            event_type=event_type,
+            status="success",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json=metadata,
+        )
+
+    def _editable_sheet(self, db: Session, actor: UserSummaryDTO, timesheet_id: str) -> Timesheet:
+        sheet = timesheet_repo.get(db, timesheet_id)
+        if sheet is None or sheet.user_id != actor.id:
+            # Someone else's timesheet looks exactly like a missing one.
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Timesheet not found.")
+        if sheet.status not in EDITABLE:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"This timesheet is {sheet.status} and can no longer be edited.",
+            )
+        return sheet
+
+    def _check_hours(self, hours: Decimal) -> None:
+        if hours % QUARTER:
+            raise _unprocessable("Hours must be in 0.25h steps.")
+
+    def _check_cap(
+        self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, day: date, hours: Decimal, *, exclude: str | None = None
+    ) -> None:
+        lines = [ln for ln in timesheet_repo.list_lines(db, timesheet_id=sheet.id) if ln.id != exclude]
+        total = _day_totals(lines).get(day, Decimal(0)) + hours
+        cap = _day_cap(actor.weekly_capacity_hours, day)
+        if total > cap:
+            raise _unprocessable(f"{day.isoformat()} would total {total:g}h, over its {cap:g}h cap.")
+
+    # ---------- Read ----------
+
+    def get_my_week(self, db: Session, actor_user_id: str, week_start: date) -> TimesheetOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        if week_start.weekday() != 5:
+            raise _unprocessable("week_start must be a Saturday (weeks run Saturday to Friday).")
+        sheet = timesheet_repo.get_for_week(db, user_id=actor.id, week_start=week_start)
+        if sheet is None:
+            sheet = Timesheet(user_id=actor.id, week_start=week_start)
+            try:
+                timesheet_repo.add(db, sheet)
+            except IntegrityError:  # a simultaneous first open created it: use that one
+                db.rollback()
+                sheet = timesheet_repo.get_for_week(db, user_id=actor.id, week_start=week_start)
+        if sheet.status in EDITABLE and identity_contract.get_privacy_flags(db, actor.id).timesheet_suggestions_enabled:
+            self._sync_suggestions(db, actor, sheet)
+        db.commit()
+        return self._serialize(db, actor, sheet)
+
+    def _sync_suggestions(self, db: Session, actor: UserSummaryDTO, sheet: Timesheet) -> None:
+        """Rebuild the week from evidence; lines the employee touched stay, untouched suggestions follow the evidence."""
+        start = _week_start_utc(sheet.week_start)
+        end = start + timedelta(days=7)
+        # From 7 days earlier, so a Jira window opened last week still fills this one (suggestions.py).
+        evidence = integrations_contract.list_evidence_for_user(
+            db, user_id=actor.id, start_utc=start - timedelta(days=7), end_utc=end
+        )
+        now = _utcnow()
+        week = build_suggestions(
+            [_item(e) for e in evidence if e.match_status == "matched" and e.occurred_at < now],
+            week_start=sheet.week_start,
+            weekly_capacity_hours=actor.weekly_capacity_hours,
+            now=now if now < end else None,  # an unfinished week ends open Jira windows now
+        )
+
+        def key(day, project_id, source, evidence_ids) -> tuple:
+            return day, project_id, source, tuple(sorted(evidence_ids or []))
+
+        kept, stale = [], {}
+        for ln in timesheet_repo.list_lines(db, timesheet_id=sheet.id):
+            if ln.status != LineStatus.SUGGESTED.value or ln.source == LineSource.MANUAL.value:
+                kept.append(ln)  # confirmed, edited, removed or manual
+            else:
+                stale.setdefault(key(ln.day, ln.project_id, ln.source, ln.evidence_ids), []).append(ln)
+        # Per source: a confirmed Jira line lists the meeting inside its window, but the meeting keeps its own line.
+        covered: dict[str, set] = {}
+        for ln in kept:
+            covered.setdefault(ln.source, set()).update(ln.evidence_ids or [])
+
+        for day in week.values():
+            for s in day.lines:
+                if covered.get(s.source, set()).intersection(s.evidence_ids):
+                    continue  # the employee already answered for this evidence
+                same = stale.get(key(s.day, s.project_id, s.source, s.evidence_ids))
+                if same:
+                    ln = same.pop()
+                    ln.type, ln.hours, ln.flags = s.type, s.hours, list(s.flags)
+                    continue
+                timesheet_repo.add(db, TimesheetLine(
+                    timesheet_id=sheet.id, day=s.day, project_id=s.project_id, type=s.type, hours=s.hours,
+                    source=s.source, status=LineStatus.SUGGESTED.value,
+                    evidence_ids=list(s.evidence_ids), flags=list(s.flags),
+                ))
+        for leftovers in stale.values():
+            for ln in leftovers:
+                timesheet_repo.delete(db, ln)
+
+    def _serialize(self, db: Session, actor: UserSummaryDTO, sheet: Timesheet) -> TimesheetOut:
+        lines = timesheet_repo.list_lines(db, timesheet_id=sheet.id)
+        totals = _day_totals(lines)
+        days = []
+        for day in _week_days(sheet.week_start):
+            cap, total = _day_cap(actor.weekly_capacity_hours, day), totals.get(day, Decimal(0))
+            days.append(DayOut(day=day, cap_hours=float(cap), total_hours=float(total),
+                               unassigned_hours=float(max(cap - total, Decimal(0)))))
+
+        by_project: dict[str | None, list[LineOut]] = {}
+        for ln in lines:
+            by_project.setdefault(ln.project_id, []).append(_line_out(ln))
+        groups = []
+        for project_id, group_lines in by_project.items():
+            if project_id is not None:
+                project = projects_contract.get_project_summary(db, project_id)
+                groups.append(GroupOut(project_id=project_id, name=project.name if project else "Unknown project",
+                                       lines=group_lines))
+        groups.sort(key=lambda g: g.name)
+        groups.append(GroupOut(project_id=None, name="Internal", lines=by_project.get(None, [])))
+
+        return TimesheetOut(
+            id=sheet.id,
+            user_id=sheet.user_id,
+            week_start=sheet.week_start,
+            status=TimesheetStatus(sheet.status),
+            submitted_at=sheet.submitted_at,
+            return_reason=sheet.return_reason,
+            days=days,
+            groups=groups,
+        )
+
+    # ---------- Write ----------
+
+    def add_manual_line(
+        self, db: Session, actor_user_id: str, timesheet_id: str, payload: ManualLineRequest, ctx: RequestContext
+    ) -> TimesheetOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        sheet = self._editable_sheet(db, actor, timesheet_id)
+        if payload.day not in _week_days(sheet.week_start):
+            raise _unprocessable("The day is outside this timesheet's week.")
+        if payload.day > business_today():
+            raise _unprocessable("Future days cannot be logged yet.")
+        self._check_hours(payload.hours)
+        self._check_cap(db, actor, sheet, payload.day, payload.hours)
+        if payload.project_id and not projects_contract.is_member(
+            db, user_id=actor.id, project_id=payload.project_id, on_date=payload.day
+        ):
+            self._deny(
+                db,
+                actor,
+                ctx,
+                f"You were not a member of that project on {payload.day.isoformat()}.",
+                metadata={"timesheet_id": sheet.id, "project_id": payload.project_id},
+            )
+        line = TimesheetLine(
+            timesheet_id=sheet.id,
+            day=payload.day,
+            project_id=payload.project_id,
+            type=payload.type.strip(),
+            hours=payload.hours,
+            source=LineSource.MANUAL.value,
+            status=LineStatus.CONFIRMED.value,
+            note=payload.note,
+        )
+        timesheet_repo.add(db, line)
+        self._audit(db, actor, ctx, "timesheet.line_added", {
+            "timesheet_id": sheet.id, "line_id": line.id, "day": payload.day.isoformat(),
+            "project_id": payload.project_id, "hours": str(payload.hours),
+        })
+        db.commit()
+        return self._serialize(db, actor, sheet)
+
+    def update_line(
+        self, db: Session, actor_user_id: str, line_id: str, payload: LineUpdateRequest, ctx: RequestContext
+    ) -> TimesheetOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        line = timesheet_repo.get_line(db, line_id)
+        sheet = timesheet_repo.get(db, line.timesheet_id) if line else None
+        if line is None or sheet is None or sheet.user_id != actor.id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Line not found.")
+        self._editable_sheet(db, actor, sheet.id)
+
+        if line.status == LineStatus.REMOVED.value and payload.hours is not None and payload.status != "confirmed":
+            raise _unprocessable("Restore the line first.")
+        hours = line.hours if payload.hours is None else payload.hours
+        self._check_hours(hours)
+        old_counted = Decimal(0) if line.status == LineStatus.REMOVED.value else line.hours
+        if hours != line.hours and line.source != LineSource.MANUAL.value and line.was_hours is None:
+            line.was_hours = line.hours  # keep the original suggestion for the approver
+        if payload.status == LineStatus.REMOVED.value:
+            new_status = LineStatus.REMOVED.value
+        elif line.was_hours is not None and line.was_hours != hours:
+            new_status = LineStatus.EDITED.value
+        elif payload.status == LineStatus.CONFIRMED.value or hours != line.hours:
+            new_status = LineStatus.CONFIRMED.value
+        else:
+            new_status = line.status
+        if new_status != LineStatus.REMOVED.value and hours > old_counted:  # cutting hours never needs the cap check
+            self._check_cap(db, actor, sheet, line.day, hours, exclude=line.id)
+
+        line.hours, line.status = hours, new_status
+        if payload.note is not None:
+            line.note = payload.note
+        self._audit(db, actor, ctx, "timesheet.line_edited", {
+            "timesheet_id": sheet.id, "line_id": line.id, "status": new_status, "hours": str(hours),
+            "was_hours": str(line.was_hours) if line.was_hours is not None else None,
+        })
+        db.commit()
+        return self._serialize(db, actor, sheet)
+
+    def submit(
+        self, db: Session, actor_user_id: str, timesheet_id: str, payload: SubmitRequest, ctx: RequestContext
+    ) -> TimesheetOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        sheet = self._editable_sheet(db, actor, timesheet_id)
+        lines = timesheet_repo.list_lines(db, timesheet_id=sheet.id)
+        totals = _day_totals(lines)
+
+        problems: dict[date, set[str]] = {}
+        for ln in lines:
+            if ln.status == LineStatus.SUGGESTED.value and "did_you_attend" in (ln.flags or []):
+                problems.setdefault(ln.day, set()).add("unanswered_meeting")
+        for day in _week_days(sheet.week_start):
+            cap, total = _day_cap(actor.weekly_capacity_hours, day), totals.get(day, Decimal(0))
+            if total > cap:
+                problems.setdefault(day, set()).add("over_cap")
+            elif total < cap and not payload.acknowledge_under_cap:
+                problems.setdefault(day, set()).add("unassigned")
+        if problems:
+            raise _unprocessable({
+                "message": "Fix the flagged days before submitting: answer every 'did you attend?' line, "
+                           "keep each day within its cap, and place Unassigned hours "
+                           "(or acknowledge a short day).",
+                "days": [{"day": d.isoformat(), "flags": sorted(f)} for d, f in sorted(problems.items())],
+            })
+
+        sheet.status, sheet.submitted_at = TimesheetStatus.SUBMITTED.value, _utcnow()
+        self._audit(db, actor, ctx, "timesheet.submitted", {
+            "timesheet_id": sheet.id, "week_start": sheet.week_start.isoformat(),
+            "acknowledge_under_cap": payload.acknowledge_under_cap,
+        })
+        db.commit()
+        return self._serialize(db, actor, sheet)
+
+
+timesheet_service = TimesheetService()
