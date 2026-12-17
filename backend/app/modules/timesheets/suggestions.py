@@ -1,0 +1,188 @@
+"""
+Pure suggestion builder (US18), following sprint-1-flow-concept.md 5.1.
+
+Turns one employee's matched evidence into suggested timesheet lines per business day:
+accepted meetings first, then Jira "In Progress" blocks, then GitHub sessions outside any
+block, then unanswered/tentative meetings as "did you attend?" questions. Overlapping time
+counts once (earlier placement wins), each line is rounded to the nearest 0.25h, the day is
+capped at weekly_capacity_hours / 5 and what is left is Unassigned. Weekend days have cap 0
+and get no lines, whatever their evidence. No database access.
+"""
+
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
+
+from app.core.dates import BUSINESS_TZ
+
+QUARTER = 15 * 60  # seconds in 0.25h
+SESSION_GAP = timedelta(hours=2)
+SESSION_LEAD = timedelta(minutes=30)
+GITHUB_KINDS = {"commit", "pull_request", "review"}
+IN_PROGRESS_STATUSES = {"in progress"}
+ZERO_HOUR_FLAGS = {"did_you_attend", "overlap"}  # lines kept at 0h so the employee still sees the question
+
+
+@dataclass(frozen=True)
+class EvidenceItem:
+    """Shape of a matched integrations ActivityLog row (times may be UTC or any aware tz).
+
+    For Jira transitions, callers must pass the issue key as `ref`, parsed from
+    ActivityLog.external_event_id (`jira:<ISSUE-KEY>:<change_id>`), not resource_ref:
+    transitions are paired into In Progress windows per ref, so a shared ref mixes issues.
+    """
+
+    id: str
+    kind: str  # commit | pull_request | review | issue_transition | meeting
+    project_id: str | None
+    start: datetime  # ActivityLog.occurred_at
+    end: datetime | None = None  # meetings only
+    response: str | None = None  # meetings only
+    ref: str = ""  # Jira issue key, pairs transitions into windows
+    status_to: str | None = None
+
+
+@dataclass(frozen=True)
+class SuggestedLine:
+    day: date
+    project_id: str
+    type: str  # client meeting | development
+    source: str  # calendar | jira | github
+    hours: Decimal
+    flags: tuple[str, ...]  # did_you_attend | overlap | weak | estimate
+    evidence_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class DaySuggestion:
+    day: date
+    cap_hours: Decimal
+    lines: tuple[SuggestedLine, ...]
+    unassigned_hours: Decimal
+
+
+Interval = tuple[datetime, datetime]
+
+
+def _local(dt: datetime) -> datetime:
+    # Naive values are UTC, as in app.core.dates.business_date.
+    return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).astimezone(BUSINESS_TZ)
+
+
+def _at(day: date, t: time) -> datetime:
+    return datetime.combine(day, t, tzinfo=BUSINESS_TZ)
+
+
+def _subtract(pieces: list[Interval], cuts: list[Interval]) -> list[Interval]:
+    for cs, ce in cuts:
+        pieces = [p for s, e in pieces for p in ((s, min(e, cs)), (max(s, ce), e)) if p[0] < p[1]]
+    return pieces
+
+
+def _seconds(pieces: list[Interval]) -> int:
+    return int(sum((e - s).total_seconds() for s, e in pieces))
+
+
+def _jira_windows(items: list[EvidenceItem]) -> list[tuple[EvidenceItem, datetime | None, str | None]]:
+    """(opening transition, close time or None, closing id) for each In Progress window."""
+    by_ref: dict[str, list[EvidenceItem]] = {}
+    for it in sorted(items, key=lambda i: _local(i.start)):
+        by_ref.setdefault(it.ref, []).append(it)
+    windows = []
+    for seq in by_ref.values():
+        for i, it in enumerate(seq):
+            if (it.status_to or "").casefold() in IN_PROGRESS_STATUSES:
+                nxt = seq[i + 1] if i + 1 < len(seq) else None
+                windows.append((it, _local(nxt.start) if nxt else None, nxt.id if nxt else None))
+    return windows
+
+
+def build_suggestions(
+    items: list[EvidenceItem],
+    *,
+    week_start: date,
+    weekly_capacity_hours: float | Decimal,
+    working_hours: tuple[time, time] = (time(9), time(17)),
+    lunch: tuple[time, time] = (time(12), time(12, 30)),
+    now: datetime | None = None,
+) -> dict[date, DaySuggestion]:
+    """Suggestions for each day of the Saturday-Friday week.
+
+    Days outside the week are dropped, but a Jira window opened before week_start still fills
+    the week, so the caller must load evidence from 7 days before week_start. `now` ends windows
+    still In Progress (default: the week's Friday at the end of working hours).
+    """
+    # shortcut: a window opened more than 7 days before week_start is missed, load from its opener if that matters.
+    # Evidence with no project (needs_project / ambiguous) stays out, so its time is Unassigned.
+    items = [i for i in items if i.project_id]
+    weekday_cap = int(Decimal(str(weekly_capacity_hours)) * 3600 / 5 / QUARTER)  # whole quarters, floored
+
+    days = [week_start + timedelta(days=n) for n in range(7)]
+    now = _local(now) if now else _at(days[-1], working_hours[1])
+    # (day, priority, start, project, type, source, pieces, flags, evidence ids)
+    candidates: list[tuple] = []
+
+    meetings = [
+        i for i in items
+        if i.kind == "meeting" and i.end and (i.response or "").casefold() not in ("declined", "cancelled")
+    ]
+    for m in meetings:
+        response = (m.response or "").casefold()
+        s, e = _local(m.start), _local(m.end)
+        accepted = response == "accepted"
+        candidates.append((s.date(), 0 if accepted else 3, s, m.project_id, "client meeting",
+                           "calendar", [(s, e)], () if accepted else ("did_you_attend",), (m.id,)))
+
+    # Raw windows with their project: same-project GitHub points inside them add nothing.
+    blocks: list[tuple[datetime, datetime, str]] = []
+    # Only same-project commits, PRs, reviews and accepted meetings prove a block; a tentative one cannot.
+    activity = [i for i in items if i.kind in GITHUB_KINDS] + [
+        m for m in meetings if (m.response or "").casefold() == "accepted"
+    ]
+    for opening, close, close_id in _jira_windows([i for i in items if i.kind == "issue_transition"]):
+        project_id, start = opening.project_id, _local(opening.start)
+        end = close or now  # closed and unclosed windows follow the same per-day rule below
+        blocks.append((start, end, project_id))
+        day = start.date()
+        while day <= end.date():
+            # Each day's piece is clipped to working hours less lunch and judged on its own activity.
+            lo, hi = max(start, _at(day, working_hours[0])), min(end, _at(day, working_hours[1]))
+            inside = tuple(a.id for a in activity if a.project_id == project_id and lo <= _local(a.start) < hi)
+            pieces = _subtract([(lo, hi)], [(_at(day, lunch[0]), _at(day, lunch[1]))])  # also drops an empty clip
+            candidates.append((day, 1, start, project_id, "development", "jira", pieces,
+                               () if inside else ("weak",), (opening.id, *((close_id,) if close_id else ()), *inside)))
+            day += timedelta(days=1)
+
+    points: dict[str, list[EvidenceItem]] = {}
+    for p in sorted((i for i in items if i.kind in GITHUB_KINDS), key=lambda i: _local(i.start)):
+        if not any(s <= _local(p.start) < e and pid == p.project_id for s, e, pid in blocks):
+            points.setdefault(p.project_id, []).append(p)
+    for project_id, seq in points.items():
+        sessions: list[list[EvidenceItem]] = []
+        for p in seq:
+            if sessions and _local(p.start) - _local(sessions[-1][-1].start) < SESSION_GAP:
+                sessions[-1].append(p)
+            else:
+                sessions.append([p])
+        for sess in sessions:
+            s, e = _local(sess[0].start) - SESSION_LEAD, _local(sess[-1].start)
+            candidates.append((_local(sess[0].start).date(), 2, s, project_id, "development", "github",
+                               [(s, e)], ("estimate",), tuple(p.id for p in sess)))
+
+    result: dict[date, DaySuggestion] = {}
+    for day in days:
+        cap = weekday_cap if day.weekday() < 5 else 0
+        left, taken, lines = cap, [], []
+        for _, _, _, project_id, type_, source, pieces, flags, ids in sorted(
+            (c for c in candidates if c[0] == day and cap), key=lambda c: (c[1], c[2])
+        ):
+            free = _subtract(pieces, taken)
+            taken += free
+            if _seconds(free) < _seconds(pieces):  # lost time to an earlier-placed line
+                flags = (*flags, "overlap")
+            quarters = min((_seconds(free) + QUARTER // 2) // QUARTER, left)  # nearest 0.25h, ties up
+            if quarters or ZERO_HOUR_FLAGS.intersection(flags):
+                left -= quarters
+                lines.append(SuggestedLine(day, project_id, type_, source, Decimal(quarters) / 4, flags, ids))
+        result[day] = DaySuggestion(day, Decimal(cap) / 4, tuple(lines), Decimal(left) / 4)
+    return result
