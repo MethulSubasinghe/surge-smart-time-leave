@@ -60,3 +60,6 @@ npm run build
 - **Design Employee (Part-Time)**: `liam.perera@surge.global` (20h/wk contracted part-time)
 - **Robotics Employee (Consultant)**: `devon.silva@surge.global` (40h/wk fixed-term consultant)
 - **Leadership**: `elena.vance@surge.global` (Executive read-only org & audit overview)
+
+## Deployment
+Run the whole stack (PostgreSQL, backend, frontend on `http://localhost:8080`) with `docker compose up -d --build`. For hosting under the team domain with HTTPS, environment variables, the GitHub and Jira webhooks, the database reset and the demo replay fallback, follow [docs/deployment.md](docs/deployment.md).

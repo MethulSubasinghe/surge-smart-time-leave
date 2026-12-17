@@ -1,0 +1,41 @@
+# Local / demo stack. Real secrets go in backend/.env (git-ignored), never in this file.
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: surge
+      POSTGRES_PASSWORD: surge-local-only   # placeholder; db is not published outside the compose network
+      POSTGRES_DB: surge
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U surge -d surge"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build: ./backend
+    env_file:
+      - path: backend/.env
+        required: false
+    environment:
+      # Overrides DATABASE_URL from backend/.env. Export DATABASE_URL in the shell to use hosted Postgres instead.
+      DATABASE_URL: ${DATABASE_URL:-postgresql://surge:surge-local-only@db:5432/surge}
+      # Port 8000 is not published; only nginx on the compose network reaches the backend.
+      FORWARDED_ALLOW_IPS: "*"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "8080:80"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+volumes:
+  pgdata:
