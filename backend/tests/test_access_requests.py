@@ -7,9 +7,9 @@ IT_EMAIL = "it.manager@surge.global"
 
 
 def _atlas_with_resources(client, alex_hdrs, tech_hdrs, member_ids: list[str]) -> tuple[dict, dict]:
-    """Seeded active TECH-ATLAS (PM Alex): add members, register the four TC-10 resources."""
+    """Seeded active TECH-NOVA (PM Alex): add members, register the four TC-10 resources."""
     atlas = next(
-        p for p in client.get("/api/projects", headers=alex_hdrs).json() if p["code"] == "TECH-ATLAS"
+        p for p in client.get("/api/projects", headers=alex_hdrs).json() if p["code"] == "TECH-NOVA"
     )
     for uid in member_ids:
         resp = client.post(f"/api/projects/{atlas['id']}/members", headers=tech_hdrs, json={"user_id": uid})

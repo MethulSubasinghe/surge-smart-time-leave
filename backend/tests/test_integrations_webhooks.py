@@ -48,7 +48,7 @@ def world(test_env, monkeypatch):
     users = {u.email.split("@")[0]: u for u in db.query(User).all()}
     maya, daniel = users["maya.fernando"], users["daniel.okafor"]
     alex, tech = users["alex.rivera"], users["tech.manager"]
-    atlas = db.query(Project).filter_by(code="TECH-ATLAS").one()
+    atlas = db.query(Project).filter_by(code="TECH-NOVA").one()
     orbit = Project(
         code="TECH-ORBIT",
         name="Orbit",
@@ -409,9 +409,9 @@ def test_evidence_own_rows_assign_and_manager_presence(world):
     body = resp.json()
     assert "detail" not in resp.text and secret_message not in resp.text and "nova" not in resp.text
     days = {p["project_code"]: {d["day"]: d["has_evidence"] for d in p["days"]} for p in body["projects"]}
-    assert set(days) == {"TECH-ATLAS", "TECH-ORBIT"}
-    assert days["TECH-ATLAS"][DAY.isoformat()] is True and days["TECH-ORBIT"][DAY.isoformat()] is True
-    assert sum(days["TECH-ATLAS"].values()) == 1  # one flag for the day, never a count
+    assert set(days) == {"TECH-NOVA", "TECH-ORBIT"}
+    assert days["TECH-NOVA"][DAY.isoformat()] is True and days["TECH-ORBIT"][DAY.isoformat()] is True
+    assert sum(days["TECH-NOVA"].values()) == 1  # one flag for the day, never a count
     for schema in (EvidencePresenceOut, ProjectPresenceOut, DayPresenceOut):
         assert "detail" not in schema.model_fields
 
@@ -455,5 +455,5 @@ def test_colombo_midnight_commit_lands_in_the_new_week(world):
         f"/api/integrations/evidence-presence?user_id={ids['maya']}&week_start={WEEK.isoformat()}", headers=lead_hdrs
     )
     assert resp.status_code == 200, resp.text
-    atlas = next(p for p in resp.json()["projects"] if p["project_code"] == "TECH-ATLAS")
+    atlas = next(p for p in resp.json()["projects"] if p["project_code"] == "TECH-NOVA")
     assert {d["day"]: d["has_evidence"] for d in atlas["days"]}[WEEK.isoformat()] is True

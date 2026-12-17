@@ -28,7 +28,7 @@ def world(test_env):
     db = SessionLocal()
     users = {u.email.split("@")[0]: u for u in db.query(User).all()}
     maya, alex, tech = users["maya.fernando"], users["alex.rivera"], users["tech.manager"]
-    atlas = db.query(Project).filter_by(code="TECH-ATLAS").one()
+    atlas = db.query(Project).filter_by(code="TECH-NOVA").one()
     orbit = Project(
         code="TECH-ORBIT",
         name="Orbit",

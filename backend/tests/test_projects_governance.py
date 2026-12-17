@@ -80,9 +80,9 @@ def test_manager_create_project_assign_pm_and_leadership_confirm(test_env):
         "/api/projects",
         headers=tech_hdrs,
         json={
-            "code": "tech-nova",
-            "name": "Nova Telemetry Engine",
-            "client_name": "Nova Systems",
+            "code": "tech-vega",
+            "name": "Vega Telemetry Engine",
+            "client_name": "Vega Systems",
             "description": "Real-time event telemetry pipeline.",
             "project_manager_id": alex_id,
             "start_date": "2027-01-10",
@@ -92,7 +92,7 @@ def test_manager_create_project_assign_pm_and_leadership_confirm(test_env):
     )
     assert create_resp.status_code == 201, create_resp.text
     created = create_resp.json()
-    assert created["code"] == "TECH-NOVA"
+    assert created["code"] == "TECH-VEGA"
     assert created["status"] == "pending_approval"
     assert created["department_code"] == "technology"
     assert created["project_manager_id"] == alex_id
@@ -141,12 +141,12 @@ def test_manager_create_project_assign_pm_and_leadership_confirm(test_env):
     # Assigned PM sees the active project in their list
     pm_projects = client.get("/api/projects", headers=pm_hdrs)
     assert pm_projects.status_code == 200
-    assert any(p["code"] == "TECH-NOVA" and p["status"] == "active" for p in pm_projects.json())
+    assert any(p["code"] == "TECH-VEGA" and p["status"] == "active" for p in pm_projects.json())
 
     # Audit trail contains both creation_requested and approved events
     logs = client.get("/api/security/audit-logs?event_type=project.approved", headers=lead_hdrs)
     assert logs.status_code == 200
-    assert any(l["metadata_json"].get("project_code") == "TECH-NOVA" for l in logs.json())
+    assert any(l["metadata_json"].get("project_code") == "TECH-VEGA" for l in logs.json())
 
 
 def test_project_rbac_sector_isolation_rejection_and_cancel(test_env):

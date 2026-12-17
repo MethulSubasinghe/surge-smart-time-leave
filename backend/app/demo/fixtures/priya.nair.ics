@@ -1,0 +1,14 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Surge Demo//Replay fixtures//EN
+BEGIN:VEVENT
+UID:demo-priya-rover-sim-review
+DTSTAMP:20261201T000000Z
+DTSTART;TZID=Asia/Colombo:{d3 14:00}
+DTEND;TZID=Asia/Colombo:{d3 15:00}
+SUMMARY:Rover sim bench review
+ORGANIZER;CN=Malik Fernando:mailto:malik.fernando@surge.global
+ATTENDEE;CN=Priya Nair;PARTSTAT=ACCEPTED:mailto:priya.nair@surge.global
+STATUS:CONFIRMED
+END:VEVENT
+END:VCALENDAR

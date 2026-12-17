@@ -170,7 +170,7 @@ If the live webhooks fail on demo day, replay the recorded, signed demo deliveri
 docker compose exec backend python -m app.demo.replay
 ```
 
-Optional: `--week-start YYYY-MM-DD`. Running it twice adds nothing the second time. Inside the container the default `DEMO_REPLAY_BASE_URL=http://localhost:8000` is correct; leave it unset.
+Optional: `--week-start YYYY-MM-DD` (a Saturday) and `--base-url URL`. Running it twice adds nothing the second time. Inside the container the default `DEMO_REPLAY_BASE_URL=http://localhost:8000` is correct; leave it unset.
 
 ## After the demo
 

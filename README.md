@@ -61,5 +61,9 @@ npm run build
 - **Robotics Employee (Consultant)**: `devon.silva@surge.global` (40h/wk fixed-term consultant)
 - **Leadership**: `elena.vance@surge.global` (Executive read-only org & audit overview)
 
+## Demo World and Backup Replay (US32)
+- The seed creates the fictional projects **TECH-NOVA** (renamed from `TECH-ATLAS`; Jira `NOVA`, repo `Surge-Global-PPPM/Nova`), **TECH-ORBIT**, **DES-LUMEN** and **ROB-ROVER** with their members, resources and placeholder tool accounts (`DEMO_TOOL_ACCOUNTS` in `backend/app/seed.py`). An existing local database still holds `TECH-ATLAS`: **reset it** (delete `backend/surge_time_leave_dev.db`, or see [docs/deployment.md](docs/deployment.md) section 8).
+- Backup replay (needs `GITHUB_WEBHOOK_SECRET` and `JIRA_WEBHOOK_SECRET` set to the server's values): `cd backend && .venv/bin/python -m app.demo.replay [--week-start YYYY-MM-DD] [--base-url URL]`. Running it twice for the same week adds nothing.
+
 ## Deployment
 Run the whole stack (PostgreSQL, backend, frontend on `http://localhost:8080`) with `docker compose up -d --build`. For hosting under the team domain with HTTPS, environment variables, the GitHub and Jira webhooks, the database reset and the demo replay fallback, follow [docs/deployment.md](docs/deployment.md).

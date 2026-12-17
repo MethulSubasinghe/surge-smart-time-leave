@@ -12,13 +12,13 @@ def _project_by_code(client, headers, code: str) -> dict:
     return next(p for p in resp.json() if p["code"] == code)
 
 
-def _create_tech_nova(client, tech_hdrs, alex_id: str) -> dict:
+def _create_tech_vega(client, tech_hdrs, alex_id: str) -> dict:
     resp = client.post(
         "/api/projects",
         headers=tech_hdrs,
         json={
-            "code": "TECH-NOVA",
-            "name": "Nova Telemetry Engine",
+            "code": "TECH-VEGA",
+            "name": "Vega Telemetry Engine",
             "project_manager_id": alex_id,
             "justification": "Signed SOW for Q1 engineering delivery.",
         },
@@ -37,15 +37,15 @@ def test_members_lifecycle_tc07_tc08_and_removal(test_env):
     liam = _login(client, "liam.perera@surge.global")
     maya_id, daniel_id = maya["user"]["id"], daniel["user"]["id"]
 
-    nova = _create_tech_nova(client, tech_hdrs, alex["user"]["id"])
-    members_url = f"/api/projects/{nova['id']}/members"
+    vega = _create_tech_vega(client, tech_hdrs, alex["user"]["id"])
+    members_url = f"/api/projects/{vega['id']}/members"
 
     # TC-07: pending_approval project cannot take members
     pending = client.post(members_url, headers=tech_hdrs, json={"user_id": maya_id})
     assert pending.status_code == 409, pending.text
 
     approve = client.post(
-        f"/api/projects/{nova['id']}/review", headers=lead_hdrs, json={"decision": "approve"}
+        f"/api/projects/{vega['id']}/review", headers=lead_hdrs, json={"decision": "approve"}
     )
     assert approve.status_code == 200, approve.text
 
@@ -85,16 +85,16 @@ def test_members_lifecycle_tc07_tc08_and_removal(test_env):
     db = SessionLocal()
     try:
         today = business_today()
-        assert projects_contract.is_member(db, user_id=maya_id, project_id=nova["id"], on_date=today)
+        assert projects_contract.is_member(db, user_id=maya_id, project_id=vega["id"], on_date=today)
         assert not projects_contract.is_member(
-            db, user_id=maya_id, project_id=nova["id"], on_date=today + timedelta(days=1)
+            db, user_id=maya_id, project_id=vega["id"], on_date=today + timedelta(days=1)
         )
         assert not projects_contract.is_member(
-            db, user_id=maya_id, project_id=nova["id"], on_date=today - timedelta(days=1)
+            db, user_id=maya_id, project_id=vega["id"], on_date=today - timedelta(days=1)
         )
         assert [m.project_id for m in projects_contract.list_active_memberships(
             db, user_id=daniel_id, on_date=today + timedelta(days=30)
-        )] == [nova["id"]]
+        )] == [vega["id"]]
     finally:
         db.close()
 
@@ -108,7 +108,7 @@ def test_members_lifecycle_tc07_tc08_and_removal(test_env):
     db = SessionLocal()
     try:
         rows = projects_contract.list_active_memberships(db, user_id=maya_id, on_date=business_today())
-        assert [m.project_id for m in rows].count(nova["id"]) == 1
+        assert [m.project_id for m in rows].count(vega["id"]) == 1
     finally:
         db.close()
 
@@ -119,8 +119,8 @@ def test_non_sector_manager_cannot_add_member_and_is_audited(test_env):
     alex_hdrs = _auth(_login(client, "alex.rivera@surge.global")["access_token"])
     design_hdrs = _auth(_login(client, "design.manager@surge.global")["access_token"])
     maya_id = _login(client, "maya.fernando@surge.global")["user"]["id"]
-    atlas = _project_by_code(client, lead_hdrs, "TECH-ATLAS")
-    url = f"/api/projects/{atlas['id']}/members"
+    nova = _project_by_code(client, lead_hdrs, "TECH-NOVA")
+    url = f"/api/projects/{nova['id']}/members"
 
     # PM (not a sector manager) and another sector's manager are both refused
     assert client.post(url, headers=alex_hdrs, json={"user_id": maya_id}).status_code == 403
@@ -129,7 +129,7 @@ def test_non_sector_manager_cannot_add_member_and_is_audited(test_env):
     logs = client.get("/api/security/audit-logs?event_type=rbac.denied", headers=lead_hdrs)
     assert logs.status_code == 200
     assert any(
-        l["metadata_json"].get("project_id") == atlas["id"]
+        l["metadata_json"].get("project_id") == nova["id"]
         and l["actor_email"] == "alex.rivera@surge.global"
         for l in logs.json()
     )
@@ -143,42 +143,42 @@ def test_resources_rbac_duplicates_and_lookup(test_env):
     alex_hdrs = _auth(alex["access_token"])
     nina_hdrs = _auth(_login(client, "nina.kaur@surge.global")["access_token"])
 
-    atlas = _project_by_code(client, lead_hdrs, "TECH-ATLAS")
-    atlas_url = f"/api/projects/{atlas['id']}/resources"
+    nova = _project_by_code(client, lead_hdrs, "TECH-NOVA")
+    nova_url = f"/api/projects/{nova['id']}/resources"
 
-    # PM of another project (Nina, DES-AURORA) cannot register on TECH-ATLAS
-    other_pm = client.post(atlas_url, headers=nina_hdrs, json={"kind": "jira_project", "ref": "nova"})
+    # PM of another project (Nina, DES-AURORA) cannot register on TECH-NOVA
+    other_pm = client.post(nova_url, headers=nina_hdrs, json={"kind": "jira_project", "ref": "nova"})
     assert other_pm.status_code == 403
 
     # Pending project: even its own PM cannot register
-    nova = _create_tech_nova(client, tech_hdrs, alex["user"]["id"])
-    nova_url = f"/api/projects/{nova['id']}/resources"
+    vega = _create_tech_vega(client, tech_hdrs, alex["user"]["id"])
+    vega_url = f"/api/projects/{vega['id']}/resources"
     assert client.post(
-        nova_url, headers=alex_hdrs, json={"kind": "github_repo", "ref": "surge/nova-api"}
+        vega_url, headers=alex_hdrs, json={"kind": "github_repo", "ref": "surge/nova-api"}
     ).status_code == 409
-    client.post(f"/api/projects/{nova['id']}/review", headers=lead_hdrs, json={"decision": "approve"})
+    client.post(f"/api/projects/{vega['id']}/review", headers=lead_hdrs, json={"decision": "approve"})
 
     # TC-10: Jira key normalised, "NOVA" duplicates "nova"
-    first = client.post(atlas_url, headers=alex_hdrs, json={"kind": "jira_project", "ref": " nova "})
+    first = client.post(nova_url, headers=alex_hdrs, json={"kind": "jira_project", "ref": " nova "})
     assert first.status_code == 201, first.text
     assert first.json()["ref"] == "NOVA"
-    dup = client.post(atlas_url, headers=alex_hdrs, json={"kind": "jira_project", "ref": "NOVA"})
+    dup = client.post(nova_url, headers=alex_hdrs, json={"kind": "jira_project", "ref": "NOVA"})
     assert dup.status_code == 409
 
     # Malformed repo and unknown kind are rejected
     assert client.post(
-        atlas_url, headers=alex_hdrs, json={"kind": "github_repo", "ref": "not-a-repo"}
+        nova_url, headers=alex_hdrs, json={"kind": "github_repo", "ref": "not-a-repo"}
     ).status_code == 400
-    assert client.post(atlas_url, headers=alex_hdrs, json={"kind": "ftp", "ref": "x"}).status_code == 422
+    assert client.post(nova_url, headers=alex_hdrs, json={"kind": "ftp", "ref": "x"}).status_code == 422
 
     # Same repo on two projects; lookup is case-insensitive and returns both
-    repo_atlas = client.post(
-        atlas_url, headers=alex_hdrs, json={"kind": "github_repo", "ref": "Surge/Nova-API"}
+    repo_nova = client.post(
+        nova_url, headers=alex_hdrs, json={"kind": "github_repo", "ref": "Surge/Nova-API"}
     )
-    assert repo_atlas.status_code == 201
-    assert repo_atlas.json()["ref"] == "surge/nova-api"
+    assert repo_nova.status_code == 201
+    assert repo_nova.json()["ref"] == "surge/nova-api"
     assert client.post(
-        nova_url, headers=alex_hdrs, json={"kind": "github_repo", "ref": "surge/nova-api"}
+        vega_url, headers=alex_hdrs, json={"kind": "github_repo", "ref": "surge/nova-api"}
     ).status_code == 201
 
     db = SessionLocal()
@@ -186,14 +186,14 @@ def test_resources_rbac_duplicates_and_lookup(test_env):
         found = projects_contract.find_projects_for_resource(
             db, kind="github_repo", ref="SURGE/nova-api"
         )
-        assert {p.code for p in found} == {"TECH-ATLAS", "TECH-NOVA"}
+        assert {p.code for p in found} == {"TECH-NOVA", "TECH-VEGA"}
     finally:
         db.close()
 
-    # Retire on ATLAS: lookup now only returns NOVA; Nina cannot retire
-    rid = repo_atlas.json()["id"]
-    assert client.post(f"{atlas_url}/{rid}/retire", headers=nina_hdrs).status_code == 403
-    retired = client.post(f"{atlas_url}/{rid}/retire", headers=alex_hdrs)
+    # Retire on Nova: lookup now only returns Vega; Nina cannot retire
+    rid = repo_nova.json()["id"]
+    assert client.post(f"{nova_url}/{rid}/retire", headers=nina_hdrs).status_code == 403
+    retired = client.post(f"{nova_url}/{rid}/retire", headers=alex_hdrs)
     assert retired.status_code == 200
     assert retired.json()["status"] == "retired"
     db = SessionLocal()
@@ -201,17 +201,17 @@ def test_resources_rbac_duplicates_and_lookup(test_env):
         found = projects_contract.find_projects_for_resource(
             db, kind="github_repo", ref="surge/nova-api"
         )
-        assert [p.code for p in found] == ["TECH-NOVA"]
+        assert [p.code for p in found] == ["TECH-VEGA"]
     finally:
         db.close()
 
     # Registering a retired ref again reactivates the same row
-    again = client.post(atlas_url, headers=alex_hdrs, json={"kind": "github_repo", "ref": "surge/nova-api"})
+    again = client.post(nova_url, headers=alex_hdrs, json={"kind": "github_repo", "ref": "surge/nova-api"})
     assert again.status_code == 201, again.text
     assert again.json()["id"] == rid
     assert again.json()["status"] == "active"
 
-    listed = client.get(atlas_url, headers=tech_hdrs)
+    listed = client.get(nova_url, headers=tech_hdrs)
     assert listed.status_code == 200
     assert {r["ref"] for r in listed.json()} == {"NOVA", "surge/nova-api"}
 

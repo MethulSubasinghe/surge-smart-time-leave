@@ -11,7 +11,7 @@ from app.modules.integrations import models as _integrations_models  # noqa: F40
 from app.modules.integrations.router import router as integrations_router
 from app.modules.projects import models as _projects_models  # noqa: F401
 from app.modules.projects.router import router as projects_router
-from app.seed import seed_surge_organization
+from app.seed import seed_demo_world, seed_surge_organization
 
 
 @asynccontextmanager
@@ -22,6 +22,7 @@ async def lifespan(_app: FastAPI):
         db = SessionLocal()
         try:
             seed_surge_organization(db)
+            seed_demo_world(db)
         finally:
             db.close()
     yield

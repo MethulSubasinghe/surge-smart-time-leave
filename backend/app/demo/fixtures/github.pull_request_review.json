@@ -1,0 +1,30 @@
+[
+  {
+    "action": "submitted",
+    "review": {
+      "id": "@num orbit-review",
+      "user": {
+        "login": "@github maya.fernando"
+      },
+      "state": "approved",
+      "body": "Looks good",
+      "submitted_at": "@at d6 14:00"
+    },
+    "pull_request": {
+      "number": "@num orbit-pr-sync",
+      "title": "Sync status indicator",
+      "state": "open"
+    },
+    "repository": {
+      "name": "orbit-app",
+      "full_name": "Surge-Global-PPPM/orbit-app",
+      "private": true,
+      "owner": {
+        "login": "Surge-Global-PPPM"
+      }
+    },
+    "sender": {
+      "login": "@github maya.fernando"
+    }
+  }
+]

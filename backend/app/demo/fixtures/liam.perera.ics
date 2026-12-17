@@ -1,0 +1,14 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Surge Demo//Replay fixtures//EN
+BEGIN:VEVENT
+UID:demo-liam-lumen-workshop
+DTSTAMP:20261201T000000Z
+DTSTART;TZID=Asia/Colombo:{d2 14:00}
+DTEND;TZID=Asia/Colombo:{d2 15:00}
+SUMMARY:Lumen brand workshop
+ORGANIZER;CN=Nina Kaur:mailto:nina.kaur@surge.global
+ATTENDEE;CN=Liam Perera;PARTSTAT=ACCEPTED:mailto:liam.perera@surge.global
+STATUS:CONFIRMED
+END:VEVENT
+END:VCALENDAR
