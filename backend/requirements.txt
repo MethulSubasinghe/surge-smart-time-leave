@@ -10,3 +10,4 @@ cryptography>=44.0.0
 httpx>=0.28.0
 python-multipart>=0.0.18
 pytest>=8.3.0
+icalendar>=7,<8

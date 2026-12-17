@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
-from app.modules.identity.models import DepartmentKind, UserRole
+from app.modules.identity.models import DepartmentCode, DepartmentKind, UserRole
 from app.modules.identity.repository import identity_repo
 
 
@@ -39,6 +39,14 @@ class UserSummaryDTO:
     @property
     def is_leadership(self) -> bool:
         return self.role == UserRole.LEADERSHIP.value and self.department_code == "leadership"
+
+    @property
+    def is_it(self) -> bool:
+        return self.department_code == DepartmentCode.IT.value
+
+    @property
+    def is_hr(self) -> bool:
+        return self.department_code == DepartmentCode.HR.value
 
 
 @dataclass(frozen=True)
