@@ -41,6 +41,9 @@ export interface UserCapabilities {
   can_view_full_directory: boolean;
   can_export_payroll: boolean;
   is_project_manager: boolean;
+  can_create_projects: boolean;
+  can_approve_projects: boolean;
+  can_view_projects: boolean;
 }
 
 export interface User {
@@ -156,3 +159,40 @@ export const EMPLOYMENT_DEFAULTS: Record<EmploymentType, { hours: number; label:
   intern: { hours: 30, label: "Intern", paidLeave: true },
   consultant: { hours: 40, label: "Consultant", paidLeave: false },
 };
+
+export type ProjectStatus = "pending_approval" | "active" | "rejected" | "cancelled";
+
+export interface ProjectManagerOption {
+  id: string;
+  email: string;
+  full_name: string;
+  department_code: DepartmentCode;
+  department_name: string;
+  weekly_capacity_hours: number;
+}
+
+export interface Project {
+  id: string;
+  code: string;
+  name: string;
+  client_name: string;
+  description: string;
+  department_code: DepartmentCode;
+  department_name: string;
+  status: ProjectStatus;
+  created_by_user_id: string;
+  created_by_name: string;
+  created_by_email: string;
+  project_manager_id: string;
+  project_manager_name: string;
+  project_manager_email: string;
+  reviewed_by_user_id?: string | null;
+  reviewed_by_name?: string | null;
+  start_date?: string | null;
+  end_date?: string | null;
+  justification: string;
+  review_note: string;
+  reviewed_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}

@@ -105,6 +105,7 @@ class IdentityService:
         it = self.is_it(user)
         hr = self.is_hr(user)
         leadership = self.is_leadership(user)
+        sector_mgr = self.is_sector_manager(user)
         is_pm = self.is_project_manager(user)
         return UserCapabilities(
             can_manage_users=it or hr,
@@ -116,6 +117,9 @@ class IdentityService:
             can_view_full_directory=it or hr or leadership,
             can_export_payroll=hr,
             is_project_manager=is_pm,
+            can_create_projects=sector_mgr,
+            can_approve_projects=leadership,
+            can_view_projects=leadership or sector_mgr or is_pm,
         )
 
     def serialize_user(self, user: User, *, include_privacy: bool = False) -> UserOut:
@@ -363,13 +367,13 @@ class IdentityService:
         featured_emails = [
             ("it.manager@surge.global", "IT Security & Access", "Approve HR onboarding/termination requests, unlocks, password resets & Audit Logs"),
             ("hr.manager@surge.global", "HR Source of Truth", "Submit onboarding/termination requests to IT, edit profiles/contracts & Audit Logs"),
-            ("tech.manager@surge.global", "Sector Manager (Tech)", "Technology department roster & oversight"),
-            ("design.manager@surge.global", "Sector Manager (Design)", "Design department roster & sector isolation"),
-            ("alex.rivera@surge.global", "Project Manager (Tech)", "Standalone Technology Project Manager reporting to Sector Manager"),
+            ("tech.manager@surge.global", "Sector Manager (Tech)", "Technology roster, create projects & assign sector PMs for Leadership approval"),
+            ("design.manager@surge.global", "Sector Manager (Design)", "Design roster, create projects & assign sector PMs for Leadership approval"),
+            ("alex.rivera@surge.global", "Project Manager (Tech)", "Standalone Technology Project Manager with assigned sector projects"),
             ("maya.fernando@surge.global", "Intern (30h/wk)", "Technology intern with fixed-term contract & 30h contracted hours"),
             ("liam.perera@surge.global", "Part-Time (20h/wk)", "Design employee with 20h/wk contracted hours"),
             ("devon.silva@surge.global", "Consultant (40h/wk)", "Robotics fixed-term consultant (unpaid leave terms)"),
-            ("elena.vance@surge.global", "Leadership", "Executive read-only org directory & security audit overview"),
+            ("elena.vance@surge.global", "Leadership", "Confirm/reject Manager project creation requests, org directory & audit overview"),
         ]
         result: list[DemoAccountOut] = []
         for email, badge, summary in featured_emails:

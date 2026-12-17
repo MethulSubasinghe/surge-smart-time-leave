@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
-from app.modules.identity.models import UserRole
+from app.modules.identity.models import DepartmentKind, UserRole
 from app.modules.identity.repository import identity_repo
 
 
@@ -21,6 +21,7 @@ class UserSummaryDTO:
     role: str
     department_code: str
     department_name: str
+    department_kind: str
     employment_type: str
     weekly_capacity_hours: float
     paid_leave_eligible: bool
@@ -30,6 +31,14 @@ class UserSummaryDTO:
     @property
     def is_project_manager(self) -> bool:
         return self.role == UserRole.PROJECT_MANAGER.value
+
+    @property
+    def is_sector_manager(self) -> bool:
+        return self.role == UserRole.MANAGER.value and self.department_kind == DepartmentKind.SECTOR.value
+
+    @property
+    def is_leadership(self) -> bool:
+        return self.role == UserRole.LEADERSHIP.value and self.department_code == "leadership"
 
 
 @dataclass(frozen=True)
@@ -42,7 +51,7 @@ class PrivacyFlagsDTO:
 
 
 class IdentityContract:
-    """Read-only public query facade exposed by modules/identity."""
+    """Public query & audit facade exposed by modules/identity."""
 
     def get_user_summary(self, db: Session, user_id: str) -> UserSummaryDTO | None:
         user = identity_repo.get_user_by_id(db, user_id)
@@ -55,6 +64,7 @@ class IdentityContract:
             role=user.role,
             department_code=user.department.code,
             department_name=user.department.name,
+            department_kind=user.department.kind,
             employment_type=user.employment_type,
             weekly_capacity_hours=user.weekly_capacity_hours,
             paid_leave_eligible=user.paid_leave_eligible,
@@ -80,6 +90,47 @@ class IdentityContract:
             if summary:
                 result.append(summary)
         return result
+
+    def list_sector_project_managers(self, db: Session, department_code: str) -> list[UserSummaryDTO]:
+        users = identity_repo.list_users(
+            db,
+            department_code=department_code,
+            role=UserRole.PROJECT_MANAGER.value,
+            is_active=True,
+        )
+        result: list[UserSummaryDTO] = []
+        for user in users:
+            summary = self.get_user_summary(db, user.id)
+            if summary:
+                result.append(summary)
+        return result
+
+    def record_audit_log(
+        self,
+        db: Session,
+        *,
+        event_type: str,
+        status: str,
+        detail: str = "",
+        actor_user_id: str | None = None,
+        actor_email: str | None = None,
+        target_user_id: str | None = None,
+        ip_address: str = "",
+        user_agent: str = "",
+        metadata_json: dict | None = None,
+    ) -> None:
+        identity_repo.add_audit_log(
+            db,
+            event_type=event_type,
+            status=status,
+            detail=detail,
+            actor_user_id=actor_user_id,
+            actor_email=actor_email,
+            target_user_id=target_user_id,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            metadata_json=metadata_json or {},
+        )
 
 
 identity_contract = IdentityContract()

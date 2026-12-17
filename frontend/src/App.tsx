@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { AuthProvider, useAuth } from "./features/auth/AuthContext";
 import { LoginPage } from "./features/auth/LoginPage";
 import { OverviewPage } from "./features/overview/OverviewPage";
+import { ProjectsPage } from "./features/projects/ProjectsPage";
 import { AuditLogPage } from "./features/security/AuditLogPage";
 import { AccountSecurityPage } from "./features/users/AccountSecurityPage";
 import { UserManagementPage } from "./features/users/UserManagementPage";
@@ -34,6 +35,7 @@ const AuthenticatedShell: React.FC = () => {
     <Layout activeTab={activeTab} onSelectTab={setActiveTab}>
       {activeTab === "overview" && <OverviewPage onNavigate={setActiveTab} />}
       {activeTab === "users" && <UserManagementPage />}
+      {activeTab === "projects" && <ProjectsPage />}
       {activeTab === "audit_logs" && <AuditLogPage />}
       {activeTab === "account" && <AccountSecurityPage />}
     </Layout>

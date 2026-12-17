@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime, timezone
 
 from sqlalchemy.orm import Session
 
@@ -17,6 +17,8 @@ from app.modules.identity.models import (
     UserRole,
 )
 from app.modules.identity.repository import identity_repo
+from app.modules.projects.models import Project, ProjectStatus
+from app.modules.projects.repository import project_repo
 
 DEFAULT_DEMO_PASSWORD = "SurgeGlobal2026!"
 
@@ -130,7 +132,7 @@ def seed_surge_organization(db: Session) -> None:
         return user
 
     # 1. Leadership (executive only — no department manager, no standard employees)
-    ensure_user(
+    leadership_user = ensure_user(
         email="elena.vance@surge.global",
         full_name="Elena Vance",
         role=UserRole.LEADERSHIP,
@@ -212,7 +214,7 @@ def seed_surge_organization(db: Session) -> None:
     )
 
     # 4. Sector Project Managers & Employees across all 4 employment types
-    ensure_user(
+    alex_pm = ensure_user(
         email="alex.rivera@surge.global",
         full_name="Alex Rivera",
         role=UserRole.PROJECT_MANAGER,
@@ -254,7 +256,7 @@ def seed_surge_organization(db: Session) -> None:
         contract_start=date(2025, 2, 1),
         manager=design_manager,
     )
-    ensure_user(
+    nina_pm = ensure_user(
         email="nina.kaur@surge.global",
         full_name="Nina Kaur",
         role=UserRole.PROJECT_MANAGER,
@@ -266,6 +268,16 @@ def seed_surge_organization(db: Session) -> None:
     )
 
     ensure_user(
+        email="tara.sen@surge.global",
+        full_name="Tara Sen",
+        role=UserRole.PROJECT_MANAGER,
+        dept_code=DepartmentCode.MARKETING,
+        job_title="Campaign Project Manager",
+        employment_type=EmploymentType.FULL_TIME,
+        contract_start=date(2024, 5, 1),
+        manager=marketing_manager,
+    )
+    ensure_user(
         email="rohan.dias@surge.global",
         full_name="Rohan Dias",
         role=UserRole.EMPLOYEE,
@@ -276,6 +288,16 @@ def seed_surge_organization(db: Session) -> None:
         manager=marketing_manager,
     )
 
+    ensure_user(
+        email="malik.fernando@surge.global",
+        full_name="Malik Fernando",
+        role=UserRole.PROJECT_MANAGER,
+        dept_code=DepartmentCode.ROBOTICS,
+        job_title="Robotics Program Manager",
+        employment_type=EmploymentType.FULL_TIME,
+        contract_start=date(2024, 6, 15),
+        manager=robotics_manager,
+    )
     ensure_user(
         email="devon.silva@surge.global",
         full_name="Devon Silva",
@@ -320,6 +342,45 @@ def seed_surge_organization(db: Session) -> None:
                     "contract_end_date": "2027-06-20",
                 },
                 reason="New Q1 Design cohort intern approved by HR; awaiting IT credential provisioning.",
+            )
+        )
+
+    # 6. Seed sample projects (one Leadership-approved active project + one pending confirmation)
+    existing_projects = project_repo.list_projects(db)
+    if not existing_projects:
+        db.add(
+            Project(
+                code="TECH-ATLAS",
+                name="ATLAS Cloud Platform Modernization",
+                client_name="Surge Enterprise Client",
+                description="Core API modernization, zero-downtime Postgres migration, and telemetry rollout.",
+                department_code=DepartmentCode.TECHNOLOGY.value,
+                department_name="Technology",
+                status=ProjectStatus.ACTIVE.value,
+                created_by_user_id=tech_manager.id,
+                project_manager_id=alex_pm.id,
+                reviewed_by_user_id=leadership_user.id,
+                start_date=date(2026, 11, 1),
+                end_date=date(2027, 4, 30),
+                justification="Signed SOW for Q4–Q2 enterprise cloud delivery.",
+                review_note="Approved by Executive Leadership; budget and PM allocation confirmed.",
+                reviewed_at=datetime.now(timezone.utc),
+            )
+        )
+        db.add(
+            Project(
+                code="DES-AURORA",
+                name="Aurora Design System & Brand Refresh",
+                client_name="Aurora FinTech",
+                description="End-to-end component library, accessibility audit, and interactive brand portal.",
+                department_code=DepartmentCode.DESIGN.value,
+                department_name="Design",
+                status=ProjectStatus.PENDING_APPROVAL.value,
+                created_by_user_id=design_manager.id,
+                project_manager_id=nina_pm.id,
+                start_date=date(2027, 1, 5),
+                end_date=date(2027, 3, 31),
+                justification="New Q1 Design engagement requested by Aurora FinTech; Nina Kaur assigned to lead delivery.",
             )
         )
 

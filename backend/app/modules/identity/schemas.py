@@ -42,6 +42,9 @@ class UserCapabilities(BaseModel):
     can_view_full_directory: bool
     can_export_payroll: bool
     is_project_manager: bool
+    can_create_projects: bool
+    can_approve_projects: bool
+    can_view_projects: bool
 
 
 class UserOut(BaseModel):

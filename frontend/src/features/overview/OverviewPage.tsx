@@ -4,6 +4,7 @@ import {
   Building2,
   Clock,
   FileSpreadsheet,
+  FolderKanban,
   ShieldCheck,
   Users,
 } from "lucide-react";
@@ -57,7 +58,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
               {user.manager_name
                 ? `Reporting to ${user.manager_name} (${user.department_name} Manager)`
                 : user.role === "leadership"
-                ? "Executive Leadership (organization-wide read-only visibility)"
+                ? "Executive Leadership (project creation approval, org directory & audit oversight)"
                 : `Department Manager for ${user.department_name}`}
             </p>
           </div>
@@ -119,6 +120,38 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
                   : caps.can_edit_users
                   ? "Edit employee details & contracts (source of truth) and send onboarding/termination requests to IT for execution."
                   : "Review your department team, contracted weekly hours, and reporting lines."}
+              </p>
+            </button>
+          )}
+
+          {/* Active: Projects & Leadership Governance */}
+          {caps.can_view_projects && (
+            <button
+              type="button"
+              onClick={() => onNavigate("projects")}
+              className="text-left bg-white rounded-2xl border border-neutral-200/90 hover:border-[#171717] p-6 transition group cursor-pointer"
+            >
+              <div className="flex items-center justify-between mb-4">
+                <div className="w-10 h-10 rounded-xl bg-[#171717] text-white flex items-center justify-center group-hover:bg-[#E91D27] transition-colors">
+                  <FolderKanban className="w-5 h-5" />
+                </div>
+                <span className="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700">
+                  Live • Part 1
+                </span>
+              </div>
+              <h3 className="font-display text-base font-bold text-[#171717]">
+                {caps.can_approve_projects
+                  ? "Project Creation Approvals"
+                  : caps.can_create_projects
+                  ? "Projects & PM Assignment"
+                  : "My Assigned Projects"}
+              </h3>
+              <p className="text-xs text-neutral-500 mt-1.5 leading-relaxed">
+                {caps.can_approve_projects
+                  ? "Confirm or reject project creation requests submitted by Sector Managers across all client sectors."
+                  : caps.can_create_projects
+                  ? "Create sector projects, assign a Project Manager, and submit to Leadership for confirmation."
+                  : "View projects assigned to you and their Leadership confirmation status."}
               </p>
             </button>
           )}
