@@ -6,6 +6,7 @@ MUST import only from this module instead of touching identity repositories/tabl
 """
 
 from dataclasses import dataclass
+from datetime import date
 
 from sqlalchemy.orm import Session
 
@@ -27,6 +28,7 @@ class UserSummaryDTO:
     paid_leave_eligible: bool
     manager_id: str | None
     is_active: bool
+    contract_end_date: date | None
 
     @property
     def is_project_manager(self) -> bool:
@@ -78,6 +80,7 @@ class IdentityContract:
             paid_leave_eligible=user.paid_leave_eligible,
             manager_id=user.manager_id,
             is_active=user.is_active,
+            contract_end_date=user.contract_end_date,
         )
 
     def get_privacy_flags(self, db: Session, user_id: str) -> PrivacyFlagsDTO:

@@ -10,7 +10,12 @@ from datetime import date
 
 from sqlalchemy.orm import Session
 
-from app.modules.projects.models import Project, ProjectMembership, ProjectStatus
+from app.modules.projects.models import (
+    ExternalIdentityStatus,
+    Project,
+    ProjectMembership,
+    ProjectStatus,
+)
 from app.modules.projects.repository import project_repo
 
 
@@ -87,6 +92,20 @@ class ProjectsContract:
             if project is not None:
                 result.append(_summary(project))
         return result
+
+    def find_user_by_external_handle(
+        self, db: Session, *, provider: str, handle: str | None = None, email: str | None = None
+    ) -> str | None:
+        """User id for a linked tool account: by handle first, then by email (None if no match)."""
+        if handle:
+            identity = project_repo.find_identity_by_handle(db, provider=provider, handle=handle)
+            if identity is not None and identity.status == ExternalIdentityStatus.LINKED.value:
+                return identity.user_id
+        if email:
+            identity = project_repo.get_linked_identity_by_email(db, provider=provider, email=email)
+            if identity is not None:
+                return identity.user_id
+        return None
 
     def list_active_projects(
         self, db: Session, *, department_code: str | None = None

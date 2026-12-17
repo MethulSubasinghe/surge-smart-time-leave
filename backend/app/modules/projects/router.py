@@ -5,7 +5,11 @@ from app.core.database import get_db
 from app.modules.identity.models import User
 from app.modules.identity.router import get_current_user, get_request_context
 from app.modules.identity.service import RequestContext
+from app.modules.projects.models import AccessRequestStatus
 from app.modules.projects.schemas import (
+    AccessRequestCreateRequest,
+    AccessRequestOut,
+    AccessRequestReviewRequest,
     MemberAddRequest,
     MembershipOut,
     ProjectAssignPMRequest,
@@ -179,3 +183,52 @@ def retire_project_resource(
     ctx: RequestContext = Depends(get_request_context),
 ):
     return project_service.retire_resource(db, actor.id, project_id, resource_id, ctx)
+
+
+# ---------- Access Requests (PM requests, IT reviews) ----------
+
+
+@router.get("/api/projects/{project_id}/access-requests", response_model=list[AccessRequestOut])
+def list_project_access_requests(
+    project_id: str,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.list_project_access_requests(db, actor.id, project_id, ctx)
+
+
+@router.post(
+    "/api/projects/{project_id}/access-requests",
+    response_model=AccessRequestOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_access_request(
+    project_id: str,
+    payload: AccessRequestCreateRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.create_access_request(db, actor.id, project_id, payload, ctx)
+
+
+@router.get("/api/access-requests", response_model=list[AccessRequestOut])
+def list_access_queue(
+    status_filter: AccessRequestStatus | None = Query(default=None, alias="status"),
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.list_access_queue(db, actor.id, ctx, status_filter=status_filter)
+
+
+@router.post("/api/access-requests/{request_id}/review", response_model=AccessRequestOut)
+def review_access_request(
+    request_id: str,
+    payload: AccessRequestReviewRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.review_access_request(db, actor.id, request_id, payload, ctx)

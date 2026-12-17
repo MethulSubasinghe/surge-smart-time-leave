@@ -45,6 +45,7 @@ class UserCapabilities(BaseModel):
     can_create_projects: bool
     can_approve_projects: bool
     can_view_projects: bool
+    can_review_access_requests: bool
 
 
 class UserOut(BaseModel):

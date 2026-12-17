@@ -1,8 +1,10 @@
 from datetime import date, datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, EmailStr, Field
 
 from app.modules.projects.models import (
+    AccessRequestStatus,
+    AccessRequestType,
     MembershipStatus,
     ProjectStatus,
     ResourceKind,
@@ -96,3 +98,38 @@ class ResourceOut(BaseModel):
     status: ResourceStatus
     created_by_user_id: str
     created_at: datetime
+
+
+class AccessRequestCreateRequest(BaseModel):
+    resource_id: str = Field(..., min_length=1)
+    target_user_id: str = Field(..., min_length=1)
+    reason: str = Field(default="", max_length=500)
+
+
+class AccessRequestReviewRequest(BaseModel):
+    decision: str = Field(..., pattern="^(approve|reject)$")
+    review_note: str = Field(default="", max_length=500)
+    # Tool account, needed on the first approved GitHub/Jira request for a person.
+    handle: str | None = Field(default=None, max_length=255)
+    email: EmailStr | None = None
+
+
+class AccessRequestOut(BaseModel):
+    id: str
+    type: AccessRequestType
+    status: AccessRequestStatus
+    project_id: str
+    project_code: str
+    resource_id: str
+    resource_kind: ResourceKind
+    resource_ref: str
+    target_user_id: str
+    target_user_name: str
+    requested_by_user_id: str
+    requested_by_name: str
+    reviewed_by_user_id: str | None = None
+    reason: str
+    review_note: str
+    expires_at: date | None = None
+    created_at: datetime
+    reviewed_at: datetime | None = None

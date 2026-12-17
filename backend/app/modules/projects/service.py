@@ -9,6 +9,11 @@ from app.core.events import DomainEvent, event_bus
 from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
 from app.modules.projects.models import (
+    AccessRequest,
+    AccessRequestStatus,
+    AccessRequestType,
+    ExternalIdentity,
+    ExternalProvider,
     MembershipStatus,
     Project,
     ProjectMembership,
@@ -17,8 +22,11 @@ from app.modules.projects.models import (
     ResourceKind,
     ResourceStatus,
 )
-from app.modules.projects.repository import normalize_ref, project_repo
+from app.modules.projects.repository import normalize_handle, normalize_ref, project_repo
 from app.modules.projects.schemas import (
+    AccessRequestCreateRequest,
+    AccessRequestOut,
+    AccessRequestReviewRequest,
     MemberAddRequest,
     MembershipOut,
     ProjectAssignPMRequest,
@@ -31,6 +39,12 @@ from app.modules.projects.schemas import (
 )
 
 _GITHUB_REPO_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*/[a-z0-9_.-]+$")
+
+# Resource kinds whose access needs a tool account; other kinds are access-only.
+_PROVIDER_FOR_KIND = {
+    ResourceKind.GITHUB_REPO.value: ExternalProvider.GITHUB.value,
+    ResourceKind.JIRA_PROJECT.value: ExternalProvider.JIRA.value,
+}
 
 
 def _utcnow() -> datetime:
@@ -897,6 +911,315 @@ class ProjectService:
         db.commit()
         db.refresh(resource)
         return self._serialize_resource(resource)
+
+    # ---------- Access requests (US30) ----------
+
+    def _serialize_access_request(self, db: Session, r: AccessRequest) -> AccessRequestOut:
+        # shortcut: N+1 lookups per row, batch when the queue grows past a few hundred
+        project = project_repo.get_by_id(db, r.project_id)
+        resource = project_repo.get_resource(db, r.resource_id)
+        target = identity_contract.get_user_summary(db, r.target_user_id)
+        requester = identity_contract.get_user_summary(db, r.requested_by_user_id)
+        return AccessRequestOut(
+            id=r.id,
+            type=AccessRequestType(r.type),
+            status=AccessRequestStatus(r.status),
+            project_id=r.project_id,
+            project_code=project.code if project else "",
+            resource_id=r.resource_id,
+            resource_kind=ResourceKind(resource.kind),
+            resource_ref=resource.ref,
+            target_user_id=r.target_user_id,
+            target_user_name=target.full_name if target else "Unknown User",
+            requested_by_user_id=r.requested_by_user_id,
+            requested_by_name=requester.full_name if requester else "Unknown User",
+            reviewed_by_user_id=r.reviewed_by_user_id,
+            reason=r.reason,
+            review_note=r.review_note,
+            expires_at=r.expires_at,
+            created_at=_as_utc(r.created_at) or _utcnow(),
+            reviewed_at=_as_utc(r.reviewed_at),
+        )
+
+    def create_access_request(
+        self,
+        db: Session,
+        actor_user_id: str,
+        project_id: str,
+        payload: AccessRequestCreateRequest,
+        ctx: RequestContext,
+    ) -> AccessRequestOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        project = self._load_project(db, project_id)
+        if project.project_manager_id != actor.id:
+            self._deny(
+                db,
+                actor,
+                ctx,
+                "Only this project's Project Manager may request access for its members.",
+                metadata={"project_id": project.id},
+            )
+        self._require_active(project, "request access")
+
+        resource = project_repo.get_resource(db, payload.resource_id)
+        if resource is None or resource.project_id != project.id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resource not found.")
+        if resource.status != ResourceStatus.ACTIVE.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail="This resource is retired."
+            )
+        target = identity_contract.get_user_summary(db, payload.target_user_id)
+        if target is None or not target.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Selected employee was not found or is inactive.",
+            )
+        if not project_repo.list_memberships_on(
+            db, user_id=target.id, on_date=business_today(), project_id=project.id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{target.full_name} is not an active member of {project.code}.",
+            )
+        # shortcut: checked in the service, not by a DB constraint; two concurrent identical requests could both pass.
+        if project_repo.find_open_access_request(
+            db, resource_id=resource.id, target_user_id=target.id, type=AccessRequestType.GRANT.value
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"A pending or approved grant request already exists for {target.full_name} on {resource.ref}.",
+            )
+
+        request = AccessRequest(
+            type=AccessRequestType.GRANT.value,
+            status=AccessRequestStatus.PENDING.value,
+            project_id=project.id,
+            resource_id=resource.id,
+            target_user_id=target.id,
+            requested_by_user_id=actor.id,
+            reason=payload.reason.strip(),
+            expires_at=target.contract_end_date,
+        )
+        db.add(request)
+        db.flush()
+        identity_contract.record_audit_log(
+            db,
+            event_type="access_request.created",
+            status="success",
+            detail=f"Requested {request.type} of {resource.kind} '{resource.ref}' for {target.full_name} on {project.code}",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            target_user_id=target.id,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={
+                "access_request_id": request.id,
+                "project_id": project.id,
+                "resource_id": resource.id,
+                "type": request.type,
+                "expires_at": request.expires_at.isoformat() if request.expires_at else None,
+            },
+        )
+        db.commit()
+        db.refresh(request)
+        return self._serialize_access_request(db, request)
+
+    def list_project_access_requests(
+        self, db: Session, actor_user_id: str, project_id: str, ctx: RequestContext
+    ) -> list[AccessRequestOut]:
+        actor = self._get_actor_summary(db, actor_user_id)
+        project = self._load_project(db, project_id)
+        if not (
+            actor.is_leadership
+            or (actor.is_sector_manager and project.department_code == actor.department_code)
+            or project.project_manager_id == actor.id
+        ):
+            self._deny(
+                db,
+                actor,
+                ctx,
+                "Only Leadership, the sector Manager and the project's PM may view its access requests.",
+                metadata={"project_id": project.id},
+            )
+        return [
+            self._serialize_access_request(db, r)
+            for r in project_repo.list_access_requests(db, project_id=project.id)
+        ]
+
+    def list_access_queue(
+        self,
+        db: Session,
+        actor_user_id: str,
+        ctx: RequestContext,
+        *,
+        status_filter: AccessRequestStatus | None = None,
+    ) -> list[AccessRequestOut]:
+        actor = self._get_actor_summary(db, actor_user_id)
+        if not actor.is_it:
+            self._deny(db, actor, ctx, "Only IT may view the access request queue.")
+        rows = project_repo.list_access_requests(
+            db, status=status_filter.value if status_filter else None
+        )
+        return [self._serialize_access_request(db, r) for r in rows]
+
+    def review_access_request(
+        self,
+        db: Session,
+        actor_user_id: str,
+        request_id: str,
+        payload: AccessRequestReviewRequest,
+        ctx: RequestContext,
+    ) -> AccessRequestOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        if not actor.is_it:
+            self._deny(
+                db,
+                actor,
+                ctx,
+                "Only IT may approve or reject access requests.",
+                metadata={"access_request_id": request_id},
+            )
+        request = project_repo.get_access_request(db, request_id)
+        if request is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Access request not found.")
+        if request.status != AccessRequestStatus.PENDING.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"This access request is already {request.status}.",
+            )
+        approve = payload.decision == "approve"
+        note = payload.review_note.strip()
+        if not approve and not note:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="A reason is required when rejecting an access request.",
+            )
+
+        resource = project_repo.get_resource(db, request.resource_id)
+        if approve:
+            # Same rules as create_access_request: things may have changed while it was pending.
+            target = identity_contract.get_user_summary(db, request.target_user_id)
+            if resource.status != ResourceStatus.ACTIVE.value:
+                stale = "the resource is retired"
+            elif target is None or not target.is_active:
+                stale = "the person is inactive"
+            elif not project_repo.list_memberships_on(
+                db, user_id=request.target_user_id, on_date=business_today(), project_id=request.project_id
+            ):
+                stale = "the person is no longer a project member"
+            else:
+                stale = None
+            if stale:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT, detail=f"Request is stale: {stale}."
+                )
+            provider = _PROVIDER_FOR_KIND.get(resource.kind)
+            if provider:
+                self._link_identity(db, actor, request, provider, payload, ctx)
+
+        request.status = (
+            AccessRequestStatus.APPROVED.value if approve else AccessRequestStatus.REJECTED.value
+        )
+        request.reviewed_by_user_id = actor.id
+        request.review_note = note
+        request.reviewed_at = _utcnow()
+        identity_contract.record_audit_log(
+            db,
+            event_type=f"access_request.{request.status}",
+            status="success",
+            detail=f"{request.status.capitalize()} {request.type} of {resource.kind} '{resource.ref}'",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            target_user_id=request.target_user_id,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={
+                "access_request_id": request.id,
+                "project_id": request.project_id,
+                "resource_id": request.resource_id,
+                "review_note": note,
+            },
+        )
+        db.commit()
+        db.refresh(request)
+
+        event_bus.publish(
+            DomainEvent(
+                name="projects.access_granted" if approve else "projects.access_rejected",
+                payload={
+                    "access_request_id": request.id,
+                    "project_id": request.project_id,
+                    "target_user_id": request.target_user_id,
+                    "requested_by_user_id": request.requested_by_user_id,
+                },
+            )
+        )
+        return self._serialize_access_request(db, request)
+
+    def _link_identity(
+        self,
+        db: Session,
+        actor: UserSummaryDTO,
+        request: AccessRequest,
+        provider: str,
+        payload: AccessRequestReviewRequest,
+        ctx: RequestContext,
+    ) -> None:
+        handle = normalize_handle(provider, payload.handle or "")
+        email = payload.email.lower() if payload.email else None
+        if email:
+            owner = project_repo.get_linked_identity_by_email(db, provider=provider, email=email)
+            if owner is not None and owner.user_id != request.target_user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="This email is already linked to another person.",
+                )
+        identity = project_repo.get_linked_identity(
+            db, user_id=request.target_user_id, provider=provider
+        )
+        if identity is not None:
+            # Already linked: no handle needed; an email fills a gap, a different handle is refused.
+            if handle and handle != identity.handle:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"A different {provider} account ('{identity.handle}') is already linked to this person.",
+                )
+            if email and identity.email is None:
+                identity.email = email
+            return
+        if not handle:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Enter the person's {provider} account to approve their first {provider} request.",
+            )
+        # Checked before insert so a clash is a 409, not an IntegrityError.
+        if project_repo.find_identity_by_handle(db, provider=provider, handle=handle) is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"The {provider} account '{handle}' is already linked to another person.",
+            )
+        identity = ExternalIdentity(
+            user_id=request.target_user_id, provider=provider, handle=handle, email=email
+        )
+        db.add(identity)
+        db.flush()
+        identity_contract.record_audit_log(
+            db,
+            event_type="external_identity.linked",
+            status="success",
+            detail=f"Linked {provider} account '{handle}'",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            target_user_id=request.target_user_id,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={
+                "external_identity_id": identity.id,
+                "access_request_id": request.id,
+                "provider": provider,
+                "handle": handle,
+            },
+        )
 
 
 project_service = ProjectService()

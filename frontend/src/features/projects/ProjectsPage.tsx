@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import type {
+  AccessRequest,
   DepartmentCode,
   Project,
   ProjectManagerOption,
@@ -23,6 +24,7 @@ import type {
   ResourceKind,
   User,
 } from "../../shared/types";
+import { RESOURCE_KIND_LABELS } from "../../shared/types";
 import { useAuth } from "../auth/AuthContext";
 
 const SECTOR_OPTIONS: { code: DepartmentCode; label: string }[] = [
@@ -52,15 +54,6 @@ const STATUS_META: Record<ProjectStatus, { label: string; className: string }> =
 };
 
 type ProjectsSubTab = "queue" | "all";
-
-const RESOURCE_KIND_LABELS: Record<ResourceKind, string> = {
-  jira_project: "Jira project",
-  github_repo: "GitHub repo",
-  slack_channel: "Slack channel",
-  workspace: "Workspace",
-  test_environment: "Test environment",
-  design_file: "Design file",
-};
 
 export const ProjectsPage: React.FC = () => {
   const { user: currentUser } = useAuth();
@@ -1004,26 +997,34 @@ const ProjectTeamModal: React.FC<{
   const [newMemberId, setNewMemberId] = useState("");
   const [newKind, setNewKind] = useState<ResourceKind>("jira_project");
   const [newRef, setNewRef] = useState("");
+  const [accessRequests, setAccessRequests] = useState<AccessRequest[]>([]);
+  const [reqUserId, setReqUserId] = useState("");
+  const [reqResourceId, setReqResourceId] = useState("");
+  const [reqReason, setReqReason] = useState("");
 
   const base = `/api/projects/${project.id}`;
 
   const load = useCallback(async () => {
     setError(null);
     try {
-      const [memberList, resourceList, staff] = await Promise.all([
+      const [memberList, resourceList, staff, requestList] = await Promise.all([
         apiRequest<ProjectMembership[]>(`${base}/members`),
         apiRequest<ProjectResource[]>(`${base}/resources`),
         canManageMembers
           ? apiRequest<User[]>(`/api/users?department_code=${project.department_code}&is_active=true`)
           : Promise.resolve([]),
+        canManageResources
+          ? apiRequest<AccessRequest[]>(`${base}/access-requests`)
+          : Promise.resolve([]),
       ]);
       setMembers(memberList);
       setResources(resourceList);
       setSectorStaff(staff.filter((u) => u.role !== "manager"));
+      setAccessRequests(requestList);
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : "Unable to load members and resources.");
     }
-  }, [base, canManageMembers, project.department_code]);
+  }, [base, canManageMembers, canManageResources, project.department_code]);
 
   useEffect(() => {
     void load();
@@ -1066,6 +1067,27 @@ const ProjectTeamModal: React.FC<{
       setNewRef("");
     }
   };
+
+  const handleRequestAccess = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (
+      await run(`${base}/access-requests`, {
+        method: "POST",
+        body: JSON.stringify({
+          target_user_id: reqUserId,
+          resource_id: reqResourceId,
+          reason: reqReason.trim(),
+        }),
+      })
+    ) {
+      setReqUserId("");
+      setReqResourceId("");
+      setReqReason("");
+    }
+  };
+
+  const selectClass =
+    "w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs bg-white focus:outline-none focus:border-[#171717]";
 
   return (
     <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
@@ -1211,6 +1233,88 @@ const ProjectTeamModal: React.FC<{
             </form>
           )}
         </section>
+
+        {canManageResources && (
+          <section className="space-y-2 mt-6">
+            <h3 className="text-xs font-semibold text-neutral-700 uppercase">Access requests</h3>
+            <form onSubmit={handleRequestAccess} className="grid grid-cols-2 gap-2">
+              <label className="text-xs font-semibold text-neutral-700">
+                Member
+                <select
+                  required
+                  value={reqUserId}
+                  onChange={(e) => setReqUserId(e.target.value)}
+                  className={`${selectClass} mt-1 font-normal`}
+                >
+                  <option value="">Select a member...</option>
+                  {members
+                    .filter((m) => m.status === "active")
+                    .map((m) => (
+                      <option key={m.id} value={m.user_id}>
+                        {m.user_name}
+                      </option>
+                    ))}
+                </select>
+              </label>
+              <label className="text-xs font-semibold text-neutral-700">
+                Resource
+                <select
+                  required
+                  value={reqResourceId}
+                  onChange={(e) => setReqResourceId(e.target.value)}
+                  className={`${selectClass} mt-1 font-normal`}
+                >
+                  <option value="">Select a resource...</option>
+                  {resources
+                    .filter((r) => r.status === "active")
+                    .map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {RESOURCE_KIND_LABELS[r.kind]}: {r.ref}
+                      </option>
+                    ))}
+                </select>
+              </label>
+              <label className="col-span-2 text-xs font-semibold text-neutral-700">
+                Reason (optional)
+                <input
+                  type="text"
+                  maxLength={500}
+                  value={reqReason}
+                  onChange={(e) => setReqReason(e.target.value)}
+                  className={`${selectClass} mt-1 font-normal`}
+                />
+              </label>
+              <div className="col-span-2 flex justify-end">
+                <button
+                  type="submit"
+                  disabled={busy || !reqUserId || !reqResourceId}
+                  className="rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-4 py-2 transition cursor-pointer disabled:opacity-50"
+                >
+                  Request access
+                </button>
+              </div>
+            </form>
+            {accessRequests.length === 0 ? (
+              <p className="text-xs text-neutral-500">No access requests yet.</p>
+            ) : (
+              <ul className="divide-y divide-neutral-100 rounded-xl border border-neutral-200">
+                {accessRequests.map((r) => (
+                  <li key={r.id} className="px-3 py-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[#171717]">
+                        {r.target_user_name} &rarr; <span className="font-mono">{r.resource_ref}</span>
+                      </span>
+                      <span className="text-neutral-600">{r.status}</span>
+                    </div>
+                    {r.status === "rejected" && r.review_note && (
+                      <div className="text-[#E91D27] mt-0.5">Reason: {r.review_note}</div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
       </div>
     </div>
   );

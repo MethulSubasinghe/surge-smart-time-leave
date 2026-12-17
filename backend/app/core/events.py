@@ -27,6 +27,9 @@ class InProcessEventBus:
     def subscribe(self, event_name: str, handler: EventHandler) -> None:
         self._handlers[event_name].append(handler)
 
+    def unsubscribe(self, event_name: str, handler: EventHandler) -> None:
+        self._handlers[event_name].remove(handler)
+
     def publish(self, event: DomainEvent) -> None:
         for handler in self._handlers.get(event.name, []):
             handler(event)

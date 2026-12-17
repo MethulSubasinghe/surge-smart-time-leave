@@ -120,6 +120,7 @@ class IdentityService:
             can_create_projects=sector_mgr,
             can_approve_projects=leadership,
             can_view_projects=leadership or sector_mgr or is_pm,
+            can_review_access_requests=it,
         )
 
     def serialize_user(self, user: User, *, include_privacy: bool = False) -> UserOut:

@@ -1,6 +1,7 @@
 import React from "react";
 import {
   FolderKanban,
+  KeyRound,
   LayoutDashboard,
   LogOut,
   ShieldAlert,
@@ -10,7 +11,13 @@ import {
 import { useAuth } from "../../features/auth/AuthContext";
 import { SurgeLogo } from "./SurgeLogo";
 
-export type NavTab = "overview" | "users" | "projects" | "audit_logs" | "account";
+export type NavTab =
+  | "overview"
+  | "users"
+  | "projects"
+  | "access_requests"
+  | "audit_logs"
+  | "account";
 
 interface LayoutProps {
   activeTab: NavTab;
@@ -43,6 +50,12 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
       label: caps.can_approve_projects ? "Project Approvals" : "Projects",
       icon: <FolderKanban className="w-4 h-4" />,
       visible: caps.can_view_projects,
+    },
+    {
+      id: "access_requests",
+      label: "Access requests",
+      icon: <KeyRound className="w-4 h-4" />,
+      visible: caps.can_review_access_requests,
     },
     {
       id: "audit_logs",

@@ -4,6 +4,11 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.modules.projects.models import (
+    AccessRequest,
+    AccessRequestStatus,
+    ExternalIdentity,
+    ExternalIdentityStatus,
+    ExternalProvider,
     Project,
     ProjectMembership,
     ProjectResource,
@@ -20,6 +25,12 @@ def normalize_ref(kind: str, ref: str) -> str:
     if kind == ResourceKind.GITHUB_REPO.value:
         return ref.lower()
     return ref
+
+
+def normalize_handle(provider: str, handle: str) -> str:
+    """GitHub logins are case-insensitive, so lower-case; Jira account IDs kept as given."""
+    handle = handle.strip()
+    return handle.lstrip("@").lower() if provider == ExternalProvider.GITHUB.value else handle
 
 
 def _covers(on_date: date):
@@ -120,6 +131,72 @@ class ProjectRepository:
             ProjectResource.status == ResourceStatus.ACTIVE.value,
         )
         return list(db.scalars(stmt).all())
+
+    # ---------- Access requests ----------
+
+    def get_access_request(self, db: Session, request_id: str) -> AccessRequest | None:
+        return db.scalar(select(AccessRequest).where(AccessRequest.id == request_id))
+
+    def list_access_requests(
+        self, db: Session, *, project_id: str | None = None, status: str | None = None
+    ) -> list[AccessRequest]:
+        stmt = select(AccessRequest).order_by(AccessRequest.created_at.asc())
+        if project_id:
+            stmt = stmt.where(AccessRequest.project_id == project_id)
+        if status:
+            stmt = stmt.where(AccessRequest.status == status)
+        return list(db.scalars(stmt).all())
+
+    def find_open_access_request(
+        self, db: Session, *, resource_id: str, target_user_id: str, type: str
+    ) -> AccessRequest | None:
+        """A pending or approved request of this type for (resource, person)."""
+        return db.scalar(
+            select(AccessRequest).where(
+                AccessRequest.resource_id == resource_id,
+                AccessRequest.target_user_id == target_user_id,
+                AccessRequest.type == type,
+                AccessRequest.status.in_(
+                    [AccessRequestStatus.PENDING.value, AccessRequestStatus.APPROVED.value]
+                ),
+            )
+        )
+
+    # ---------- External identities ----------
+
+    def get_linked_identity(
+        self, db: Session, *, user_id: str, provider: str
+    ) -> ExternalIdentity | None:
+        return db.scalar(
+            select(ExternalIdentity).where(
+                ExternalIdentity.user_id == user_id,
+                ExternalIdentity.provider == provider,
+                ExternalIdentity.status == ExternalIdentityStatus.LINKED.value,
+            )
+        )
+
+    def find_identity_by_handle(
+        self, db: Session, *, provider: str, handle: str
+    ) -> ExternalIdentity | None:
+        """Any status: (provider, handle) is unique across linked and revoked rows."""
+        return db.scalar(
+            select(ExternalIdentity).where(
+                ExternalIdentity.provider == provider,
+                ExternalIdentity.handle == normalize_handle(provider, handle),
+            )
+        )
+
+    def get_linked_identity_by_email(
+        self, db: Session, *, provider: str, email: str
+    ) -> ExternalIdentity | None:
+        """At most one: the service refuses linking an email already linked to another person."""
+        return db.scalar(
+            select(ExternalIdentity).where(
+                ExternalIdentity.provider == provider,
+                ExternalIdentity.email == email.strip().lower(),
+                ExternalIdentity.status == ExternalIdentityStatus.LINKED.value,
+            )
+        )
 
 
 project_repo = ProjectRepository()

@@ -44,6 +44,7 @@ export interface UserCapabilities {
   can_create_projects: boolean;
   can_approve_projects: boolean;
   can_view_projects: boolean;
+  can_review_access_requests: boolean;
 }
 
 export interface User {
@@ -220,6 +221,15 @@ export type ResourceKind =
   | "test_environment"
   | "design_file";
 
+export const RESOURCE_KIND_LABELS: Record<ResourceKind, string> = {
+  jira_project: "Jira project",
+  github_repo: "GitHub repo",
+  slack_channel: "Slack channel",
+  workspace: "Workspace",
+  test_environment: "Test environment",
+  design_file: "Design file",
+};
+
 export type ResourceStatus = "active" | "retired";
 
 export interface ProjectResource {
@@ -230,4 +240,27 @@ export interface ProjectResource {
   status: ResourceStatus;
   created_by_user_id: string;
   created_at: string;
+}
+
+export type AccessRequestStatus = "pending" | "approved" | "rejected" | "cancelled";
+
+export interface AccessRequest {
+  id: string;
+  type: "grant" | "revoke";
+  status: AccessRequestStatus;
+  project_id: string;
+  project_code: string;
+  resource_id: string;
+  resource_kind: ResourceKind;
+  resource_ref: string;
+  target_user_id: string;
+  target_user_name: string;
+  requested_by_user_id: string;
+  requested_by_name: string;
+  reviewed_by_user_id?: string | null;
+  reason: string;
+  review_note: string;
+  expires_at?: string | null;
+  created_at: string;
+  reviewed_at?: string | null;
 }

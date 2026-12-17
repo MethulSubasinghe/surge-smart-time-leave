@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { AccessRequestsPage } from "./features/access/AccessRequestsPage";
 import { AuthProvider, useAuth } from "./features/auth/AuthContext";
 import { LoginPage } from "./features/auth/LoginPage";
 import { OverviewPage } from "./features/overview/OverviewPage";
@@ -36,6 +37,7 @@ const AuthenticatedShell: React.FC = () => {
       {activeTab === "overview" && <OverviewPage onNavigate={setActiveTab} />}
       {activeTab === "users" && <UserManagementPage />}
       {activeTab === "projects" && <ProjectsPage />}
+      {activeTab === "access_requests" && <AccessRequestsPage />}
       {activeTab === "audit_logs" && <AuditLogPage />}
       {activeTab === "account" && <AccountSecurityPage />}
     </Layout>
