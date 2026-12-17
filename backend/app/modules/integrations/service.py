@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 
 from fastapi import HTTPException, status
-from icalendar import Calendar, Event
+from icalendar import Calendar, Event, vCalAddress
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -254,8 +254,13 @@ def _calendar_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+def _first(value):
+    """icalendar returns a list when a property is repeated (two SUMMARY lines): use the first."""
+    return value[0] if isinstance(value, list) and value else value
+
+
 def _mentions(text: str, term: str) -> bool:
-    """Case-insensitive whole-word match ('TECH-ATLAS' does not match 'TECH-ATLASX')."""
+    """Case-insensitive whole-word match ('TECH-NOVA' does not match 'TECH-NOVAX')."""
     return bool(term) and re.search(rf"(?<!\w){re.escape(term)}(?!\w)", text, re.IGNORECASE) is not None
 
 
@@ -281,6 +286,7 @@ def _manages(actor: UserSummaryDTO, project: ProjectSummaryDTO) -> bool:
 def _evidence_out(row: ActivityLog) -> EvidenceOut:
     return EvidenceOut(
         id=row.id,
+        external_event_id=row.external_event_id,
         source=EvidenceSource(row.source),
         event_type=EvidenceEventType(row.event_type),
         external_actor=row.external_actor,
@@ -430,18 +436,21 @@ class IntegrationsService:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="File is not an iCalendar (.ics) calendar."
             )
-        counts = Counter(self._import_event(db, actor, ev) for ev in cal.events)
         try:
+            # add_activity flushes per event, so a row a concurrent import stored first fails here, not at commit.
+            counts = Counter(self._import_event(db, actor, ev) for ev in cal.events)
             db.commit()
         except IntegrityError:
-            db.rollback()  # a concurrent import of the same file stored a row first
+            db.rollback()
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Another import is running; try again.")
         return CalendarImportOut(**counts)
 
     def _import_event(self, db: Session, actor: UserSummaryDTO, ev: Event) -> str:
         """Store or refresh one VEVENT; returns the CalendarImportOut counter it falls under."""
-        cancelled = str(ev.get("STATUS", "")).upper() == "CANCELLED"
+        email = actor.email.lower()
+        # Everything read from the untrusted VEVENT stays inside this try: one bad event never aborts the file.
         try:
+            cancelled = str(_first(ev.get("STATUS", ""))).upper() == "CANCELLED"
             start = ev.start
             if not isinstance(start, datetime):  # datetime subclasses date: check datetime first
                 return "skipped_all_day"
@@ -449,32 +458,42 @@ class IntegrationsService:
             if "DTEND" not in ev and ev.DURATION is None:
                 return "skipped_no_end"
             end = ev.end
-        except ValueError:  # icalendar's InvalidCalendar / IncompleteComponent: broken or missing DTSTART etc.
+            uid = str(_first(ev.get("UID", ""))).strip()
+            if not uid or not isinstance(end, datetime):
+                return "skipped_invalid"
+            start_utc, end_utc = _calendar_utc(start), _calendar_utc(end)
+            day = business_date(start_utc)
+            # ATTENDEE;VALUE=TEXT parses as vText, which iterates as characters: keep real addresses only.
+            partstat = next(
+                (
+                    str(a.params.get("PARTSTAT", "NEEDS-ACTION")).upper()
+                    for a in ev.attendees
+                    if isinstance(a, vCalAddress) and a.email.lower() == email
+                ),
+                None,
+            )
+            # The organizer of a meeting they did not list themselves in is taken as attending.
+            if partstat is None and str(getattr(ev.get("ORGANIZER"), "email", "")).lower() == email:
+                partstat = "ACCEPTED"
+            summary = _text(str(_first(ev.get("SUMMARY", ""))))
+            text = f"{summary}\n{_first(ev.get('DESCRIPTION', ''))}"
+        except (ValueError, ArithmeticError, AttributeError):
+            # icalendar's InvalidCalendar / IncompleteComponent, a year-1 or year-9999 time overflowing on
+            # conversion, or a property of an unexpected type.
             return "skipped_invalid"
-        uid = str(ev.get("UID", "")).strip()
-        if not uid or not isinstance(end, datetime):
-            return "skipped_invalid"
-        start_utc, end_utc = _calendar_utc(start), _calendar_utc(end)
         if end_utc < start_utc:
             return "skipped_invalid"
 
         uid_key = uid if len(uid) <= _UID_MAX else hashlib.sha256(uid.encode()).hexdigest()
         # shortcut: start is part of the key, so a rescheduled meeting becomes a new row and the old one stays;
         # match on UID alone (plus RECURRENCE-ID) if that shows up in timesheets.
+        # shortcut: RRULE is not expanded; one row per VEVENT; expand with dateutil.rrule if demo calendars need recurring meetings.
         key = f"calendar:{actor.id}:{uid_key}:{start_utc.isoformat()}"
         row = integrations_repo.get_activity_by_external_id(db, external_event_id=key)
         # Unconfirmed = needs_project / ambiguous. matched may be the employee's own assignment
-        # (assign_evidence sets the same value) and dismissed is their decision: re-import leaves both alone.
+        # (assign_evidence sets the same value) and dismissed is their decision: re-import keeps their project.
         unconfirmed = row is not None and row.match_status in (MatchStatus.NEEDS_PROJECT.value, MatchStatus.AMBIGUOUS.value)
 
-        email = actor.email.lower()
-        partstat = next(
-            (str(a.params.get("PARTSTAT", "NEEDS-ACTION")).upper() for a in ev.attendees if a.email.lower() == email),
-            None,
-        )
-        # The organizer of a meeting they did not list themselves in is taken as attending.
-        if partstat is None and str(getattr(ev.get("ORGANIZER"), "email", "")).lower() == email:
-            partstat = "ACCEPTED"
         if cancelled:
             skip = "skipped_cancelled"
         elif partstat is None:
@@ -484,16 +503,11 @@ class IntegrationsService:
         else:
             skip = None
         if skip:
-            if not unconfirmed:
+            if row is None:
                 return skip
-            # Stored earlier, now off for this employee: keep the row but mark it, so the
-            # suggestion builder (which ignores declined/cancelled meetings) stops asking about it.
-            row.response = "cancelled" if cancelled else "declined"
-            return "updated"
-
-        summary = _text(str(ev.get("SUMMARY", "")))
-        text = f"{summary}\n{str(ev.get('DESCRIPTION', ''))}"
-        day = business_date(start_utc)
+            # Stored earlier (matched or not), now off for this employee: keep the row and its project but
+            # mark it, so the suggestion builder (which ignores declined/cancelled meetings) stops counting it.
+            return self._set_response(row, "cancelled" if cancelled else "declined")
         hits: dict[str, str] = {}
         for m in projects_contract.list_active_memberships(db, user_id=actor.id, on_date=day):
             p = projects_contract.get_project_summary(db, m.project_id)
@@ -515,7 +529,8 @@ class IntegrationsService:
         )
         if row is not None:
             if not unconfirmed:
-                return "unchanged"
+                # The employee's project choice stands; only the answer follows the calendar (a cancelled meeting is back on).
+                return self._set_response(row, fields["response"])
             for name, value in fields.items():
                 setattr(row, name, value)
             return "updated"
@@ -532,6 +547,12 @@ class IntegrationsService:
             ),
         )
         return "imported"
+
+    def _set_response(self, row: ActivityLog, response: str) -> str:
+        if row.response == response:
+            return "unchanged"
+        row.response = response
+        return "updated"
 
     # ---------- Employee evidence ----------
 

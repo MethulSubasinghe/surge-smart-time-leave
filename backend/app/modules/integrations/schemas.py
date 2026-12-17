@@ -1,6 +1,6 @@
 from datetime import date, datetime
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, computed_field, model_validator
 
 from app.modules.integrations.models import EvidenceEventType, EvidenceSource, MatchStatus
 
@@ -9,6 +9,7 @@ class EvidenceOut(BaseModel):
     """Employee's own evidence: includes the private detail."""
 
     id: str
+    external_event_id: str
     source: EvidenceSource
     event_type: EvidenceEventType
     external_actor: str
@@ -21,6 +22,14 @@ class EvidenceOut(BaseModel):
     detail: str
     project_id: str | None
     match_status: MatchStatus
+
+    @computed_field
+    @property
+    def is_demo(self) -> bool:
+        # The replay gives commit / Jira ids and fixture UIDs a "demo-" segment ("repo:demo-<hex>").
+        # Matching ":demo-" keeps a real repo such as "acme/demo-app" from being labelled demo.
+        # shortcut: replayed PR / review rows (int ids) are not labelled; add a source marker if the demo shows them.
+        return ":demo-" in self.external_event_id
 
 
 class EvidenceAssignRequest(BaseModel):

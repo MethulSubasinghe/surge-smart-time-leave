@@ -13,6 +13,7 @@ from conftest import _auth, _login
 from app.core.dates import BUSINESS_TZ, business_today
 from app.modules.identity.models import DepartmentCode, User
 from app.modules.integrations.models import ActivityLog
+from app.modules.integrations.repository import integrations_repo
 from app.modules.integrations.service import CALENDAR_MAX_BYTES
 from app.modules.projects.models import Project, ProjectMembership, ProjectStatus
 
@@ -69,8 +70,8 @@ def _ics(n: dict) -> bytes:
         _vevent("tentative", f"DTSTART:{D}T060000Z", f"DTEND:{D}T063000Z", f"SUMMARY:{n['atlas_code']} / {n['orbit_code']} sync", me.format("TENTATIVE")),
         _vevent("cancelled", "STATUS:CANCELLED", f"DTSTART:{D}T070000Z", f"DTEND:{D}T073000Z", f"SUMMARY:{n['atlas_code']} retro", me.format("ACCEPTED")),
         _vevent("all-day", f"DTSTART;VALUE=DATE:{D}", f"SUMMARY:{n['atlas_code']} offsite", me.format("ACCEPTED")),
-        # TZID: 09:00 New York (EST in winter, UTC-5) = 14:00 UTC.
-        _vevent("tzid", f"DTSTART;TZID=America/New_York:{D}T090000", f"DTEND;TZID=America/New_York:{D}T100000", f"SUMMARY:{n['atlas_code']} standup", me.format("ACCEPTED")),
+        # TZID: 09:00 Tokyo (UTC+9 all year, no DST) = 00:00 UTC.
+        _vevent("tzid", f"DTSTART;TZID=Asia/Tokyo:{D}T090000", f"DTEND;TZID=Asia/Tokyo:{D}T100000", f"SUMMARY:{n['atlas_code']} standup", me.format("ACCEPTED")),
         # No DTEND but DURATION; project NAME in the description; over-long UID gets hashed.
         _vevent("u" * 300, f"DTSTART:{D}T110000Z", "DURATION:PT45M", "SUMMARY:Lunch and learn", f"DESCRIPTION:Agenda: {n['atlas_name']} roadmap", me.format("ACCEPTED")),
         _vevent("no-end", f"DTSTART:{D}T120000Z", "SUMMARY:Open-ended", me.format("ACCEPTED")),
@@ -129,7 +130,7 @@ def test_import_rules_and_reimport_without_duplicates(world):
     assert acc.external_event_id == f"calendar:{ids['maya']}:accepted:{_utc(8, 30).isoformat()}"
 
     tz = rows["tzid"]
-    assert tz.occurred_at.replace(tzinfo=timezone.utc) == _utc(14) and tz.ends_at.replace(tzinfo=timezone.utc) == _utc(15)
+    assert tz.occurred_at.replace(tzinfo=timezone.utc) == _utc(0) and tz.ends_at.replace(tzinfo=timezone.utc) == _utc(1)
     assert tz.match_status == "matched"
 
     dur = rows[hashed]
@@ -197,36 +198,64 @@ def _cal(*events: str) -> bytes:
 
 
 def test_malformed_fields_and_withdrawn_meetings(world):
-    client, SessionLocal, _, _, maya_hdrs = world
+    client, SessionLocal, ids, names, maya_hdrs = world
     me = "ATTENDEE;PARTSTAT={}:mailto:maya.fernando@surge.global"
     slot = [f"DTSTART:{D}T050000Z", f"DTEND:{D}T053000Z", "SUMMARY:Weekly sync"]
+    nova = [f"DTSTART:{D}T070000Z", f"DTEND:{D}T073000Z", f"SUMMARY:{names['atlas_code']} demo prep"]
     first = _cal(
         _vevent("w1", *slot, me.format("ACCEPTED")),
         _vevent("w2", *slot, me.format("TENTATIVE")),
         _vevent("w3", *slot, me.format("NEEDS-ACTION")),
+        _vevent("nova", *nova, me.format("ACCEPTED")),  # project code in the title -> matched
         # Unknown TZID parses as floating -> read as Colombo, not rejected.
         _vevent("mars", f"DTSTART;TZID=Mars/Olympus:{D}T090000", f"DTEND;TZID=Mars/Olympus:{D}T100000", me.format("ACCEPTED")),
         # One bad event must not abort the file: each lands in skipped_*, never a 500.
         _vevent("bad-duration", f"DTSTART:{D}T090000Z", "DURATION:garbage", me.format("ACCEPTED")),
         _vevent("mixed-types", f"DTSTART:{D}T090000Z", f"DTEND;VALUE=DATE:{D}", me.format("ACCEPTED")),
         _vevent("bad-attendee", *slot, "ATTENDEE;PARTSTAT=ACCEPTED:not-an-address", "ORGANIZER:garbage"),
+        # Year 1 floating and year 9999 UTC overflow when shifted between Colombo and UTC.
+        _vevent("year-1", "DTSTART:00010101T000000", "DTEND:00010101T010000", me.format("ACCEPTED")),
+        _vevent("year-9999", "DTSTART:99991231T230000Z", "DTEND:99991231T233000Z", me.format("ACCEPTED")),
+        # VALUE=TEXT parses as plain text, not an address: ignored, so Maya is not invited.
+        _vevent("text-attendee", *slot, "ATTENDEE;VALUE=TEXT:maya.fernando@surge.global"),
     )
     resp = _upload(client, maya_hdrs, first)
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert (body["imported"], body["skipped_invalid"], body["skipped_not_invited"]) == (4, 2, 1)
-    mars = _rows(SessionLocal)["mars"]
-    assert mars.occurred_at.replace(tzinfo=timezone.utc) == _utc(3, 30)  # 09:00 Colombo
+    assert (body["imported"], body["skipped_invalid"], body["skipped_not_invited"]) == (5, 4, 2)
+    rows = _rows(SessionLocal)
+    assert rows["mars"].occurred_at.replace(tzinfo=timezone.utc) == _utc(3, 30)  # 09:00 Colombo
+    assert (rows["nova"].match_status, rows["nova"].project_id) == ("matched", ids["atlas"])
 
-    # The meetings are later cancelled, declined, or Maya is dropped: the unconfirmed rows are marked, not duplicated.
+    # The meetings are later cancelled, declined, or Maya is dropped: the rows are marked, not duplicated.
     second = _cal(
         _vevent("w1", "STATUS:CANCELLED", *slot, me.format("ACCEPTED")),
         _vevent("w2", *slot, me.format("DECLINED")),
         _vevent("w3", *slot, "ATTENDEE;PARTSTAT=ACCEPTED:mailto:someone.else@example.test"),
+        _vevent("nova", "STATUS:CANCELLED", *nova, me.format("ACCEPTED")),
     )
     resp = _upload(client, maya_hdrs, second)
     assert resp.status_code == 200, resp.text
-    assert resp.json()["updated"] == 3
+    assert resp.json()["updated"] == 4
     rows = _rows(SessionLocal)
-    assert len(rows) == 4
-    assert [rows[k].response for k in ("w1", "w2", "w3")] == ["cancelled", "declined", "declined"]
+    assert len(rows) == 5
+    assert [rows[k].response for k in ("w1", "w2", "w3", "nova")] == ["cancelled", "declined", "declined", "cancelled"]
+    # A matched row keeps its project: only the answer changes.
+    assert (rows["nova"].match_status, rows["nova"].project_id) == ("matched", ids["atlas"])
+
+    # The same cancelled file again changes nothing; the meeting put back on is accepted again.
+    assert _upload(client, maya_hdrs, second).json()["unchanged"] == 4
+    resp = _upload(client, maya_hdrs, _cal(_vevent("nova", *nova, me.format("ACCEPTED"))))
+    assert resp.json()["updated"] == 1
+    assert _rows(SessionLocal)["nova"].response == "accepted"
+
+
+def test_concurrent_duplicate_import_is_409(world, monkeypatch):
+    client, SessionLocal, _, names, maya_hdrs = world
+    assert _upload(client, maya_hdrs, _ics(names)).status_code == 200
+    before = len(_rows(SessionLocal))
+    # A second import that cannot yet see the first one's rows inserts the same external ids.
+    monkeypatch.setattr(integrations_repo, "get_activity_by_external_id", lambda db, external_event_id: None)
+    resp = _upload(client, maya_hdrs, _ics(names))
+    assert resp.status_code == 409, resp.text
+    assert len(_rows(SessionLocal)) == before
