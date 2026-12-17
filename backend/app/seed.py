@@ -1,4 +1,4 @@
-from datetime import date, datetime, timezone
+from datetime import date
 
 from sqlalchemy.orm import Session
 
@@ -17,12 +17,6 @@ from app.modules.identity.models import (
     UserRole,
 )
 from app.modules.identity.repository import identity_repo
-from app.modules.projects.models import (
-    Project,
-    ProjectMember,
-    ProjectStatus,
-)
-from app.modules.projects.repository import project_repo
 
 DEFAULT_DEMO_PASSWORD = "SurgeGlobal2026!"
 
@@ -351,64 +345,7 @@ def seed_surge_organization(db: Session) -> None:
 
     # 6. Company worktools (Jira, GitHub, Google Calendar, Outlook Calendar) intentionally start
     # Disconnected until IT connects Surge's real credentials in Worktools & Access.
-
-    # 7. Seed sample projects (one Leadership-approved active project + one pending confirmation)
-    existing_projects = project_repo.list_projects(db)
-    if not existing_projects:
-        atlas = Project(
-            code="TECH-ATLAS",
-            name="ATLAS Cloud Platform Modernization",
-            client_name="Surge Enterprise Client",
-            description="Core API modernization, zero-downtime Postgres migration, and telemetry rollout.",
-            department_code=DepartmentCode.TECHNOLOGY.value,
-            department_name="Technology",
-            status=ProjectStatus.ACTIVE.value,
-            created_by_user_id=tech_manager.id,
-            project_manager_id=alex_pm.id,
-            reviewed_by_user_id=leadership_user.id,
-            start_date=date(2026, 11, 1),
-            end_date=date(2027, 4, 30),
-            justification="Signed SOW for Q4–Q2 enterprise cloud delivery.",
-            review_note="Approved by Executive Leadership; budget and PM allocation confirmed.",
-            reviewed_at=datetime.now(timezone.utc),
-        )
-        db.add(atlas)
-        db.add(
-            Project(
-                code="DES-AURORA",
-                name="Aurora Design System & Brand Refresh",
-                client_name="Aurora FinTech",
-                description="End-to-end component library, accessibility audit, and interactive brand portal.",
-                department_code=DepartmentCode.DESIGN.value,
-                department_name="Design",
-                status=ProjectStatus.PENDING_APPROVAL.value,
-                created_by_user_id=design_manager.id,
-                project_manager_id=nina_pm.id,
-                start_date=date(2027, 1, 5),
-                end_date=date(2027, 3, 31),
-                justification="New Q1 Design engagement requested by Aurora FinTech; Nina Kaur assigned to lead delivery.",
-            )
-        )
-        db.flush()
-
-        # Assign Daniel Okafor & Maya Fernando to active TECH-ATLAS project
-        db.add(
-            ProjectMember(
-                project_id=atlas.id,
-                user_id=daniel_emp.id,
-                role_on_project="Lead Backend Engineer",
-                assigned_by_user_id=tech_manager.id,
-                is_active=True,
-            )
-        )
-        db.add(
-            ProjectMember(
-                project_id=atlas.id,
-                user_id=maya_emp.id,
-                role_on_project="Backend Engineering Intern",
-                assigned_by_user_id=tech_manager.id,
-                is_active=True,
-            )
-        )
+    # Projects are NOT seeded or manually created — Sector Managers import real projects
+    # directly from IT's connected Jira Cloud site.
 
     db.commit()

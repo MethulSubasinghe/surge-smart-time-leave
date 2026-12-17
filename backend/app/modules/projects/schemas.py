@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import datetime
 
 from pydantic import BaseModel, Field
 
@@ -10,25 +10,31 @@ from app.modules.projects.models import (
 )
 
 
-class ProjectCreateRequest(BaseModel):
-    code: str = Field(..., min_length=2, max_length=32, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{1,31}$")
-    name: str = Field(..., min_length=3, max_length=160)
-    client_name: str = Field(default="", max_length=160)
-    description: str = Field(default="", max_length=2000)
+class JiraCatalogProjectOut(BaseModel):
+    jira_project_id: str
+    key: str
+    name: str
+    description: str
+    project_type: str
+    lead_name: str
+    jira_url: str
+    already_imported: bool = False
+    imported_department_name: str | None = None
+
+
+class ProjectImportJiraRequest(BaseModel):
+    jira_project_key: str = Field(..., min_length=1, max_length=32)
     project_manager_id: str = Field(..., min_length=1)
-    start_date: date | None = None
-    end_date: date | None = None
-    justification: str = Field(..., min_length=3, max_length=500)
-
-
-class ProjectReviewRequest(BaseModel):
-    decision: str = Field(..., pattern="^(approve|reject)$")
-    review_note: str = Field(default="", max_length=500)
+    github_repo: str = Field(default="", max_length=200)
 
 
 class ProjectAssignPMRequest(BaseModel):
     project_manager_id: str = Field(..., min_length=1)
     reason: str = Field(..., min_length=3, max_length=255)
+
+
+class ProjectLinkRepoRequest(BaseModel):
+    github_repo: str = Field(default="", max_length=200)
 
 
 class ProjectManagerOptionOut(BaseModel):
@@ -43,25 +49,23 @@ class ProjectManagerOptionOut(BaseModel):
 class ProjectOut(BaseModel):
     id: str
     code: str
+    jira_project_id: str
     name: str
-    client_name: str
     description: str
+    jira_project_type: str
+    jira_lead_name: str
+    jira_url: str
+    github_repo: str
     department_code: str
     department_name: str
     status: ProjectStatus
-    created_by_user_id: str
-    created_by_name: str
-    created_by_email: str
+    imported_by_user_id: str
+    imported_by_name: str
+    imported_by_email: str
     project_manager_id: str
     project_manager_name: str
     project_manager_email: str
-    reviewed_by_user_id: str | None = None
-    reviewed_by_name: str | None = None
-    start_date: date | None = None
-    end_date: date | None = None
-    justification: str
-    review_note: str
-    reviewed_at: datetime | None = None
+    last_synced_at: datetime
     created_at: datetime
     updated_at: datetime
     member_count: int = 0

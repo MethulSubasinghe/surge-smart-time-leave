@@ -41,7 +41,7 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
     },
     {
       id: "projects",
-      label: caps.can_approve_projects ? "Project Approvals" : "Projects",
+      label: "Jira Projects",
       icon: <FolderKanban className="w-4 h-4" />,
       visible: caps.can_view_projects,
     },

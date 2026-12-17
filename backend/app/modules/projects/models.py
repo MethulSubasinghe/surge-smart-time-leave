@@ -1,8 +1,8 @@
 import uuid
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from enum import Enum
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -17,10 +17,8 @@ def _utcnow() -> datetime:
 
 
 class ProjectStatus(str, Enum):
-    PENDING_APPROVAL = "pending_approval"
     ACTIVE = "active"
-    REJECTED = "rejected"
-    CANCELLED = "cancelled"
+    ARCHIVED = "archived"
 
 
 class ResourceAccessLevel(str, Enum):
@@ -39,27 +37,35 @@ class ResourceAccessStatus(str, Enum):
 
 class Project(Base):
     """
-    Dual-control Project Creation & Governance model.
+    Jira-Synced Project Registry.
 
-    A Sector Manager submits a project creation request with a proposed Project Manager
-    from their own sector. Leadership confirms or rejects the creation request before
-    the project transitions to 'active'.
+    Projects are NEVER created manually inside Surge — their key, name, description,
+    type, and Jira lead are drawn strictly from Surge's connected Jira Cloud site.
+    Surge tracks internal governance only: Sector ownership, assigned Sector PM,
+    optional linked GitHub repository, assigned employees, and IT resource access.
     """
 
     __tablename__ = "projects_projects"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    # Canonical Jira Project Key (e.g. ATL, SURGE) — read-only from Jira
     code: Mapped[str] = mapped_column(String(32), unique=True, index=True, nullable=False)
+    jira_project_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     name: Mapped[str] = mapped_column(String(160), nullable=False)
-    client_name: Mapped[str] = mapped_column(String(160), default="", nullable=False)
     description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    jira_project_type: Mapped[str] = mapped_column(String(64), default="software", nullable=False)
+    jira_lead_name: Mapped[str] = mapped_column(String(160), default="", nullable=False)
+    jira_url: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+
+    # Optional Surge GitHub repository mapping (e.g. surge-org/atlas-api)
+    github_repo: Mapped[str] = mapped_column(String(200), default="", nullable=False)
 
     # Client sector ownership (design | marketing | technology | robotics)
     department_code: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
     department_name: Mapped[str] = mapped_column(String(100), nullable=False)
 
     status: Mapped[str] = mapped_column(
-        String(32), default=ProjectStatus.PENDING_APPROVAL.value, index=True, nullable=False
+        String(32), default=ProjectStatus.ACTIVE.value, index=True, nullable=False
     )
 
     # Actors (logical FKs to identity_users — queried via identity_contract)
@@ -69,17 +75,10 @@ class Project(Base):
     project_manager_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("identity_users.id"), index=True, nullable=False
     )
-    reviewed_by_user_id: Mapped[str | None] = mapped_column(
-        String(36), ForeignKey("identity_users.id"), nullable=True
+
+    last_synced_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
     )
-
-    start_date: Mapped[date | None] = mapped_column(Date, nullable=True)
-    end_date: Mapped[date | None] = mapped_column(Date, nullable=True)
-
-    justification: Mapped[str] = mapped_column(String(500), nullable=False)
-    review_note: Mapped[str] = mapped_column(String(500), default="", nullable=False)
-
-    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, index=True, nullable=False
     )

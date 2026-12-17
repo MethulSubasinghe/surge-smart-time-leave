@@ -77,7 +77,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
               {user.manager_name
                 ? `Reporting to ${user.manager_name} (${user.department_name} Manager)`
                 : user.role === "leadership"
-                ? "Executive Leadership (project creation approval, org directory & audit oversight)"
+                ? "Executive Leadership (org directory, Jira project oversight & audit trail)"
                 : `Department Manager for ${user.department_name}`}
             </p>
           </div>
@@ -159,18 +159,18 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
                 </span>
               </div>
               <h3 className="font-display text-base font-bold text-[#171717]">
-                {caps.can_approve_projects
-                  ? "Project Creation Approvals"
-                  : caps.can_create_projects
-                  ? "Projects & PM Assignment"
+                {user.role === "leadership"
+                  ? "Jira Projects Portfolio"
+                  : caps.can_import_jira_projects
+                  ? "Jira Projects & Team Staffing"
                   : "My Assigned Projects"}
               </h3>
               <p className="text-xs text-neutral-500 mt-1.5 leading-relaxed">
-                {caps.can_approve_projects
-                  ? "Confirm or reject project creation requests submitted by Sector Managers across all client sectors."
-                  : caps.can_create_projects
-                  ? "Create sector projects, assign a Project Manager, and submit to Leadership for confirmation."
-                  : "View projects assigned to you and their Leadership confirmation status."}
+                {user.role === "leadership"
+                  ? "Review active Jira-synced projects, sector PM ownership, and staffing across all four client sectors."
+                  : caps.can_import_jira_projects
+                  ? "Import projects directly from Surge's connected Jira site, link GitHub repos, assign a PM, and staff your sector team."
+                  : "View Jira-synced projects assigned to you and request worktool resource access for your team."}
               </p>
             </button>
           )}

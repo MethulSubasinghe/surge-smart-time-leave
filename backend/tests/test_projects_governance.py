@@ -6,6 +6,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.core.database import Base, get_db
 from app.main import create_app
+from app.modules.integrations.service import JiraProjectDTO, integrations_service
 from app.seed import DEFAULT_DEMO_PASSWORD, seed_surge_organization
 
 
@@ -49,107 +50,162 @@ def _auth(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def test_manager_create_project_assign_pm_and_leadership_confirm(test_env):
+def test_jira_only_project_import_sync_github_link_and_no_manual_creation(test_env, monkeypatch):
     client, _ = test_env
     tech_mgr = _login(client, "tech.manager@surge.global")
     leadership = _login(client, "elena.vance@surge.global")
     alex_pm = _login(client, "alex.rivera@surge.global")
+    it_mgr = _login(client, "it.manager@surge.global")
 
     tech_hdrs = _auth(tech_mgr["access_token"])
     lead_hdrs = _auth(leadership["access_token"])
     pm_hdrs = _auth(alex_pm["access_token"])
+    it_hdrs = _auth(it_mgr["access_token"])
 
-    # Capabilities check
-    assert tech_mgr["user"]["capabilities"]["can_create_projects"] is True
-    assert tech_mgr["user"]["capabilities"]["can_approve_projects"] is False
-    assert leadership["user"]["capabilities"]["can_approve_projects"] is True
-    assert leadership["user"]["capabilities"]["can_create_projects"] is False
+    # Capabilities reflect Jira-only project model (no manual creation or leadership creation-approval)
+    assert tech_mgr["user"]["capabilities"]["can_import_jira_projects"] is True
+    assert leadership["user"]["capabilities"]["can_import_jira_projects"] is False
+    assert leadership["user"]["capabilities"]["can_view_projects"] is True
     assert alex_pm["user"]["capabilities"]["can_view_projects"] is True
-    assert alex_pm["user"]["capabilities"]["can_create_projects"] is False
+    assert alex_pm["user"]["capabilities"]["can_import_jira_projects"] is False
 
-    # Sector Manager fetches selectable PMs strictly from Technology
-    pms_resp = client.get("/api/projects/sector-pms", headers=tech_hdrs)
-    assert pms_resp.status_code == 200
-    pms = pms_resp.json()
-    assert len(pms) >= 1
-    assert all(p["department_code"] == "technology" for p in pms)
-    alex_id = alex_pm["user"]["id"]
+    # Zero fake seeded projects exist on startup
+    assert client.get("/api/projects", headers=lead_hdrs).json() == []
 
-    # Tech Manager creates a project creation request -> pending_approval
-    create_resp = client.post(
+    # Manual project creation endpoint POST /api/projects no longer exists (405 Method Not Allowed)
+    manual_attempt = client.post(
         "/api/projects",
         headers=tech_hdrs,
+        json={"code": "MANUAL", "name": "Should Fail", "project_manager_id": alex_pm["user"]["id"]},
+    )
+    assert manual_attempt.status_code == 405
+
+    # Before IT connects Jira, fetching Jira catalog returns 400
+    assert client.get("/api/projects/jira-catalog", headers=tech_hdrs).status_code == 400
+
+    # IT connects Surge's Jira Cloud site
+    connect = client.put(
+        "/api/integrations/org/jira",
+        headers=it_hdrs,
         json={
-            "code": "tech-nova",
-            "name": "Nova Telemetry Engine",
-            "client_name": "Nova Systems",
-            "description": "Real-time event telemetry pipeline.",
-            "project_manager_id": alex_id,
-            "start_date": "2027-01-10",
-            "end_date": "2027-04-30",
-            "justification": "Signed SOW for Q1 engineering delivery.",
+            "display_name": "Surge Jira Cloud",
+            "base_url": "https://surge-demo.atlassian.net",
+            "account_email": "it-admin@surge.global",
+            "api_token": "ATATT3x-test-jira-token-9999",
         },
     )
-    assert create_resp.status_code == 201, create_resp.text
-    created = create_resp.json()
-    assert created["code"] == "TECH-NOVA"
-    assert created["status"] == "pending_approval"
-    assert created["department_code"] == "technology"
-    assert created["project_manager_id"] == alex_id
-    assert created["project_manager_name"] == "Alex Rivera"
+    assert connect.status_code == 200, connect.text
 
-    # Sector Manager CANNOT self-approve
-    self_approve = client.post(
-        f"/api/projects/{created['id']}/review",
+    # Mock live Jira REST response returned by integrations_service.fetch_jira_projects
+    live_jira_projects = [
+        JiraProjectDTO(
+            jira_project_id="10001",
+            key="ATL",
+            name="Atlas Cloud Platform",
+            description="Drawn directly from Jira Cloud.",
+            project_type="software",
+            lead_name="Sarah Chen",
+            jira_url="https://surge-demo.atlassian.net/browse/ATL",
+        ),
+        JiraProjectDTO(
+            jira_project_id="10002",
+            key="DES",
+            name="Aurora Brand Refresh",
+            description="Design sector Jira board.",
+            project_type="business",
+            lead_name="Claire Wijesinghe",
+            jira_url="https://surge-demo.atlassian.net/browse/DES",
+        ),
+    ]
+    monkeypatch.setattr(integrations_service, "fetch_jira_projects", lambda db: live_jira_projects)
+
+    # Sector Manager browses live Jira catalog
+    catalog_resp = client.get("/api/projects/jira-catalog", headers=tech_hdrs)
+    assert catalog_resp.status_code == 200, catalog_resp.text
+    catalog = catalog_resp.json()
+    assert len(catalog) == 2
+    assert catalog[0]["key"] == "ATL"
+    assert catalog[0]["already_imported"] is False
+
+    # Importing a project key that does NOT exist in Jira -> 404
+    missing_resp = client.post(
+        "/api/projects/import-jira",
         headers=tech_hdrs,
-        json={"decision": "approve", "review_note": "Self approving"},
+        json={"jira_project_key": "NOPE", "project_manager_id": alex_pm["user"]["id"]},
     )
-    assert self_approve.status_code == 403
+    assert missing_resp.status_code == 404
 
-    # PM CANNOT approve
-    pm_approve = client.post(
-        f"/api/projects/{created['id']}/review",
-        headers=pm_hdrs,
-        json={"decision": "approve"},
+    # Tech Manager imports ATL from Jira and links a GitHub repo -> immediately active
+    import_resp = client.post(
+        "/api/projects/import-jira",
+        headers=tech_hdrs,
+        json={
+            "jira_project_key": "atl",
+            "project_manager_id": alex_pm["user"]["id"],
+            "github_repo": "surge-demo-org/atlas-api",
+        },
     )
-    assert pm_approve.status_code == 403
+    assert import_resp.status_code == 201, import_resp.text
+    imported = import_resp.json()
+    assert imported["code"] == "ATL"
+    assert imported["jira_project_id"] == "10001"
+    assert imported["name"] == "Atlas Cloud Platform"
+    assert imported["description"] == "Drawn directly from Jira Cloud."
+    assert imported["jira_lead_name"] == "Sarah Chen"
+    assert imported["jira_url"] == "https://surge-demo.atlassian.net/browse/ATL"
+    assert imported["github_repo"] == "surge-demo-org/atlas-api"
+    assert imported["status"] == "active"
+    assert imported["department_code"] == "technology"
+    assert imported["project_manager_name"] == "Alex Rivera"
 
-    # Leadership sees the pending project in all-sector list and confirms it
-    lead_list = client.get("/api/projects?status=pending_approval", headers=lead_hdrs)
-    assert lead_list.status_code == 200
-    assert any(p["id"] == created["id"] for p in lead_list.json())
-
-    confirm_resp = client.post(
-        f"/api/projects/{created['id']}/review",
-        headers=lead_hdrs,
-        json={"decision": "approve", "review_note": "Approved for Q1 delivery."},
+    # Duplicate active import is blocked with 409
+    dup_resp = client.post(
+        "/api/projects/import-jira",
+        headers=tech_hdrs,
+        json={"jira_project_key": "ATL", "project_manager_id": alex_pm["user"]["id"]},
     )
-    assert confirm_resp.status_code == 200, confirm_resp.text
-    confirmed = confirm_resp.json()
-    assert confirmed["status"] == "active"
-    assert confirmed["reviewed_by_name"] == "Elena Vance"
-    assert confirmed["reviewed_at"] is not None
+    assert dup_resp.status_code == 409
 
-    # Duplicate review is rejected with 409 Conflict
-    re_review = client.post(
-        f"/api/projects/{created['id']}/review",
-        headers=lead_hdrs,
-        json={"decision": "reject", "review_note": "Too late"},
+    # Jira catalog now marks ATL as already_imported
+    catalog_after = client.get("/api/projects/jira-catalog", headers=tech_hdrs).json()
+    assert next(c for c in catalog_after if c["key"] == "ATL")["already_imported"] is True
+
+    # Project details change in Jira -> Sync Jira pulls fresh metadata
+    live_jira_projects[0] = JiraProjectDTO(
+        jira_project_id="10001",
+        key="ATL",
+        name="Atlas Cloud Platform v2",
+        description="Updated directly inside Jira.",
+        project_type="software",
+        lead_name="Alex Rivera",
+        jira_url="https://surge-demo.atlassian.net/browse/ATL",
     )
-    assert re_review.status_code == 409
+    sync_resp = client.post(f"/api/projects/{imported['id']}/sync-jira", headers=lead_hdrs)
+    assert sync_resp.status_code == 200, sync_resp.text
+    assert sync_resp.json()["name"] == "Atlas Cloud Platform v2"
+    assert sync_resp.json()["jira_lead_name"] == "Alex Rivera"
 
-    # Assigned PM sees the active project in their list
+    # Sector Manager updates linked GitHub repo
+    repo_resp = client.patch(
+        f"/api/projects/{imported['id']}/github-repo",
+        headers=tech_hdrs,
+        json={"github_repo": "surge-demo-org/atlas-monorepo"},
+    )
+    assert repo_resp.status_code == 200
+    assert repo_resp.json()["github_repo"] == "surge-demo-org/atlas-monorepo"
+
+    # Assigned PM sees the active Jira-synced project
     pm_projects = client.get("/api/projects", headers=pm_hdrs)
     assert pm_projects.status_code == 200
-    assert any(p["code"] == "TECH-NOVA" and p["status"] == "active" for p in pm_projects.json())
+    assert any(p["code"] == "ATL" and p["status"] == "active" for p in pm_projects.json())
 
-    # Audit trail contains both creation_requested and approved events
-    logs = client.get("/api/security/audit-logs?event_type=project.approved", headers=lead_hdrs)
+    # Audit log records project.imported_from_jira
+    logs = client.get("/api/security/audit-logs?event_type=project.imported_from_jira", headers=lead_hdrs)
     assert logs.status_code == 200
-    assert any(l["metadata_json"].get("project_code") == "TECH-NOVA" for l in logs.json())
+    assert any(l["metadata_json"].get("project_code") == "ATL" for l in logs.json())
 
 
-def test_project_rbac_sector_isolation_rejection_and_cancel(test_env):
+def test_project_rbac_sector_isolation_and_archive(test_env, monkeypatch):
     client, _ = test_env
     tech_mgr = _login(client, "tech.manager@surge.global")
     design_mgr = _login(client, "design.manager@surge.global")
@@ -162,106 +218,81 @@ def test_project_rbac_sector_isolation_rejection_and_cancel(test_env):
 
     tech_hdrs = _auth(tech_mgr["access_token"])
     design_hdrs = _auth(design_mgr["access_token"])
-    lead_hdrs = _auth(lead["access_token"])
 
-    # HR Manager, IT Manager, Leadership, PM, and Base Employee CANNOT create projects
+    monkeypatch.setattr(
+        integrations_service,
+        "fetch_jira_projects",
+        lambda db: [
+            JiraProjectDTO(
+                jira_project_id="20001",
+                key="NOVA",
+                name="Nova Platform",
+                description="Live Jira project",
+                project_type="software",
+                lead_name="Sarah Chen",
+                jira_url="https://surge-demo.atlassian.net/browse/NOVA",
+            )
+        ],
+    )
+
+    # HR, IT, Leadership, PM, and Base Employee CANNOT import Jira projects -> 403
     for non_sector_mgr in (hr_mgr, it_mgr, lead, alex_tech_pm, daniel_tech_emp):
         resp = client.post(
-            "/api/projects",
+            "/api/projects/import-jira",
             headers=_auth(non_sector_mgr["access_token"]),
             json={
-                "code": "UNAUTH-01",
-                "name": "Unauthorized Project",
+                "jira_project_key": "NOVA",
                 "project_manager_id": alex_tech_pm["user"]["id"],
-                "justification": "Should be denied",
             },
         )
         assert resp.status_code == 403
 
-    # Base employee, HR, IT cannot view project registry
+    # Base employee, HR, IT cannot view project registry -> 403
     for restricted in (hr_mgr, it_mgr, daniel_tech_emp):
         assert client.get("/api/projects", headers=_auth(restricted["access_token"])).status_code == 403
 
     # Tech Manager CANNOT assign a regular employee (non-PM) -> 400
-    non_pm_resp = client.post(
-        "/api/projects",
-        headers=tech_hdrs,
-        json={
-            "code": "TECH-BADPM",
-            "name": "Invalid PM Role",
-            "project_manager_id": daniel_tech_emp["user"]["id"],
-            "justification": "Testing non-PM rejection",
-        },
-    )
-    assert non_pm_resp.status_code == 400
-
-    # Tech Manager CANNOT assign a Design sector PM -> 403
-    cross_sector_pm = client.post(
-        "/api/projects",
-        headers=tech_hdrs,
-        json={
-            "code": "TECH-XSEC",
-            "name": "Cross Sector PM Attempt",
-            "project_manager_id": nina_design_pm["user"]["id"],
-            "justification": "Testing cross-sector PM block",
-        },
-    )
-    assert cross_sector_pm.status_code == 403
-
-    # Tech Manager CANNOT query Design sector projects -> 403
-    assert client.get("/api/projects?department_code=design", headers=tech_hdrs).status_code == 403
-
-    # Design Manager creates a project -> Leadership rejects (requires note >= 3 chars)
-    des_create = client.post(
-        "/api/projects",
-        headers=design_hdrs,
-        json={
-            "code": "DES-REJECT",
-            "name": "Deferred Rebrand",
-            "project_manager_id": nina_design_pm["user"]["id"],
-            "justification": "Speculative proposal",
-        },
-    )
-    assert des_create.status_code == 201
-    des_proj_id = des_create.json()["id"]
-
-    # Reject without note -> 400
     assert (
         client.post(
-            f"/api/projects/{des_proj_id}/review",
-            headers=lead_hdrs,
-            json={"decision": "reject", "review_note": ""},
+            "/api/projects/import-jira",
+            headers=tech_hdrs,
+            json={
+                "jira_project_key": "NOVA",
+                "project_manager_id": daniel_tech_emp["user"]["id"],
+            },
         ).status_code
         == 400
     )
 
-    # Reject with note -> rejected
-    rej = client.post(
-        f"/api/projects/{des_proj_id}/review",
-        headers=lead_hdrs,
-        json={"decision": "reject", "review_note": "Budget deferred to Q3."},
+    # Tech Manager CANNOT assign a Design sector PM -> 403
+    assert (
+        client.post(
+            "/api/projects/import-jira",
+            headers=tech_hdrs,
+            json={
+                "jira_project_key": "NOVA",
+                "project_manager_id": nina_design_pm["user"]["id"],
+            },
+        ).status_code
+        == 403
     )
-    assert rej.status_code == 200
-    assert rej.json()["status"] == "rejected"
 
-    # Sector Manager creates another pending project and cancels it
-    cancel_create = client.post(
-        "/api/projects",
+    # Tech Manager CANNOT query Design sector projects -> 403
+    assert client.get("/api/projects?department_code=design", headers=tech_hdrs).status_code == 403
+
+    # Tech Manager imports NOVA -> active
+    imported = client.post(
+        "/api/projects/import-jira",
         headers=tech_hdrs,
-        json={
-            "code": "TECH-CANCEL",
-            "name": "Cancelled Prototype",
-            "project_manager_id": alex_tech_pm["user"]["id"],
-            "justification": "Client postponed kickoff",
-        },
+        json={"jira_project_key": "NOVA", "project_manager_id": alex_tech_pm["user"]["id"]},
     )
-    assert cancel_create.status_code == 201
-    cancel_id = cancel_create.json()["id"]
+    assert imported.status_code == 201
+    proj_id = imported.json()["id"]
 
-    # Design Manager CANNOT cancel Technology Manager's request -> 403
-    assert client.delete(f"/api/projects/{cancel_id}", headers=design_hdrs).status_code == 403
+    # Design Manager CANNOT archive Technology's project -> 403
+    assert client.delete(f"/api/projects/{proj_id}", headers=design_hdrs).status_code == 403
 
-    # Technology Manager CAN cancel their own pending request
-    cancelled = client.delete(f"/api/projects/{cancel_id}", headers=tech_hdrs)
-    assert cancelled.status_code == 200
-    assert cancelled.json()["status"] == "cancelled"
+    # Technology Manager CAN archive their own project
+    archived = client.delete(f"/api/projects/{proj_id}", headers=tech_hdrs)
+    assert archived.status_code == 200
+    assert archived.json()["status"] == "archived"

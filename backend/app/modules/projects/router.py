@@ -6,13 +6,14 @@ from app.modules.identity.models import User
 from app.modules.identity.router import get_current_user, get_request_context
 from app.modules.identity.service import RequestContext
 from app.modules.projects.schemas import (
+    JiraCatalogProjectOut,
     ProjectAssignPMRequest,
-    ProjectCreateRequest,
+    ProjectImportJiraRequest,
+    ProjectLinkRepoRequest,
     ProjectManagerOptionOut,
     ProjectMemberCreateRequest,
     ProjectMemberOut,
     ProjectOut,
-    ProjectReviewRequest,
     ResourceAccessRequestCreate,
     ResourceAccessRequestOut,
     ResourceAccessReviewRequest,
@@ -25,6 +26,38 @@ router = APIRouter(tags=["Projects, Staffing & Resource Access"])
 
 
 # ---------- Static sub-routes MUST precede /api/projects/{project_id} ----------
+
+
+@router.get("/api/projects/jira-catalog", response_model=list[JiraCatalogProjectOut])
+def list_jira_catalog(
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.list_jira_catalog(db, actor.id, ctx)
+
+
+@router.get("/api/projects/github-repos", response_model=list[str])
+def list_github_repos(
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.list_github_repos(db, actor.id, ctx)
+
+
+@router.post(
+    "/api/projects/import-jira",
+    response_model=ProjectOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def import_project_from_jira(
+    payload: ProjectImportJiraRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.import_project_from_jira(db, actor.id, payload, ctx)
 
 
 @router.get("/api/projects/sector-pms", response_model=list[ProjectManagerOptionOut])
@@ -142,25 +175,14 @@ def get_project(
     return project_service.get_project(db, actor.id, project_id, ctx)
 
 
-@router.post("/api/projects", response_model=ProjectOut, status_code=status.HTTP_201_CREATED)
-def create_project_request(
-    payload: ProjectCreateRequest,
-    actor: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-    ctx: RequestContext = Depends(get_request_context),
-):
-    return project_service.create_project_request(db, actor.id, payload, ctx)
-
-
-@router.post("/api/projects/{project_id}/review", response_model=ProjectOut)
-def review_project(
+@router.post("/api/projects/{project_id}/sync-jira", response_model=ProjectOut)
+def sync_project_from_jira(
     project_id: str,
-    payload: ProjectReviewRequest,
     actor: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     ctx: RequestContext = Depends(get_request_context),
 ):
-    return project_service.review_project(db, actor.id, project_id, payload, ctx)
+    return project_service.sync_project_from_jira(db, actor.id, project_id, ctx)
 
 
 @router.patch("/api/projects/{project_id}/pm", response_model=ProjectOut)
@@ -174,14 +196,25 @@ def reassign_project_manager(
     return project_service.reassign_project_manager(db, actor.id, project_id, payload, ctx)
 
 
+@router.patch("/api/projects/{project_id}/github-repo", response_model=ProjectOut)
+def link_github_repo(
+    project_id: str,
+    payload: ProjectLinkRepoRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.link_github_repo(db, actor.id, project_id, payload, ctx)
+
+
 @router.delete("/api/projects/{project_id}", response_model=ProjectOut)
-def cancel_project_request(
+def archive_project(
     project_id: str,
     actor: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     ctx: RequestContext = Depends(get_request_context),
 ):
-    return project_service.cancel_project_request(db, actor.id, project_id, ctx)
+    return project_service.archive_project(db, actor.id, project_id, ctx)
 
 
 # ---------- Project Staffing & Resource Access per Project ----------

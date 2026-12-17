@@ -40,7 +40,8 @@ class ProjectRepository:
             stmt = stmt.where(
                 func.lower(Project.name).like(like)
                 | func.lower(Project.code).like(like)
-                | func.lower(Project.client_name).like(like)
+                | func.lower(Project.jira_lead_name).like(like)
+                | func.lower(Project.github_repo).like(like)
             )
         return list(db.scalars(stmt).all())
 

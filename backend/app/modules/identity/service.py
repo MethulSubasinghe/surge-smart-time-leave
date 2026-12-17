@@ -118,8 +118,7 @@ class IdentityService:
             can_view_full_directory=it or hr or leadership,
             can_export_payroll=hr,
             is_project_manager=is_pm,
-            can_create_projects=sector_mgr,
-            can_approve_projects=leadership,
+            can_import_jira_projects=sector_mgr,
             can_view_projects=leadership or sector_mgr or is_pm,
         )
 

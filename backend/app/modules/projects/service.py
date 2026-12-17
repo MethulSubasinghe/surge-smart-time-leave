@@ -18,13 +18,14 @@ from app.modules.projects.models import (
 )
 from app.modules.projects.repository import project_repo
 from app.modules.projects.schemas import (
+    JiraCatalogProjectOut,
     ProjectAssignPMRequest,
-    ProjectCreateRequest,
+    ProjectImportJiraRequest,
+    ProjectLinkRepoRequest,
     ProjectManagerOptionOut,
     ProjectMemberCreateRequest,
     ProjectMemberOut,
     ProjectOut,
-    ProjectReviewRequest,
     ResourceAccessRequestCreate,
     ResourceAccessRequestOut,
     ResourceAccessReviewRequest,
@@ -47,8 +48,12 @@ def _as_utc(dt: datetime | None) -> datetime | None:
 
 class ProjectService:
     """
-    Business logic for Manager-initiated Project Creation, Sector PM Assignment,
-    and Leadership Confirmation.
+    Business logic for Jira-Synced Projects, Sector PM & Employee Assignment,
+    optional GitHub Repo mapping, and PM -> IT Project Resource Access.
+
+    Projects are NEVER manually created in Surge — their canonical details
+    (key, name, description, type, lead, URL) are drawn exclusively from
+    IT's connected Jira Cloud site.
     """
 
     def _get_actor_summary(self, db: Session, user_id: str) -> UserSummaryDTO:
@@ -86,13 +91,8 @@ class ProjectService:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
 
     def _serialize(self, db: Session, project: Project) -> ProjectOut:
-        creator = identity_contract.get_user_summary(db, project.created_by_user_id)
+        importer = identity_contract.get_user_summary(db, project.created_by_user_id)
         pm = identity_contract.get_user_summary(db, project.project_manager_id)
-        reviewer = (
-            identity_contract.get_user_summary(db, project.reviewed_by_user_id)
-            if project.reviewed_by_user_id
-            else None
-        )
         now = _utcnow()
         active_members = project_repo.list_members(db, project.id, active_only=True)
         pending_reqs = project_repo.list_resource_requests(
@@ -101,25 +101,23 @@ class ProjectService:
         return ProjectOut(
             id=project.id,
             code=project.code,
+            jira_project_id=project.jira_project_id,
             name=project.name,
-            client_name=project.client_name,
             description=project.description,
+            jira_project_type=project.jira_project_type,
+            jira_lead_name=project.jira_lead_name,
+            jira_url=project.jira_url,
+            github_repo=project.github_repo or "",
             department_code=project.department_code,
             department_name=project.department_name,
             status=ProjectStatus(project.status),
-            created_by_user_id=project.created_by_user_id,
-            created_by_name=creator.full_name if creator else "Unknown Manager",
-            created_by_email=creator.email if creator else "",
+            imported_by_user_id=project.created_by_user_id,
+            imported_by_name=importer.full_name if importer else "Unknown Manager",
+            imported_by_email=importer.email if importer else "",
             project_manager_id=project.project_manager_id,
             project_manager_name=pm.full_name if pm else "Unassigned PM",
             project_manager_email=pm.email if pm else "",
-            reviewed_by_user_id=project.reviewed_by_user_id,
-            reviewed_by_name=reviewer.full_name if reviewer else None,
-            start_date=project.start_date,
-            end_date=project.end_date,
-            justification=project.justification,
-            review_note=project.review_note or "",
-            reviewed_at=_as_utc(project.reviewed_at),
+            last_synced_at=_as_utc(project.last_synced_at) or now,
             created_at=_as_utc(project.created_at) or now,
             updated_at=_as_utc(project.updated_at) or now,
             member_count=len(active_members),
@@ -264,13 +262,66 @@ class ProjectService:
         )
         raise AssertionError("Unreachable")
 
-    # ---------- Create Project Request (Sector Manager -> Leadership Approval) ----------
+    # ---------- Jira Live Catalog & GitHub Repo Options ----------
 
-    def create_project_request(
+    def list_jira_catalog(
+        self, db: Session, actor_user_id: str, ctx: RequestContext
+    ) -> list[JiraCatalogProjectOut]:
+        actor = self._get_actor_summary(db, actor_user_id)
+        if not (actor.is_sector_manager or actor.is_leadership):
+            self._deny(
+                db,
+                actor,
+                ctx,
+                "Only client-sector Managers and Leadership may browse live Jira projects.",
+            )
+        jira_projects = integrations_contract.fetch_jira_projects(db)
+        existing_active = {
+            p.code.upper(): p
+            for p in project_repo.list_projects(db, status=ProjectStatus.ACTIVE.value)
+        }
+        db.commit()
+        return [
+            JiraCatalogProjectOut(
+                jira_project_id=jp.jira_project_id,
+                key=jp.key,
+                name=jp.name,
+                description=jp.description,
+                project_type=jp.project_type,
+                lead_name=jp.lead_name,
+                jira_url=jp.jira_url,
+                already_imported=jp.key.upper() in existing_active,
+                imported_department_name=(
+                    existing_active[jp.key.upper()].department_name
+                    if jp.key.upper() in existing_active
+                    else None
+                ),
+            )
+            for jp in jira_projects
+        ]
+
+    def list_github_repos(
+        self, db: Session, actor_user_id: str, ctx: RequestContext
+    ) -> list[str]:
+        actor = self._get_actor_summary(db, actor_user_id)
+        if not actor.is_sector_manager:
+            self._deny(
+                db,
+                actor,
+                ctx,
+                "Only client-sector Managers may list organization GitHub repositories for project mapping.",
+            )
+        repos = integrations_contract.list_github_repos(db)
+        db.commit()
+        return repos
+
+    # ---------- Import Project from Jira (Sector Manager Only) ----------
+
+    def import_project_from_jira(
         self,
         db: Session,
         actor_user_id: str,
-        payload: ProjectCreateRequest,
+        payload: ProjectImportJiraRequest,
         ctx: RequestContext,
     ) -> ProjectOut:
         actor = self._get_actor_summary(db, actor_user_id)
@@ -279,49 +330,74 @@ class ProjectService:
                 db,
                 actor,
                 ctx,
-                "Only client-sector Managers (Design, Marketing, Technology, Robotics) may create project requests.",
-                metadata={"attempted_code": payload.code},
-            )
-
-        normalized_code = payload.code.strip().upper()
-        if project_repo.get_by_code(db, normalized_code) is not None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"A project with code '{normalized_code}' already exists.",
-            )
-
-        if payload.start_date and payload.end_date and payload.end_date < payload.start_date:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Project end date cannot be earlier than start date.",
+                "Only client-sector Managers (Design, Marketing, Technology, Robotics) may import Jira projects.",
+                metadata={"attempted_jira_key": payload.jira_project_key},
             )
 
         pm = self._validate_sector_pm(db, actor, payload.project_manager_id, ctx)
 
-        project = Project(
-            code=normalized_code,
-            name=payload.name.strip(),
-            client_name=payload.client_name.strip(),
-            description=payload.description.strip(),
-            department_code=actor.department_code,
-            department_name=actor.department_name,
-            status=ProjectStatus.PENDING_APPROVAL.value,
-            created_by_user_id=actor.id,
-            project_manager_id=pm.id,
-            start_date=payload.start_date,
-            end_date=payload.end_date,
-            justification=payload.justification.strip(),
-        )
-        db.add(project)
+        target_key = payload.jira_project_key.strip().upper()
+        jira_projects = integrations_contract.fetch_jira_projects(db)
+        jira_match = next((jp for jp in jira_projects if jp.key.upper() == target_key), None)
+        if jira_match is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=(
+                    f"Project '{target_key}' was not found on Surge's connected Jira Cloud site. "
+                    "Projects must be created in Jira first before importing."
+                ),
+            )
+
+        now = _utcnow()
+        existing = project_repo.get_by_code(db, jira_match.key)
+        if existing is not None:
+            if existing.status == ProjectStatus.ACTIVE.value:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Jira project '{jira_match.key}' is already active under {existing.department_name}.",
+                )
+            # Re-activate a previously archived Jira project with fresh Jira metadata
+            existing.jira_project_id = jira_match.jira_project_id
+            existing.name = jira_match.name
+            existing.description = jira_match.description
+            existing.jira_project_type = jira_match.project_type
+            existing.jira_lead_name = jira_match.lead_name
+            existing.jira_url = jira_match.jira_url
+            existing.github_repo = payload.github_repo.strip()
+            existing.department_code = actor.department_code
+            existing.department_name = actor.department_name
+            existing.status = ProjectStatus.ACTIVE.value
+            existing.created_by_user_id = actor.id
+            existing.project_manager_id = pm.id
+            existing.last_synced_at = now
+            project = existing
+        else:
+            project = Project(
+                code=jira_match.key,
+                jira_project_id=jira_match.jira_project_id,
+                name=jira_match.name,
+                description=jira_match.description,
+                jira_project_type=jira_match.project_type,
+                jira_lead_name=jira_match.lead_name,
+                jira_url=jira_match.jira_url,
+                github_repo=payload.github_repo.strip(),
+                department_code=actor.department_code,
+                department_name=actor.department_name,
+                status=ProjectStatus.ACTIVE.value,
+                created_by_user_id=actor.id,
+                project_manager_id=pm.id,
+                last_synced_at=now,
+            )
+            db.add(project)
         db.flush()
 
         identity_contract.record_audit_log(
             db,
-            event_type="project.creation_requested",
+            event_type="project.imported_from_jira",
             status="success",
             detail=(
-                f"{actor.department_name} Manager requested creation of project "
-                f"{project.code} ({project.name}) with PM {pm.full_name}; awaiting Leadership confirmation"
+                f"{actor.department_name} Manager imported Jira project "
+                f"{project.code} ({project.name}) and assigned PM {pm.full_name}"
             ),
             actor_user_id=actor.id,
             actor_email=actor.email,
@@ -331,9 +407,10 @@ class ProjectService:
             metadata_json={
                 "project_id": project.id,
                 "project_code": project.code,
+                "jira_project_id": project.jira_project_id,
                 "department_code": project.department_code,
                 "project_manager_id": pm.id,
-                "project_manager_email": pm.email,
+                "github_repo": project.github_repo,
             },
         )
         db.commit()
@@ -341,7 +418,7 @@ class ProjectService:
 
         event_bus.publish(
             DomainEvent(
-                name="projects.creation_requested",
+                name="projects.imported_from_jira",
                 payload={
                     "project_id": project.id,
                     "code": project.code,
@@ -352,118 +429,118 @@ class ProjectService:
         )
         return self._serialize(db, project)
 
-    # ---------- Confirm / Reject Project Creation (Leadership Only) ----------
+    # ---------- Refresh Project Metadata from Jira ----------
 
-    def review_project(
+    def sync_project_from_jira(
         self,
         db: Session,
         actor_user_id: str,
         project_id: str,
-        payload: ProjectReviewRequest,
         ctx: RequestContext,
     ) -> ProjectOut:
         actor = self._get_actor_summary(db, actor_user_id)
-        if not actor.is_leadership:
+        project = project_repo.get_by_id(db, project_id)
+        if project is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
+
+        can_sync = actor.is_leadership or (
+            actor.is_sector_manager and project.department_code == actor.department_code
+        )
+        if not can_sync:
             self._deny(
                 db,
                 actor,
                 ctx,
-                "Only Leadership may confirm or reject project creation requests.",
-                metadata={"project_id": project_id, "decision": payload.decision},
+                "Only Leadership or the owning Sector Manager may refresh project details from Jira.",
+                metadata={"project_id": project_id},
+            )
+
+        jira_projects = integrations_contract.fetch_jira_projects(db)
+        jira_match = next(
+            (
+                jp
+                for jp in jira_projects
+                if jp.jira_project_id == project.jira_project_id
+                or jp.key.upper() == project.code.upper()
+            ),
+            None,
+        )
+        if jira_match is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Jira project '{project.code}' is no longer visible on the connected Jira Cloud site.",
+            )
+
+        project.code = jira_match.key
+        project.jira_project_id = jira_match.jira_project_id
+        project.name = jira_match.name
+        project.description = jira_match.description
+        project.jira_project_type = jira_match.project_type
+        project.jira_lead_name = jira_match.lead_name
+        project.jira_url = jira_match.jira_url
+        project.last_synced_at = _utcnow()
+
+        identity_contract.record_audit_log(
+            db,
+            event_type="project.synced_from_jira",
+            status="success",
+            detail=f"Refreshed {project.code} ({project.name}) details from Jira Cloud",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={"project_id": project.id, "project_code": project.code},
+        )
+        db.commit()
+        db.refresh(project)
+        return self._serialize(db, project)
+
+    # ---------- Link Optional GitHub Repository (Sector Manager Only) ----------
+
+    def link_github_repo(
+        self,
+        db: Session,
+        actor_user_id: str,
+        project_id: str,
+        payload: ProjectLinkRepoRequest,
+        ctx: RequestContext,
+    ) -> ProjectOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        if not actor.is_sector_manager:
+            self._deny(
+                db,
+                actor,
+                ctx,
+                "Only client-sector Managers may link or update a project's GitHub repository.",
+                metadata={"project_id": project_id},
             )
 
         project = project_repo.get_by_id(db, project_id)
         if project is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
-
-        if project.status != ProjectStatus.PENDING_APPROVAL.value:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"This project request is already '{project.status}' and cannot be reviewed again.",
-            )
-
-        note = payload.review_note.strip()
-        now = _utcnow()
-
-        if payload.decision == "reject":
-            if len(note) < 3:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="A review note (min 3 characters) is required when rejecting a project request.",
-                )
-            project.status = ProjectStatus.REJECTED.value
-            project.reviewed_by_user_id = actor.id
-            project.review_note = note
-            project.reviewed_at = now
-            identity_contract.record_audit_log(
+        if project.department_code != actor.department_code:
+            self._deny(
                 db,
-                event_type="project.rejected",
-                status="success",
-                detail=f"Leadership rejected project {project.code} ({project.name}): {note}",
-                actor_user_id=actor.id,
-                actor_email=actor.email,
-                target_user_id=project.created_by_user_id,
-                ip_address=ctx.ip_address,
-                user_agent=ctx.user_agent,
-                metadata_json={
-                    "project_id": project.id,
-                    "project_code": project.code,
-                    "department_code": project.department_code,
-                    "review_note": note,
-                },
-            )
-            db.commit()
-            db.refresh(project)
-            return self._serialize(db, project)
-
-        # Decision == "approve": verify assigned PM is still an active PM in that sector
-        pm = identity_contract.get_user_summary(db, project.project_manager_id)
-        if pm is None or not pm.is_active or not pm.is_project_manager or pm.department_code != project.department_code:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Assigned Project Manager is no longer active in this sector. Ask the Sector Manager to reassign a PM first.",
+                actor,
+                ctx,
+                "Sector Managers can only manage projects in their own sector.",
+                metadata={"project_id": project_id, "project_sector": project.department_code},
             )
 
-        project.status = ProjectStatus.ACTIVE.value
-        project.reviewed_by_user_id = actor.id
-        project.review_note = note or "Confirmed and approved by Leadership"
-        project.reviewed_at = now
-
+        project.github_repo = payload.github_repo.strip()
         identity_contract.record_audit_log(
             db,
-            event_type="project.approved",
+            event_type="project.github_repo_linked",
             status="success",
-            detail=(
-                f"Leadership confirmed project creation for {project.code} ({project.name}) "
-                f"in {project.department_name} with PM {pm.full_name}"
-            ),
+            detail=f"Updated GitHub repo for {project.code} to '{project.github_repo or 'unlinked'}'",
             actor_user_id=actor.id,
             actor_email=actor.email,
-            target_user_id=project.project_manager_id,
             ip_address=ctx.ip_address,
             user_agent=ctx.user_agent,
-            metadata_json={
-                "project_id": project.id,
-                "project_code": project.code,
-                "department_code": project.department_code,
-                "project_manager_id": pm.id,
-                "review_note": project.review_note,
-            },
+            metadata_json={"project_id": project.id, "github_repo": project.github_repo},
         )
         db.commit()
         db.refresh(project)
-
-        event_bus.publish(
-            DomainEvent(
-                name="projects.project_approved",
-                payload={
-                    "project_id": project.id,
-                    "code": project.code,
-                    "department_code": project.department_code,
-                    "project_manager_id": project.project_manager_id,
-                },
-            )
-        )
         return self._serialize(db, project)
 
     # ---------- Reassign PM (Sector Manager Only, Same Sector) ----------
@@ -499,10 +576,10 @@ class ProjectService:
                 metadata={"project_id": project_id, "project_sector": project.department_code},
             )
 
-        if project.status not in (ProjectStatus.PENDING_APPROVAL.value, ProjectStatus.ACTIVE.value):
+        if project.status != ProjectStatus.ACTIVE.value:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Cannot reassign PM on a '{project.status}' project.",
+                detail=f"Cannot reassign PM on an '{project.status}' project.",
             )
 
         new_pm = self._validate_sector_pm(db, actor, payload.project_manager_id, ctx)
@@ -531,9 +608,9 @@ class ProjectService:
         db.refresh(project)
         return self._serialize(db, project)
 
-    # ---------- Cancel Pending Project Request (Sector Manager Only) ----------
+    # ---------- Archive / Untrack Jira Project (Sector Manager Only) ----------
 
-    def cancel_project_request(
+    def archive_project(
         self,
         db: Session,
         actor_user_id: str,
@@ -546,7 +623,7 @@ class ProjectService:
                 db,
                 actor,
                 ctx,
-                "Only client-sector Managers may cancel pending project creation requests.",
+                "Only client-sector Managers may archive tracked Jira projects.",
                 metadata={"project_id": project_id},
             )
 
@@ -559,23 +636,22 @@ class ProjectService:
                 db,
                 actor,
                 ctx,
-                "Sector Managers can only cancel project requests in their own sector.",
+                "Sector Managers can only archive projects in their own sector.",
                 metadata={"project_id": project_id, "project_sector": project.department_code},
             )
 
-        if project.status != ProjectStatus.PENDING_APPROVAL.value:
+        if project.status != ProjectStatus.ACTIVE.value:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Only pending project requests can be cancelled.",
+                detail="Only active projects can be archived.",
             )
 
-        project.status = ProjectStatus.CANCELLED.value
-        project.reviewed_at = _utcnow()
+        project.status = ProjectStatus.ARCHIVED.value
         identity_contract.record_audit_log(
             db,
-            event_type="project.cancelled",
+            event_type="project.archived",
             status="success",
-            detail=f"{actor.department_name} Manager cancelled pending project request {project.code}",
+            detail=f"{actor.department_name} Manager archived tracked Jira project {project.code}",
             actor_user_id=actor.id,
             actor_email=actor.email,
             ip_address=ctx.ip_address,

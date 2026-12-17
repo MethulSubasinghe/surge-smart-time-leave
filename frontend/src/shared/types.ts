@@ -42,8 +42,7 @@ export interface UserCapabilities {
   can_view_full_directory: boolean;
   can_export_payroll: boolean;
   is_project_manager: boolean;
-  can_create_projects: boolean;
-  can_approve_projects: boolean;
+  can_import_jira_projects: boolean;
   can_view_projects: boolean;
 }
 
@@ -161,7 +160,19 @@ export const EMPLOYMENT_DEFAULTS: Record<EmploymentType, { hours: number; label:
   consultant: { hours: 40, label: "Consultant", paidLeave: false },
 };
 
-export type ProjectStatus = "pending_approval" | "active" | "rejected" | "cancelled";
+export type ProjectStatus = "active" | "archived";
+
+export interface JiraCatalogProject {
+  jira_project_id: string;
+  key: string;
+  name: string;
+  description: string;
+  project_type: string;
+  lead_name: string;
+  jira_url: string;
+  already_imported: boolean;
+  imported_department_name?: string | null;
+}
 
 export interface ProjectManagerOption {
   id: string;
@@ -175,25 +186,23 @@ export interface ProjectManagerOption {
 export interface Project {
   id: string;
   code: string;
+  jira_project_id: string;
   name: string;
-  client_name: string;
   description: string;
+  jira_project_type: string;
+  jira_lead_name: string;
+  jira_url: string;
+  github_repo: string;
   department_code: DepartmentCode;
   department_name: string;
   status: ProjectStatus;
-  created_by_user_id: string;
-  created_by_name: string;
-  created_by_email: string;
+  imported_by_user_id: string;
+  imported_by_name: string;
+  imported_by_email: string;
   project_manager_id: string;
   project_manager_name: string;
   project_manager_email: string;
-  reviewed_by_user_id?: string | null;
-  reviewed_by_name?: string | null;
-  start_date?: string | null;
-  end_date?: string | null;
-  justification: string;
-  review_note: string;
-  reviewed_at?: string | null;
+  last_synced_at: string;
   created_at: string;
   updated_at: string;
   member_count: number;

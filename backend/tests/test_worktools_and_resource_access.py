@@ -7,6 +7,7 @@ from sqlalchemy.pool import StaticPool
 from app.core.database import Base, get_db
 from app.main import create_app
 from app.modules.integrations.models import OrgWorktoolConnection
+from app.modules.integrations.service import JiraProjectDTO, integrations_service
 from app.seed import DEFAULT_DEMO_PASSWORD, seed_surge_organization
 
 
@@ -137,10 +138,9 @@ def test_it_only_worktool_connections_encryption_and_public_status(test_env):
     assert disc.json()["has_secret"] is False
 
 
-def test_manager_assign_employees_and_pm_to_it_resource_access_workflow(test_env):
+def test_manager_assign_employees_and_pm_to_it_resource_access_workflow(test_env, monkeypatch):
     client, _ = test_env
     tech_mgr = _login(client, "tech.manager@surge.global")
-    design_mgr = _login(client, "design.manager@surge.global")
     alex_pm = _login(client, "alex.rivera@surge.global")
     nina_pm = _login(client, "nina.kaur@surge.global")
     it_mgr = _login(client, "it.manager@surge.global")
@@ -150,29 +150,55 @@ def test_manager_assign_employees_and_pm_to_it_resource_access_workflow(test_env
     lead = _login(client, "elena.vance@surge.global")
 
     tech_hdrs = _auth(tech_mgr["access_token"])
-    design_hdrs = _auth(design_mgr["access_token"])
     alex_hdrs = _auth(alex_pm["access_token"])
     nina_hdrs = _auth(nina_pm["access_token"])
     it_hdrs = _auth(it_mgr["access_token"])
     hr_hdrs = _auth(hr_mgr["access_token"])
     daniel_hdrs = _auth(daniel["access_token"])
 
-    # Locate seeded active TECH-ATLAS and pending DES-AURORA
-    lead_projects = client.get("/api/projects", headers=_auth(lead["access_token"])).json()
-    atlas = next(p for p in lead_projects if p["code"] == "TECH-ATLAS")
-    aurora = next(p for p in lead_projects if p["code"] == "DES-AURORA")
+    # IT connects Jira Cloud first so Tech Manager can import a real Jira project
+    jira_connect = client.put(
+        "/api/integrations/org/jira",
+        headers=it_hdrs,
+        json={
+            "display_name": "Surge Jira Cloud",
+            "base_url": "https://surgeglobal.atlassian.net",
+            "account_email": "it-admin@surge.global",
+            "api_token": "ATATT3x-test-jira-token-1234",
+            "default_project_key": "ATLAS",
+        },
+    )
+    assert jira_connect.status_code == 200, jira_connect.text
 
-    # 1. Manager: Assign Employee to a Project
-    # Cannot assign to pending_approval project -> 400
-    assert (
-        client.post(
-            f"/api/projects/{aurora['id']}/members",
-            headers=design_hdrs,
-            json={"user_id": liam["user"]["id"], "role_on_project": "Designer"},
-        ).status_code
-        == 400
+    monkeypatch.setattr(
+        integrations_service,
+        "fetch_jira_projects",
+        lambda db: [
+            JiraProjectDTO(
+                jira_project_id="10099",
+                key="ATLAS",
+                name="ATLAS Cloud Platform Modernization",
+                description="Core API modernization synced from Jira.",
+                project_type="software",
+                lead_name="Sarah Chen",
+                jira_url="https://surgeglobal.atlassian.net/browse/ATLAS",
+            )
+        ],
     )
 
+    atlas_resp = client.post(
+        "/api/projects/import-jira",
+        headers=tech_hdrs,
+        json={
+            "jira_project_key": "ATLAS",
+            "project_manager_id": alex_pm["user"]["id"],
+            "github_repo": "surge-org/atlas-api",
+        },
+    )
+    assert atlas_resp.status_code == 201, atlas_resp.text
+    atlas = atlas_resp.json()
+
+    # 1. Manager: Assign Employee to a Jira-imported Project
     # Technology Manager CANNOT assign a Design employee -> 403
     assert (
         client.post(
@@ -194,17 +220,7 @@ def test_manager_assign_employees_and_pm_to_it_resource_access_workflow(test_env
             == 403
         )
 
-    # Daniel sees his assigned active project via /my-assignments (while /api/projects stays 403)
-    my_projs = client.get("/api/projects/my-assignments", headers=daniel_hdrs)
-    assert my_projs.status_code == 200
-    assert any(p["code"] == "TECH-ATLAS" for p in my_projs.json())
-
-    # Remove Daniel then re-assign Daniel cleanly
-    members = client.get(f"/api/projects/{atlas['id']}/members", headers=tech_hdrs).json()
-    daniel_member = next(m for m in members if m["user_id"] == daniel["user"]["id"])
-    assert client.delete(f"/api/projects/{atlas['id']}/members/{daniel_member['id']}", headers=tech_hdrs).status_code == 200
-
-    # While unassigned, PM CANNOT request resource access for Daniel -> 400
+    # While Daniel is unassigned, PM CANNOT request resource access for Daniel -> 400
     assert (
         client.post(
             f"/api/projects/{atlas['id']}/resource-requests",
@@ -220,7 +236,7 @@ def test_manager_assign_employees_and_pm_to_it_resource_access_workflow(test_env
         == 400
     )
 
-    # Sector Manager assigns Daniel back onto TECH-ATLAS -> 201
+    # Sector Manager assigns Daniel onto ATLAS -> 201
     assigned = client.post(
         f"/api/projects/{atlas['id']}/members",
         headers=tech_hdrs,
@@ -228,38 +244,29 @@ def test_manager_assign_employees_and_pm_to_it_resource_access_workflow(test_env
     )
     assert assigned.status_code == 201, assigned.text
 
+    # Daniel sees his assigned active project via /my-assignments (while /api/projects stays 403)
+    my_projs = client.get("/api/projects/my-assignments", headers=daniel_hdrs)
+    assert my_projs.status_code == 200
+    assert any(p["code"] == "ATLAS" for p in my_projs.json())
+
     # 2. PM -> IT: Request & Grant Project Resource Access
-    # Requesting disconnected Jira or Google Calendar -> 400 until IT connects them
+    # Requesting disconnected GitHub -> 400 until IT connects GitHub
     assert (
         client.post(
             f"/api/projects/{atlas['id']}/resource-requests",
             headers=alex_hdrs,
             json={
                 "target_user_id": daniel["user"]["id"],
-                "provider": "jira",
-                "resource_identifier": "ATLAS",
+                "provider": "github",
+                "resource_identifier": "surge-org/atlas-api",
                 "access_level": "write",
-                "justification": "Needs Jira sprint board access",
+                "justification": "Needs repo push access",
             },
         ).status_code
         == 400
     )
 
-    # IT connects Surge's Jira Cloud site first
-    jira_connect = client.put(
-        "/api/integrations/org/jira",
-        headers=it_hdrs,
-        json={
-            "display_name": "Surge Jira Cloud",
-            "base_url": "https://surgeglobal.atlassian.net",
-            "account_email": "it-admin@surge.global",
-            "api_token": "ATATT3x-test-jira-token-1234",
-            "default_project_key": "ATLAS",
-        },
-    )
-    assert jira_connect.status_code == 200, jira_connect.text
-
-    # Non-assigned PM (Nina), Tech Manager, HR, IT cannot submit resource access requests on TECH-ATLAS -> 403
+    # Non-assigned PM (Nina), Tech Manager, HR, IT cannot submit resource access requests on ATLAS -> 403
     for unauth in (nina_hdrs, tech_hdrs, hr_hdrs, it_hdrs):
         assert (
             client.post(

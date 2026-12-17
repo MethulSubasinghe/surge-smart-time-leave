@@ -1,20 +1,23 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
+  Archive,
   Briefcase,
-  Calendar,
   CheckCircle2,
+  CloudDownload,
+  ExternalLink,
   FolderKanban,
-  FolderPlus,
+  GitBranch,
+  RefreshCw,
   Search,
-  Send,
   UserCheck,
   Users,
   X,
-  XCircle,
 } from "lucide-react";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import type {
   DepartmentCode,
+  JiraCatalogProject,
+  OrgConnectionPublicStatus,
   Project,
   ProjectManagerOption,
   ProjectStatus,
@@ -30,78 +33,58 @@ const SECTOR_OPTIONS: { code: DepartmentCode; label: string }[] = [
 ];
 
 const STATUS_META: Record<ProjectStatus, { label: string; className: string }> = {
-  pending_approval: {
-    label: "Pending Leadership",
-    className: "bg-amber-50 text-amber-700 border border-amber-200",
-  },
   active: {
-    label: "Active",
+    label: "Active • Synced from Jira",
     className: "bg-emerald-50 text-emerald-700 border border-emerald-200",
   },
-  rejected: {
-    label: "Rejected",
-    className: "bg-red-50 text-[#E91D27] border border-red-200",
-  },
-  cancelled: {
-    label: "Cancelled",
+  archived: {
+    label: "Archived",
     className: "bg-neutral-100 text-neutral-600 border border-neutral-200",
   },
 };
-
-type ProjectsSubTab = "queue" | "all";
 
 export const ProjectsPage: React.FC = () => {
   const { user: currentUser } = useAuth();
   const [projects, setProjects] = useState<Project[]>([]);
   const [sectorPms, setSectorPms] = useState<ProjectManagerOption[]>([]);
+  const [worktools, setWorktools] = useState<OrgConnectionPublicStatus[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [syncingId, setSyncingId] = useState<string | null>(null);
   const [teamDrawerProject, setTeamDrawerProject] = useState<Project | null>(null);
 
-  // Filters & Sub-tabs
-  const [subTab, setSubTab] = useState<ProjectsSubTab>("all");
+  // Filters
   const [sectorFilter, setSectorFilter] = useState<string>("");
-  const [statusFilter, setStatusFilter] = useState<string>("");
+  const [statusFilter, setStatusFilter] = useState<string>("active");
   const [search, setSearch] = useState("");
 
-  // Modals
-  const [showCreateModal, setShowCreateModal] = useState(false);
-  const [reviewModal, setReviewModal] = useState<{
-    project: Project;
-    decision: "approve" | "reject";
-  } | null>(null);
+  // Import from Jira modal state
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [jiraCatalog, setJiraCatalog] = useState<JiraCatalogProject[]>([]);
+  const [githubRepos, setGithubRepos] = useState<string[]>([]);
+  const [selectedJiraKey, setSelectedJiraKey] = useState<string>("");
+  const [importPmId, setImportPmId] = useState<string>("");
+  const [importGithubRepo, setImportGithubRepo] = useState<string>("");
+
+  // Reassign PM & Link GitHub Repo modals
   const [reassignTarget, setReassignTarget] = useState<Project | null>(null);
-
-  // Create form state
-  const [createForm, setCreateForm] = useState({
-    code: "",
-    name: "",
-    client_name: "",
-    description: "",
-    project_manager_id: "",
-    start_date: "",
-    end_date: "",
-    justification: "",
-  });
-
-  // Review & Reassign form state
-  const [reviewNote, setReviewNote] = useState("");
   const [reassignPmId, setReassignPmId] = useState("");
   const [reassignReason, setReassignReason] = useState("");
 
-  const caps = currentUser?.capabilities;
-  const isLeadership = Boolean(caps?.can_approve_projects);
-  const isSectorManager = Boolean(caps?.can_create_projects);
+  const [repoTarget, setRepoTarget] = useState<Project | null>(null);
+  const [repoValue, setRepoValue] = useState("");
 
-  useEffect(() => {
-    if (isLeadership) {
-      setSubTab("queue");
-    } else {
-      setSubTab("all");
-    }
-  }, [isLeadership]);
+  const caps = currentUser?.capabilities;
+  const isLeadership = currentUser?.role === "leadership";
+  const isSectorManager = Boolean(caps?.can_import_jira_projects);
+
+  const jiraStatus = worktools.find((w) => w.provider === "jira");
+  const githubStatus = worktools.find((w) => w.provider === "github");
+  const jiraConnected = jiraStatus?.status === "connected";
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -112,14 +95,16 @@ export const ProjectsPage: React.FC = () => {
       if (statusFilter) params.set("status", statusFilter);
       if (search.trim()) params.set("search", search.trim());
 
-      const [projectList, pmList] = await Promise.all([
+      const [projectList, pmList, toolList] = await Promise.all([
         apiRequest<Project[]>(`/api/projects?${params.toString()}`),
         isSectorManager
           ? apiRequest<ProjectManagerOption[]>("/api/projects/sector-pms")
           : Promise.resolve([]),
+        apiRequest<OrgConnectionPublicStatus[]>("/api/integrations/org/status"),
       ]);
       setProjects(projectList);
       setSectorPms(pmList);
+      setWorktools(toolList);
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : "Unable to load projects.");
     } finally {
@@ -133,86 +118,114 @@ export const ProjectsPage: React.FC = () => {
 
   if (!currentUser || !caps) return null;
 
-  const pendingProjects = projects.filter((p) => p.status === "pending_approval");
   const activeProjects = projects.filter((p) => p.status === "active");
 
-  const visibleProjects =
-    isLeadership && subTab === "queue" ? pendingProjects : projects;
-
-  const openCreateModal = () => {
+  const openImportModal = async () => {
     setError(null);
     setNotice(null);
-    setCreateForm({
-      code: "",
-      name: "",
-      client_name: "",
-      description: "",
-      project_manager_id: sectorPms[0]?.id ?? "",
-      start_date: "",
-      end_date: "",
-      justification: "",
-    });
-    setShowCreateModal(true);
+    setCatalogError(null);
+    setSelectedJiraKey("");
+    setImportPmId(sectorPms[0]?.id ?? "");
+    setImportGithubRepo("");
+    setShowImportModal(true);
+    setCatalogLoading(true);
+    try {
+      const [catalog, repos] = await Promise.all([
+        apiRequest<JiraCatalogProject[]>("/api/projects/jira-catalog"),
+        apiRequest<string[]>("/api/projects/github-repos").catch(() => []),
+      ]);
+      setJiraCatalog(catalog);
+      setGithubRepos(repos);
+      const firstAvailable = catalog.find((p) => !p.already_imported);
+      if (firstAvailable) {
+        setSelectedJiraKey(firstAvailable.key);
+      }
+    } catch (err) {
+      setJiraCatalog([]);
+      setCatalogError(
+        err instanceof ApiError
+          ? err.detail
+          : "Unable to fetch live projects from Surge's connected Jira site."
+      );
+    } finally {
+      setCatalogLoading(false);
+    }
   };
 
-  const handleCreateProject = async (e: React.FormEvent) => {
+  const handleImportJira = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!selectedJiraKey || !importPmId) return;
     setBusy(true);
-    setError(null);
+    setCatalogError(null);
     setNotice(null);
     try {
-      const created = await apiRequest<Project>("/api/projects", {
+      const imported = await apiRequest<Project>("/api/projects/import-jira", {
         method: "POST",
         body: JSON.stringify({
-          code: createForm.code.trim().toUpperCase(),
-          name: createForm.name.trim(),
-          client_name: createForm.client_name.trim(),
-          description: createForm.description.trim(),
-          project_manager_id: createForm.project_manager_id,
-          start_date: createForm.start_date || null,
-          end_date: createForm.end_date || null,
-          justification: createForm.justification.trim(),
+          jira_project_key: selectedJiraKey,
+          project_manager_id: importPmId,
+          github_repo: importGithubRepo.trim(),
         }),
       });
-      setShowCreateModal(false);
+      setShowImportModal(false);
       setNotice(
-        `Project creation request ${created.code} (${created.name}) with PM ${created.project_manager_name} has been submitted to Leadership for confirmation.`
+        `Imported Jira project ${imported.code} (${imported.name}) into ${imported.department_name} under PM ${imported.project_manager_name}.`
       );
       await loadData();
     } catch (err) {
-      setError(err instanceof ApiError ? err.detail : "Failed to submit project request.");
+      setCatalogError(err instanceof ApiError ? err.detail : "Failed to import Jira project.");
     } finally {
       setBusy(false);
     }
   };
 
-  const handleReviewSubmit = async (e: React.FormEvent) => {
+  const handleSyncFromJira = async (project: Project) => {
+    setSyncingId(project.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const refreshed = await apiRequest<Project>(`/api/projects/${project.id}/sync-jira`, {
+        method: "POST",
+      });
+      setNotice(`Synced ${refreshed.code} (${refreshed.name}) from Jira Cloud.`);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : "Failed to refresh project from Jira.");
+    } finally {
+      setSyncingId(null);
+    }
+  };
+
+  const openRepoModal = async (project: Project) => {
+    setRepoTarget(project);
+    setRepoValue(project.github_repo || "");
+    if (githubRepos.length === 0 && githubStatus?.status === "connected") {
+      apiRequest<string[]>("/api/projects/github-repos")
+        .then(setGithubRepos)
+        .catch(() => {});
+    }
+  };
+
+  const handleSaveGithubRepo = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!reviewModal) return;
+    if (!repoTarget) return;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      const reviewed = await apiRequest<Project>(
-        `/api/projects/${reviewModal.project.id}/review`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            decision: reviewModal.decision,
-            review_note: reviewNote.trim(),
-          }),
-        }
-      );
-      setReviewModal(null);
-      setReviewNote("");
+      const updated = await apiRequest<Project>(`/api/projects/${repoTarget.id}/github-repo`, {
+        method: "PATCH",
+        body: JSON.stringify({ github_repo: repoValue.trim() }),
+      });
+      setRepoTarget(null);
       setNotice(
-        reviewed.status === "active"
-          ? `Confirmed project ${reviewed.code} (${reviewed.name}). It is now Active under PM ${reviewed.project_manager_name}.`
-          : `Rejected project request ${reviewed.code} (${reviewed.name}).`
+        updated.github_repo
+          ? `Linked ${updated.github_repo} to Jira project ${updated.code}.`
+          : `Unlinked GitHub repository from ${updated.code}.`
       );
       await loadData();
     } catch (err) {
-      setError(err instanceof ApiError ? err.detail : "Failed to review project request.");
+      setError(err instanceof ApiError ? err.detail : "Failed to update GitHub repository.");
     } finally {
       setBusy(false);
     }
@@ -225,16 +238,13 @@ export const ProjectsPage: React.FC = () => {
     setError(null);
     setNotice(null);
     try {
-      const updated = await apiRequest<Project>(
-        `/api/projects/${reassignTarget.id}/pm`,
-        {
-          method: "PATCH",
-          body: JSON.stringify({
-            project_manager_id: reassignPmId,
-            reason: reassignReason.trim(),
-          }),
-        }
-      );
+      const updated = await apiRequest<Project>(`/api/projects/${reassignTarget.id}/pm`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          project_manager_id: reassignPmId,
+          reason: reassignReason.trim(),
+        }),
+      });
       setReassignTarget(null);
       setReassignReason("");
       setNotice(`Assigned ${updated.project_manager_name} as Project Manager for ${updated.code}.`);
@@ -246,7 +256,7 @@ export const ProjectsPage: React.FC = () => {
     }
   };
 
-  const handleCancelRequest = async (project: Project) => {
+  const handleArchiveProject = async (project: Project) => {
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -254,14 +264,16 @@ export const ProjectsPage: React.FC = () => {
       await apiRequest<Project>(`/api/projects/${project.id}`, {
         method: "DELETE",
       });
-      setNotice(`Cancelled pending project request ${project.code}.`);
+      setNotice(`Archived ${project.code} in Surge (the project remains untouched in Jira).`);
       await loadData();
     } catch (err) {
-      setError(err instanceof ApiError ? err.detail : "Failed to cancel project request.");
+      setError(err instanceof ApiError ? err.detail : "Failed to archive project.");
     } finally {
       setBusy(false);
     }
   };
+
+  const selectedCatalogProject = jiraCatalog.find((p) => p.key === selectedJiraKey);
 
   return (
     <div className="space-y-6">
@@ -273,24 +285,24 @@ export const ProjectsPage: React.FC = () => {
             <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-[0.14em] text-[#E91D27] mb-1">
               <FolderKanban className="w-3.5 h-3.5" />
               {isLeadership
-                ? "Executive Project Governance"
+                ? "Cross-Sector Jira Portfolio"
                 : isSectorManager
-                ? `${currentUser.department_name} Sector Projects`
-                : "Assigned Sector Projects"}
+                ? `${currentUser.department_name} Sector • Jira Source of Truth`
+                : "Assigned Jira Projects"}
             </div>
             <h1 className="font-display text-2xl font-extrabold text-[#171717]">
               {isLeadership
-                ? "Project Creation Approvals"
+                ? "Jira Projects Overview"
                 : isSectorManager
-                ? "Projects & PM Assignment"
+                ? "Jira Projects & Team Staffing"
                 : "My Assigned Projects"}
             </h1>
             <p className="text-sm text-neutral-500 mt-1 max-w-2xl">
               {isLeadership
-                ? "Review and confirm or reject project creation requests submitted by Sector Managers across all four client sectors."
+                ? "Projects are created and maintained in Jira Cloud. Review synced sector projects, PM assignments, and team rosters across Surge."
                 : isSectorManager
-                ? `Create new ${currentUser.department_name} projects, assign a sector Project Manager, and submit to Leadership for confirmation.`
-                : "Track projects assigned to you by your Sector Manager along with Leadership confirmation status."}
+                ? `Projects are drawn directly from Surge's connected Jira Cloud site — never created manually here. Import ${currentUser.department_name} projects from Jira, assign a sector PM & team members, and optionally link a GitHub repository.`
+                : "View Jira-synced projects assigned to you and request Jira, GitHub, or Calendar access from IT for your project team."}
             </p>
           </div>
         </div>
@@ -298,117 +310,89 @@ export const ProjectsPage: React.FC = () => {
         {isSectorManager && (
           <button
             type="button"
-            onClick={openCreateModal}
-            className="inline-flex items-center justify-center gap-2 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-5 py-2.5 transition-colors cursor-pointer shrink-0"
+            onClick={() => void openImportModal()}
+            className="inline-flex items-center gap-2 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-5 py-2.5 transition cursor-pointer shrink-0 self-start lg:self-center"
           >
-            <FolderPlus className="w-4 h-4" />
-            Create Project Request
+            <CloudDownload className="w-4 h-4" />
+            Import from Jira
           </button>
         )}
       </div>
 
-      {/* KPI Summary Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-        <div className="bg-white rounded-2xl border border-neutral-200/90 p-4">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">
-            Total Projects
-          </div>
-          <div className="font-display text-2xl font-extrabold text-[#171717] mt-1 tabular-nums">
-            {projects.length}
-          </div>
-        </div>
-        <div className="bg-white rounded-2xl border border-neutral-200/90 p-4">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">
-            Pending Leadership
-          </div>
-          <div
-            className={`font-display text-2xl font-extrabold mt-1 tabular-nums ${
-              pendingProjects.length > 0 ? "text-[#E91D27]" : "text-[#171717]"
+      {/* Worktool Source Status Bar */}
+      <div className="bg-white rounded-2xl border border-neutral-200/90 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="font-semibold text-[#171717]">Connected Sources:</span>
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-semibold ${
+              jiraConnected
+                ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                : "bg-amber-50 text-amber-800 border border-amber-200"
             }`}
           >
-            {pendingProjects.length}
-          </div>
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                jiraConnected ? "bg-emerald-500" : "bg-amber-500"
+              }`}
+            />
+            Jira Cloud:{" "}
+            {jiraConnected
+              ? jiraStatus?.target_label || "Connected"
+              : "Not Connected (Ask IT under Worktools & Access)"}
+          </span>
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-semibold ${
+              githubStatus?.status === "connected"
+                ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                : "bg-neutral-100 text-neutral-600 border border-neutral-200"
+            }`}
+          >
+            <GitBranch className="w-3 h-3" />
+            GitHub Org:{" "}
+            {githubStatus?.status === "connected"
+              ? githubStatus.target_label || "Connected"
+              : "Not Connected"}
+          </span>
         </div>
-        <div className="bg-white rounded-2xl border border-neutral-200/90 p-4">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">
-            Active Projects
-          </div>
-          <div className="font-display text-2xl font-extrabold text-emerald-700 mt-1 tabular-nums">
-            {activeProjects.length}
-          </div>
+        <div className="text-neutral-500 tabular-nums">
+          <span className="font-semibold text-[#171717]">{activeProjects.length}</span> active
+          project(s) tracked
         </div>
       </div>
 
-      {/* Feedback Alerts */}
       {error && (
-        <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-[#E91D27] flex items-center justify-between gap-3">
-          <span>{error}</span>
-          <button type="button" onClick={() => setError(null)} className="cursor-pointer">
-            <X className="w-4 h-4" />
-          </button>
+        <div className="rounded-xl bg-red-50 border border-red-200 text-[#E91D27] px-4 py-3 text-xs font-medium">
+          {error}
         </div>
       )}
       {notice && (
-        <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-sm text-emerald-800 flex items-center justify-between gap-3">
+        <div className="rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 px-4 py-3 text-xs font-medium flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
           <span>{notice}</span>
-          <button type="button" onClick={() => setNotice(null)} className="cursor-pointer">
-            <X className="w-4 h-4" />
-          </button>
         </div>
       )}
 
-      {/* Leadership Sub-tabs + Filters */}
-      <div className="bg-white rounded-2xl border border-neutral-200/90 p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-        {isLeadership ? (
-          <div className="inline-flex rounded-full bg-neutral-100 p-1 self-start">
-            <button
-              type="button"
-              onClick={() => setSubTab("queue")}
-              className={`px-4 py-1.5 rounded-full text-xs font-semibold transition cursor-pointer ${
-                subTab === "queue"
-                  ? "bg-[#171717] text-white"
-                  : "text-neutral-600 hover:text-[#171717]"
-              }`}
-            >
-              Approval Queue ({pendingProjects.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setSubTab("all")}
-              className={`px-4 py-1.5 rounded-full text-xs font-semibold transition cursor-pointer ${
-                subTab === "all"
-                  ? "bg-[#171717] text-white"
-                  : "text-neutral-600 hover:text-[#171717]"
-              }`}
-            >
-              All Projects ({projects.length})
-            </button>
-          </div>
-        ) : (
-          <div className="text-xs font-semibold text-neutral-500">
-            Showing {visibleProjects.length} project(s)
-          </div>
-        )}
+      {/* Search & Filter Bar */}
+      <div className="bg-white rounded-2xl border border-neutral-200/90 p-4 flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
+        <div className="relative flex-1 max-w-md">
+          <Search className="w-4 h-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search by Jira key, project name, lead, or GitHub repo..."
+            className="w-full rounded-xl border border-neutral-200 pl-9 pr-3 py-2 text-xs focus:outline-none focus:border-[#171717]"
+          />
+        </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="relative">
-            <Search className="w-4 h-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search code, name, client..."
-              className="pl-9 pr-3 py-1.5 rounded-full border border-neutral-200 text-xs focus:outline-none focus:border-[#171717] w-52"
-            />
-          </div>
-
+        <div className="flex flex-wrap items-center gap-2">
           {isLeadership && (
             <select
               value={sectorFilter}
               onChange={(e) => setSectorFilter(e.target.value)}
-              className="px-3 py-1.5 rounded-full border border-neutral-200 text-xs bg-white focus:outline-none focus:border-[#171717]"
+              className="rounded-xl border border-neutral-200 px-3 py-2 text-xs bg-white focus:outline-none focus:border-[#171717]"
             >
-              <option value="">All Sectors</option>
+              <option value="">All Client Sectors</option>
               {SECTOR_OPTIONS.map((s) => (
                 <option key={s.code} value={s.code}>
                   {s.label}
@@ -416,131 +400,133 @@ export const ProjectsPage: React.FC = () => {
               ))}
             </select>
           )}
-
-          {(!isLeadership || subTab === "all") && (
-            <select
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-              className="px-3 py-1.5 rounded-full border border-neutral-200 text-xs bg-white focus:outline-none focus:border-[#171717]"
-            >
-              <option value="">All Statuses</option>
-              <option value="pending_approval">Pending Leadership</option>
-              <option value="active">Active</option>
-              <option value="rejected">Rejected</option>
-              <option value="cancelled">Cancelled</option>
-            </select>
-          )}
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value)}
+            className="rounded-xl border border-neutral-200 px-3 py-2 text-xs bg-white focus:outline-none focus:border-[#171717]"
+          >
+            <option value="active">Active Projects</option>
+            <option value="archived">Archived Projects</option>
+            <option value="">All Statuses</option>
+          </select>
         </div>
       </div>
 
       {/* Project Cards */}
       {loading ? (
-        <div className="bg-white rounded-2xl border border-neutral-200/90 p-10 text-center text-sm text-neutral-500">
-          Loading projects...
+        <div className="bg-white rounded-2xl border border-neutral-200/90 p-12 text-center text-sm text-neutral-500">
+          Loading Jira-synced projects...
         </div>
-      ) : visibleProjects.length === 0 ? (
-        <div className="bg-white rounded-2xl border border-neutral-200/90 p-12 text-center">
-          <FolderKanban className="w-8 h-8 text-neutral-300 mx-auto mb-3" />
-          <div className="font-display text-base font-bold text-[#171717]">
-            {isLeadership && subTab === "queue"
-              ? "No pending project approvals"
-              : "No projects found"}
-          </div>
-          <p className="text-xs text-neutral-500 mt-1">
+      ) : projects.length === 0 ? (
+        <div className="bg-white rounded-2xl border border-neutral-200/90 p-12 text-center space-y-2">
+          <FolderKanban className="w-8 h-8 text-neutral-300 mx-auto" />
+          <p className="font-display text-base font-bold text-[#171717]">
+            No Jira projects imported yet
+          </p>
+          <p className="text-xs text-neutral-500 max-w-md mx-auto">
             {isSectorManager
-              ? "Click 'Create Project Request' above to propose a new project and assign a sector Project Manager."
-              : isLeadership && subTab === "queue"
-              ? "All Sector Manager project requests have been reviewed."
-              : "No projects match the current filter criteria."}
+              ? jiraConnected
+                ? "Click 'Import from Jira' above to pull existing projects from Surge's connected Jira Cloud site and assign a sector PM."
+                : "Ask IT to connect Surge's Jira Cloud site under Worktools & Access first, then click 'Import from Jira'."
+              : "Projects will appear here once Sector Managers import them from Surge's connected Jira Cloud site."}
           </p>
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4">
-          {visibleProjects.map((project) => {
+          {projects.map((project) => {
             const meta = STATUS_META[project.status];
+            const canManageThisSector =
+              isSectorManager && project.department_code === currentUser.department_code;
+            const isSyncingThis = syncingId === project.id;
+
             return (
               <div
                 key={project.id}
-                className="bg-white rounded-2xl border border-neutral-200/90 p-6 flex flex-col gap-4"
+                className="bg-white rounded-2xl border border-neutral-200/90 p-6 space-y-4"
               >
                 <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4">
                   <div className="space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-xs font-bold px-2.5 py-0.5 rounded-md bg-neutral-100 text-[#171717]">
+                      <span className="font-mono text-xs font-bold px-2.5 py-0.5 rounded-md bg-[#171717] text-white">
                         {project.code}
-                      </span>
-                      <span className="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-[#E91D27]/10 text-[#E91D27]">
-                        {project.department_name}
                       </span>
                       <span
                         className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full ${meta.className}`}
                       >
                         {meta.label}
                       </span>
+                      <span className="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-[#E91D27]/10 text-[#E91D27]">
+                        {project.department_name}
+                      </span>
+                      {project.jira_project_type && (
+                        <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-neutral-100 text-neutral-600 capitalize">
+                          Jira {project.jira_project_type}
+                        </span>
+                      )}
+                      {project.jira_url && (
+                        <a
+                          href={project.jira_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-neutral-500 hover:text-[#E91D27]"
+                        >
+                          Open in Jira
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
                     </div>
 
-                    <h3 className="font-display text-lg font-bold text-[#171717]">
+                    <h3 className="font-display text-lg font-extrabold text-[#171717]">
                       {project.name}
                     </h3>
-                    {project.client_name && (
-                      <div className="text-xs font-medium text-neutral-500">
-                        Client: <span className="text-neutral-700">{project.client_name}</span>
-                      </div>
-                    )}
                     {project.description && (
-                      <p className="text-xs text-neutral-600 leading-relaxed max-w-3xl">
+                      <p className="text-xs text-neutral-600 max-w-3xl leading-relaxed">
                         {project.description}
                       </p>
                     )}
                   </div>
 
-                  {/* Role-Based Actions */}
+                  {/* Action Buttons */}
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    {isLeadership && project.status === "pending_approval" && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setReviewNote("");
-                            setReviewModal({ project, decision: "approve" });
-                          }}
-                          className="inline-flex items-center gap-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold px-4 py-2 transition cursor-pointer"
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          Confirm &amp; Approve
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setReviewNote("");
-                            setReviewModal({ project, decision: "reject" });
-                          }}
-                          className="inline-flex items-center gap-1.5 rounded-full bg-white border border-red-200 hover:bg-red-50 text-[#E91D27] text-xs font-semibold px-4 py-2 transition cursor-pointer"
-                        >
-                          <XCircle className="w-3.5 h-3.5" />
-                          Reject
-                        </button>
-                      </>
-                    )}
-
                     {project.status === "active" && (
                       <button
                         type="button"
                         onClick={() => setTeamDrawerProject(project)}
-                        className="inline-flex items-center gap-1.5 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-4 py-2 transition cursor-pointer"
+                        className="inline-flex items-center gap-1.5 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-3.5 py-1.5 transition cursor-pointer"
                       >
                         <Users className="w-3.5 h-3.5" />
                         Team &amp; Access ({project.member_count})
                         {project.pending_access_request_count > 0 && (
-                          <span className="ml-0.5 rounded-full bg-[#E91D27] text-white text-[10px] font-bold px-1.5 py-0.5">
+                          <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-amber-400 text-[#171717] text-[10px] font-bold">
                             {project.pending_access_request_count}
                           </span>
                         )}
                       </button>
                     )}
 
-                    {isSectorManager &&
-                      (project.status === "pending_approval" || project.status === "active") && (
+                    {(canManageThisSector || isLeadership) && project.status === "active" && (
+                      <button
+                        type="button"
+                        disabled={isSyncingThis}
+                        onClick={() => void handleSyncFromJira(project)}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-neutral-200 hover:border-[#171717] text-[#171717] text-xs font-semibold px-3.5 py-1.5 transition cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isSyncingThis ? "animate-spin" : ""}`} />
+                        {isSyncingThis ? "Syncing..." : "Sync Jira"}
+                      </button>
+                    )}
+
+                    {canManageThisSector && project.status === "active" && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void openRepoModal(project)}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-neutral-200 hover:border-[#171717] text-[#171717] text-xs font-semibold px-3.5 py-1.5 transition cursor-pointer"
+                        >
+                          <GitBranch className="w-3.5 h-3.5" />
+                          {project.github_repo ? "Change Repo" : "Link GitHub Repo"}
+                        </button>
+
                         <button
                           type="button"
                           onClick={() => {
@@ -548,41 +534,38 @@ export const ProjectsPage: React.FC = () => {
                             setReassignPmId(project.project_manager_id);
                             setReassignReason("");
                           }}
-                          className="inline-flex items-center gap-1.5 rounded-full bg-neutral-100 hover:bg-neutral-200 text-[#171717] text-xs font-semibold px-3.5 py-2 transition cursor-pointer"
+                          className="inline-flex items-center gap-1.5 rounded-full border border-neutral-200 hover:border-[#171717] text-[#171717] text-xs font-semibold px-3.5 py-1.5 transition cursor-pointer"
                         >
                           <UserCheck className="w-3.5 h-3.5" />
                           Reassign PM
                         </button>
-                      )}
 
-                    {isSectorManager && project.status === "pending_approval" && (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void handleCancelRequest(project)}
-                        className="inline-flex items-center gap-1.5 rounded-full bg-white border border-neutral-200 hover:border-red-300 hover:text-[#E91D27] text-neutral-600 text-xs font-semibold px-3.5 py-2 transition cursor-pointer"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                        Cancel Request
-                      </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleArchiveProject(project)}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-neutral-200 hover:border-[#E91D27] hover:text-[#E91D27] text-neutral-600 text-xs font-semibold px-3 py-1.5 transition cursor-pointer disabled:opacity-50"
+                        >
+                          <Archive className="w-3.5 h-3.5" />
+                          Archive
+                        </button>
+                      </>
                     )}
                   </div>
                 </div>
 
                 {/* Metadata Grid */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-neutral-100 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-3 border-t border-neutral-100 text-xs">
                   <div className="flex items-start gap-2">
                     <UserCheck className="w-4 h-4 text-[#E91D27] mt-0.5 shrink-0" />
                     <div>
                       <div className="text-[11px] font-semibold text-neutral-400 uppercase">
-                        Assigned PM
+                        Surge Project Manager
                       </div>
                       <div className="font-semibold text-[#171717]">
                         {project.project_manager_name}
                       </div>
-                      <div className="text-[11px] text-neutral-500">
-                        {project.project_manager_email}
-                      </div>
+                      <div className="text-neutral-500">{project.project_manager_email}</div>
                     </div>
                   </div>
 
@@ -590,44 +573,42 @@ export const ProjectsPage: React.FC = () => {
                     <Briefcase className="w-4 h-4 text-neutral-400 mt-0.5 shrink-0" />
                     <div>
                       <div className="text-[11px] font-semibold text-neutral-400 uppercase">
-                        Requested By
+                        Jira Lead &amp; Source ID
                       </div>
                       <div className="font-semibold text-[#171717]">
-                        {project.created_by_name}
+                        {project.jira_lead_name || "Unassigned in Jira"}
                       </div>
-                      <div className="text-[11px] text-neutral-500">
-                        {project.department_name} Manager
+                      <div className="text-neutral-500 font-mono text-[11px]">
+                        Jira ID: {project.jira_project_id}
                       </div>
                     </div>
                   </div>
 
                   <div className="flex items-start gap-2">
-                    <Calendar className="w-4 h-4 text-neutral-400 mt-0.5 shrink-0" />
+                    <GitBranch className="w-4 h-4 text-neutral-400 mt-0.5 shrink-0" />
                     <div>
                       <div className="text-[11px] font-semibold text-neutral-400 uppercase">
-                        Timeline
+                        Linked GitHub Repo
+                      </div>
+                      <div className="font-semibold text-[#171717] font-mono">
+                        {project.github_repo || "Not linked"}
+                      </div>
+                      <div className="text-neutral-500">Used to group GitHub timesheet logs</div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-start gap-2">
+                    <RefreshCw className="w-4 h-4 text-neutral-400 mt-0.5 shrink-0" />
+                    <div>
+                      <div className="text-[11px] font-semibold text-neutral-400 uppercase">
+                        Last Jira Sync
                       </div>
                       <div className="font-semibold text-[#171717]">
-                        {project.start_date || "TBD"} &rarr; {project.end_date || "TBD"}
+                        {new Date(project.last_synced_at).toLocaleString()}
                       </div>
+                      <div className="text-neutral-500">Imported by {project.imported_by_name}</div>
                     </div>
                   </div>
-                </div>
-
-                {/* Justification & Leadership Decision */}
-                <div className="rounded-xl bg-[#F7F7F8] border border-neutral-200/70 px-4 py-3 text-xs space-y-1.5">
-                  <div>
-                    <span className="font-semibold text-[#171717]">Manager Justification: </span>
-                    <span className="text-neutral-600">{project.justification}</span>
-                  </div>
-                  {project.reviewed_by_name && (
-                    <div>
-                      <span className="font-semibold text-[#171717]">
-                        Leadership Decision ({project.reviewed_by_name}):{" "}
-                      </span>
-                      <span className="text-neutral-600">{project.review_note}</span>
-                    </div>
-                  )}
                 </div>
               </div>
             );
@@ -635,69 +616,123 @@ export const ProjectsPage: React.FC = () => {
         </div>
       )}
 
-      {/* Modal: Create Project Request (Sector Manager) */}
-      {showCreateModal && (
+      {/* Modal: Import Project from Connected Jira Cloud Site (Sector Manager) */}
+      {showImportModal && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-neutral-200 max-w-xl w-full p-6 max-h-[90vh] overflow-y-auto shadow-xl">
+          <div className="bg-white rounded-2xl border border-neutral-200 max-w-2xl w-full p-6 max-h-[90vh] overflow-y-auto shadow-xl">
             <div className="flex items-center justify-between mb-4">
               <div>
                 <h2 className="font-display text-lg font-bold text-[#171717]">
-                  Create Project Request ({currentUser.department_name})
+                  Import Project from Jira ({currentUser.department_name})
                 </h2>
                 <p className="text-xs text-neutral-500 mt-0.5">
-                  Assign a Project Manager from your sector and send to Leadership for confirmation.
+                  Project key, name, description, and lead are pulled live from Surge&apos;s connected
+                  Jira Cloud site. Assign a sector PM and optional GitHub repo below.
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setShowCreateModal(false)}
+                onClick={() => setShowImportModal(false)}
                 className="p-1.5 rounded-full hover:bg-neutral-100 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            {sectorPms.length === 0 ? (
+            {catalogError && (
+              <div className="rounded-xl bg-red-50 border border-red-200 text-[#E91D27] px-4 py-3 text-xs font-medium mb-4">
+                {catalogError}
+              </div>
+            )}
+
+            {catalogLoading ? (
+              <div className="py-10 text-center text-xs text-neutral-500">
+                Fetching live projects from Surge&apos;s Jira Cloud site...
+              </div>
+            ) : sectorPms.length === 0 ? (
               <div className="rounded-xl bg-amber-50 border border-amber-200 p-4 text-xs text-amber-800">
                 No active Project Managers are currently provisioned in {currentUser.department_name}.
                 Ask HR &amp; IT to onboard a Project Manager for your sector first.
               </div>
+            ) : jiraCatalog.length === 0 ? (
+              <div className="rounded-xl bg-amber-50 border border-amber-200 p-4 text-xs text-amber-800 space-y-1">
+                <div className="font-bold">No Jira projects available to import</div>
+                <div>
+                  {jiraConnected
+                    ? "Your connected Jira Cloud site returned 0 accessible projects. Create a project in Jira first (or check the IT Jira API token permissions)."
+                    : "IT has not connected Surge's Jira Cloud site yet. Ask IT to connect Jira under Worktools & Access first."}
+                </div>
+              </div>
             ) : (
-              <form onSubmit={handleCreateProject} className="space-y-4">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-neutral-700 mb-1">
-                      Project Code *
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      minLength={2}
-                      maxLength={32}
-                      placeholder="e.g. TECH-NOVA"
-                      value={createForm.code}
-                      onChange={(e) =>
-                        setCreateForm({ ...createForm, code: e.target.value.toUpperCase() })
-                      }
-                      className="w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs font-mono focus:outline-none focus:border-[#171717]"
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs font-semibold text-neutral-700 mb-1">
-                      Project Name *
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      minLength={3}
-                      maxLength={160}
-                      placeholder="e.g. Nova Analytics Platform"
-                      value={createForm.name}
-                      onChange={(e) => setCreateForm({ ...createForm, name: e.target.value })}
-                      className="w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs focus:outline-none focus:border-[#171717]"
-                    />
+              <form onSubmit={handleImportJira} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-semibold text-neutral-700 mb-2">
+                    Select Existing Jira Project * ({jiraCatalog.length} found on Jira)
+                  </label>
+                  <div className="grid grid-cols-1 gap-2 max-h-60 overflow-y-auto pr-1">
+                    {jiraCatalog.map((jp) => {
+                      const isSelected = selectedJiraKey === jp.key;
+                      return (
+                        <button
+                          key={jp.jira_project_id}
+                          type="button"
+                          disabled={jp.already_imported}
+                          onClick={() => setSelectedJiraKey(jp.key)}
+                          className={`text-left rounded-xl border p-3.5 transition ${
+                            jp.already_imported
+                              ? "bg-neutral-50 border-neutral-200 opacity-60 cursor-not-allowed"
+                              : isSelected
+                              ? "border-[#E91D27] bg-[#E91D27]/5 cursor-pointer"
+                              : "border-neutral-200 hover:border-[#171717] cursor-pointer"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-[#171717] text-white">
+                                {jp.key}
+                              </span>
+                              <span className="font-display text-sm font-bold text-[#171717]">
+                                {jp.name}
+                              </span>
+                            </div>
+                            {jp.already_imported ? (
+                              <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
+                                Imported ({jp.imported_department_name})
+                              </span>
+                            ) : (
+                              <span className="text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full bg-neutral-100 text-neutral-600">
+                                {jp.project_type}
+                              </span>
+                            )}
+                          </div>
+                          {jp.description && (
+                            <p className="text-[11px] text-neutral-500 mt-1 line-clamp-2">
+                              {jp.description}
+                            </p>
+                          )}
+                          <div className="text-[11px] text-neutral-400 mt-1">
+                            Jira Lead: {jp.lead_name || "Unassigned"} &bull; ID: {jp.jira_project_id}
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
+
+                {selectedCatalogProject && (
+                  <div className="rounded-xl bg-[#F7F7F8] border border-neutral-200 p-3.5 text-xs space-y-1">
+                    <div className="font-semibold text-[#171717]">
+                      Importing read-only metadata from Jira:
+                    </div>
+                    <div className="text-neutral-600">
+                      <span className="font-mono font-bold text-[#171717]">
+                        {selectedCatalogProject.key}
+                      </span>{" "}
+                      &mdash; {selectedCatalogProject.name} (Lead:{" "}
+                      {selectedCatalogProject.lead_name || "None"})
+                    </div>
+                  </div>
+                )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
@@ -706,10 +741,8 @@ export const ProjectsPage: React.FC = () => {
                     </label>
                     <select
                       required
-                      value={createForm.project_manager_id}
-                      onChange={(e) =>
-                        setCreateForm({ ...createForm, project_manager_id: e.target.value })
-                      }
+                      value={importPmId}
+                      onChange={(e) => setImportPmId(e.target.value)}
                       className="w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs bg-white focus:outline-none focus:border-[#171717]"
                     >
                       {sectorPms.map((pm) => (
@@ -719,97 +752,42 @@ export const ProjectsPage: React.FC = () => {
                       ))}
                     </select>
                   </div>
+
                   <div>
                     <label className="block text-xs font-semibold text-neutral-700 mb-1">
-                      Client Name
+                      Link GitHub Repository (Optional)
                     </label>
                     <input
                       type="text"
-                      maxLength={160}
-                      placeholder="e.g. Acme Global"
-                      value={createForm.client_name}
-                      onChange={(e) =>
-                        setCreateForm({ ...createForm, client_name: e.target.value })
-                      }
-                      className="w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs focus:outline-none focus:border-[#171717]"
+                      list="org-github-repos"
+                      placeholder="e.g. surge-org/atlas-api"
+                      value={importGithubRepo}
+                      onChange={(e) => setImportGithubRepo(e.target.value)}
+                      className="w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs font-mono focus:outline-none focus:border-[#171717]"
                     />
+                    <datalist id="org-github-repos">
+                      {githubRepos.map((repo) => (
+                        <option key={repo} value={repo} />
+                      ))}
+                    </datalist>
                   </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-neutral-700 mb-1">
-                      Start Date
-                    </label>
-                    <input
-                      type="date"
-                      value={createForm.start_date}
-                      onChange={(e) =>
-                        setCreateForm({ ...createForm, start_date: e.target.value })
-                      }
-                      className="w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs focus:outline-none focus:border-[#171717]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-neutral-700 mb-1">
-                      Target End Date
-                    </label>
-                    <input
-                      type="date"
-                      value={createForm.end_date}
-                      onChange={(e) => setCreateForm({ ...createForm, end_date: e.target.value })}
-                      className="w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs focus:outline-none focus:border-[#171717]"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-neutral-700 mb-1">
-                    Project Scope &amp; Deliverables
-                  </label>
-                  <textarea
-                    rows={2}
-                    maxLength={2000}
-                    placeholder="Key milestones, architecture deliverables, or campaign goals..."
-                    value={createForm.description}
-                    onChange={(e) => setCreateForm({ ...createForm, description: e.target.value })}
-                    className="w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs focus:outline-none focus:border-[#171717]"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-neutral-700 mb-1">
-                    Business Justification for Leadership Approval *
-                  </label>
-                  <textarea
-                    rows={2}
-                    required
-                    minLength={3}
-                    maxLength={500}
-                    placeholder="Why should Leadership confirm this project and allocate the assigned PM?"
-                    value={createForm.justification}
-                    onChange={(e) =>
-                      setCreateForm({ ...createForm, justification: e.target.value })
-                    }
-                    className="w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs focus:outline-none focus:border-[#171717]"
-                  />
                 </div>
 
                 <div className="flex items-center justify-end gap-2 pt-2">
                   <button
                     type="button"
-                    onClick={() => setShowCreateModal(false)}
+                    onClick={() => setShowImportModal(false)}
                     className="rounded-full border border-neutral-200 px-4 py-2 text-xs font-semibold text-neutral-600 hover:bg-neutral-50 cursor-pointer"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
-                    disabled={busy}
+                    disabled={busy || !selectedJiraKey}
                     className="inline-flex items-center gap-1.5 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-5 py-2 transition cursor-pointer disabled:opacity-50"
                   >
-                    <Send className="w-3.5 h-3.5" />
-                    {busy ? "Submitting..." : "Send to Leadership"}
+                    <CloudDownload className="w-3.5 h-3.5" />
+                    {busy ? "Importing..." : "Import Project from Jira"}
                   </button>
                 </div>
               </form>
@@ -818,60 +796,50 @@ export const ProjectsPage: React.FC = () => {
         </div>
       )}
 
-      {/* Modal: Leadership Review (Confirm / Reject) */}
-      {reviewModal && (
+      {/* Modal: Link / Update GitHub Repository */}
+      {repoTarget && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl border border-neutral-200 max-w-md w-full p-6 shadow-xl">
             <div className="flex items-center justify-between mb-3">
               <h2 className="font-display text-lg font-bold text-[#171717]">
-                {reviewModal.decision === "approve"
-                  ? "Confirm Project Creation"
-                  : "Reject Project Request"}
+                Link GitHub Repository
               </h2>
               <button
                 type="button"
-                onClick={() => setReviewModal(null)}
+                onClick={() => setRepoTarget(null)}
                 className="p-1.5 rounded-full hover:bg-neutral-100 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-
-            <div className="rounded-xl bg-[#F7F7F8] border border-neutral-200 p-3.5 text-xs space-y-1 mb-4">
-              <div className="font-bold text-[#171717]">
-                {reviewModal.project.code} &mdash; {reviewModal.project.name}
-              </div>
-              <div className="text-neutral-600">
-                Sector: {reviewModal.project.department_name} &bull; PM:{" "}
-                {reviewModal.project.project_manager_name}
-              </div>
-            </div>
-
-            <form onSubmit={handleReviewSubmit} className="space-y-4">
+            <p className="text-xs text-neutral-500 mb-4">
+              Map an organization GitHub repository to Jira project{" "}
+              <span className="font-mono font-semibold text-[#171717]">{repoTarget.code}</span> so
+              GitHub commits &amp; PRs group under this project on Pre-filled Timesheets.
+            </p>
+            <form onSubmit={handleSaveGithubRepo} className="space-y-4">
               <div>
                 <label className="block text-xs font-semibold text-neutral-700 mb-1">
-                  Leadership Note {reviewModal.decision === "reject" ? "*" : "(optional)"}
+                  GitHub Repository (leave blank to unlink)
                 </label>
-                <textarea
-                  rows={3}
-                  required={reviewModal.decision === "reject"}
-                  minLength={reviewModal.decision === "reject" ? 3 : 0}
-                  maxLength={500}
-                  placeholder={
-                    reviewModal.decision === "approve"
-                      ? "Optional confirmation note for the Sector Manager & PM..."
-                      : "Explain why this project creation request is being rejected..."
-                  }
-                  value={reviewNote}
-                  onChange={(e) => setReviewNote(e.target.value)}
-                  className="w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs focus:outline-none focus:border-[#171717]"
+                <input
+                  type="text"
+                  list="org-github-repos-edit"
+                  placeholder="org-name/repo-name"
+                  value={repoValue}
+                  onChange={(e) => setRepoValue(e.target.value)}
+                  className="w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs font-mono focus:outline-none focus:border-[#171717]"
                 />
+                <datalist id="org-github-repos-edit">
+                  {githubRepos.map((repo) => (
+                    <option key={repo} value={repo} />
+                  ))}
+                </datalist>
               </div>
-
               <div className="flex items-center justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setReviewModal(null)}
+                  onClick={() => setRepoTarget(null)}
                   className="rounded-full border border-neutral-200 px-4 py-2 text-xs font-semibold text-neutral-600 hover:bg-neutral-50 cursor-pointer"
                 >
                   Cancel
@@ -879,17 +847,9 @@ export const ProjectsPage: React.FC = () => {
                 <button
                   type="submit"
                   disabled={busy}
-                  className={`rounded-full text-white text-xs font-semibold px-5 py-2 transition cursor-pointer disabled:opacity-50 ${
-                    reviewModal.decision === "approve"
-                      ? "bg-emerald-600 hover:bg-emerald-700"
-                      : "bg-[#E91D27] hover:bg-red-700"
-                  }`}
+                  className="rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-5 py-2 transition cursor-pointer disabled:opacity-50"
                 >
-                  {busy
-                    ? "Saving..."
-                    : reviewModal.decision === "approve"
-                    ? "Confirm & Activate"
-                    : "Reject Request"}
+                  {busy ? "Saving..." : "Save Repository Link"}
                 </button>
               </div>
             </form>
@@ -915,7 +875,7 @@ export const ProjectsPage: React.FC = () => {
             </div>
             <p className="text-xs text-neutral-500 mb-4">
               Select another active Project Manager in {reassignTarget.department_name} for{" "}
-              <span className="font-semibold text-[#171717]">{reassignTarget.code}</span>.
+              <span className="font-mono font-semibold text-[#171717]">{reassignTarget.code}</span>.
             </p>
             <form onSubmit={handleReassignPm} className="space-y-4">
               <div>
@@ -944,7 +904,7 @@ export const ProjectsPage: React.FC = () => {
                   required
                   minLength={3}
                   maxLength={255}
-                  placeholder="e.g. Balancing Q1 delivery capacity"
+                  placeholder="e.g. Balancing Q1 delivery workload"
                   value={reassignReason}
                   onChange={(e) => setReassignReason(e.target.value)}
                   className="w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs focus:outline-none focus:border-[#171717]"

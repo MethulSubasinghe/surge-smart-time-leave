@@ -70,6 +70,17 @@ class ProvisioningOutcome:
     detail: str
 
 
+@dataclass(frozen=True)
+class JiraProjectDTO:
+    jira_project_id: str
+    key: str
+    name: str
+    description: str
+    project_type: str
+    lead_name: str
+    jira_url: str
+
+
 class IntegrationsService:
     """
     IT-managed company-wide Worktool connections (Jira Cloud, GitHub Org, Company Calendar).
@@ -668,6 +679,127 @@ class IntegrationsService:
             sync_status="manual_verified",
             detail=f"IT granted {access_level} access on connected {provider.value} ({resource_identifier}).",
         )
+
+    # ---------- Live Jira Project Catalog & GitHub Repo Listing (for modules/projects) ----------
+
+    def fetch_jira_projects(self, db: Session) -> list[JiraProjectDTO]:
+        """
+        Fetches projects directly from IT's connected Jira Cloud site.
+        Projects are never manually created inside Surge — Jira is the sole source of truth.
+        """
+        row = integrations_repo.get_by_provider(db, WorktoolProvider.JIRA.value)
+        if row is None or row.status != ConnectionStatus.CONNECTED.value or not row.secret_encrypted:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "Jira Cloud is not connected yet. Ask IT to connect Surge's Jira Cloud site "
+                    "under Worktools & Access before importing projects."
+                ),
+            )
+        if not row.base_url or not row.account_email:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Jira Cloud site URL or admin email is missing. Ask IT to verify the Jira connection.",
+            )
+
+        secret = decrypt_secret(row.secret_encrypted)
+        basic = base64.b64encode(f"{row.account_email}:{secret}".encode("utf-8")).decode("ascii")
+        headers = {"Authorization": f"Basic {basic}", "Accept": "application/json"}
+        base_url = row.base_url.rstrip("/")
+
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                resp = client.get(
+                    f"{base_url}/rest/api/3/project/search",
+                    params={"expand": "description,lead", "maxResults": 50},
+                    headers=headers,
+                )
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Unable to reach Jira Cloud ({exc.__class__.__name__}). Verify IT's Jira site URL and network access.",
+            ) from exc
+
+        if resp.status_code != 200:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=(
+                    f"Jira Cloud returned HTTP {resp.status_code} when listing projects. "
+                    "Ask IT to check the Jira API token and permissions in Worktools & Access."
+                ),
+            )
+
+        payload = resp.json()
+        values = payload.get("values") if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+        projects: list[JiraProjectDTO] = []
+        discovered: list[str] = []
+
+        for item in values or []:
+            key = str(item.get("key") or "").strip().upper()
+            name = str(item.get("name") or "").strip()
+            if not key or not name:
+                continue
+            raw_desc = item.get("description")
+            description = raw_desc.strip() if isinstance(raw_desc, str) else ""
+            lead_obj = item.get("lead") if isinstance(item.get("lead"), dict) else {}
+            lead_name = str(lead_obj.get("displayName") or "").strip()
+            project_type = str(item.get("projectTypeKey") or "software").strip()
+            jira_id = str(item.get("id") or key).strip()
+            jira_url = f"{base_url}/browse/{key}"
+            projects.append(
+                JiraProjectDTO(
+                    jira_project_id=jira_id,
+                    key=key,
+                    name=name,
+                    description=description,
+                    project_type=project_type,
+                    lead_name=lead_name,
+                    jira_url=jira_url,
+                )
+            )
+            discovered.append(f"{key}: {name}")
+
+        if discovered:
+            cfg = dict(row.config_json or {})
+            cfg["discovered_resources"] = discovered
+            row.config_json = cfg
+            db.flush()
+
+        return projects
+
+    def list_github_repos(self, db: Session) -> list[str]:
+        """Returns repositories from IT's connected GitHub organization (live if reachable, else cached)."""
+        row = integrations_repo.get_by_provider(db, WorktoolProvider.GITHUB.value)
+        if row is None or row.status != ConnectionStatus.CONNECTED.value or not row.secret_encrypted:
+            return []
+
+        cached = list((row.config_json or {}).get("discovered_resources") or [])
+        secret = decrypt_secret(row.secret_encrypted)
+        if not row.organization_name:
+            return cached
+
+        try:
+            with httpx.Client(timeout=8.0) as client:
+                resp = client.get(
+                    f"https://api.github.com/orgs/{row.organization_name}/repos",
+                    params={"per_page": 50},
+                    headers={
+                        "Authorization": f"Bearer {secret}",
+                        "Accept": "application/vnd.github+json",
+                        "X-GitHub-Api-Version": "2022-11-28",
+                    },
+                )
+                if resp.status_code == 200:
+                    repos = [str(r.get("full_name")) for r in resp.json() if r.get("full_name")]
+                    cfg = dict(row.config_json or {})
+                    cfg["discovered_resources"] = repos
+                    row.config_json = cfg
+                    db.flush()
+                    return repos
+        except httpx.HTTPError:
+            pass
+
+        return cached
 
 
 integrations_service = IntegrationsService()

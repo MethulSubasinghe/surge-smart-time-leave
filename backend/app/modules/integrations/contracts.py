@@ -11,7 +11,11 @@ from sqlalchemy.orm import Session
 
 from app.modules.integrations.models import ConnectionStatus, WorktoolProvider
 from app.modules.integrations.repository import integrations_repo
-from app.modules.integrations.service import ProvisioningOutcome, integrations_service
+from app.modules.integrations.service import (
+    JiraProjectDTO,
+    ProvisioningOutcome,
+    integrations_service,
+)
 
 
 @dataclass(frozen=True)
@@ -33,6 +37,12 @@ class IntegrationsContract:
             is_connected=is_connected,
             target_label=(row.base_url or row.organization_name) if row and is_connected else "",
         )
+
+    def fetch_jira_projects(self, db: Session) -> list[JiraProjectDTO]:
+        return integrations_service.fetch_jira_projects(db)
+
+    def list_github_repos(self, db: Session) -> list[str]:
+        return integrations_service.list_github_repos(db)
 
     def provision_project_resource_access(
         self,

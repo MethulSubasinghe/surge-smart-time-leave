@@ -49,14 +49,14 @@ export const ProjectTeamDrawer: React.FC<ProjectTeamDrawerProps> = ({
 
   // PM request resource access form
   const [reqTargetId, setReqTargetId] = useState("");
-  const [reqProvider, setReqProvider] = useState<WorktoolProvider>("github");
-  const [reqResource, setReqResource] = useState("");
+  const [reqProvider, setReqProvider] = useState<WorktoolProvider>("jira");
+  const [reqResource, setReqResource] = useState(project.code);
   const [reqLevel, setReqLevel] = useState<ResourceAccessLevel>("write");
   const [reqExtUser, setReqExtUser] = useState("");
   const [reqJustification, setReqJustification] = useState("");
 
   const isSectorManager = Boolean(
-    user?.capabilities.can_create_projects && user.department_code === project.department_code
+    user?.capabilities.can_import_jira_projects && user.department_code === project.department_code
   );
   const isAssignedPm = Boolean(
     user?.capabilities.is_project_manager && user.id === project.project_manager_id
@@ -390,7 +390,13 @@ export const ProjectTeamDrawer: React.FC<ProjectTeamDrawerProps> = ({
                     </label>
                     <select
                       value={reqProvider}
-                      onChange={(e) => setReqProvider(e.target.value as WorktoolProvider)}
+                      onChange={(e) => {
+                        const next = e.target.value as WorktoolProvider;
+                        setReqProvider(next);
+                        if (next === "jira") setReqResource(project.code);
+                        else if (next === "github") setReqResource(project.github_repo || "");
+                        else setReqResource("");
+                      }}
                       className="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-xs"
                     >
                       <option value="github">GitHub Organization</option>
