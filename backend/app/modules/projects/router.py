@@ -6,11 +6,15 @@ from app.modules.identity.models import User
 from app.modules.identity.router import get_current_user, get_request_context
 from app.modules.identity.service import RequestContext
 from app.modules.projects.schemas import (
+    MemberAddRequest,
+    MembershipOut,
     ProjectAssignPMRequest,
     ProjectCreateRequest,
     ProjectManagerOptionOut,
     ProjectOut,
     ProjectReviewRequest,
+    ResourceOut,
+    ResourceRegisterRequest,
 )
 from app.modules.projects.service import project_service
 
@@ -95,3 +99,83 @@ def cancel_project_request(
     ctx: RequestContext = Depends(get_request_context),
 ):
     return project_service.cancel_project_request(db, actor.id, project_id, ctx)
+
+
+# ---------- Project Members (Sector Manager) ----------
+
+
+@router.get("/api/projects/{project_id}/members", response_model=list[MembershipOut])
+def list_project_members(
+    project_id: str,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.list_members(db, actor.id, project_id, ctx)
+
+
+@router.post(
+    "/api/projects/{project_id}/members",
+    response_model=MembershipOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def add_project_member(
+    project_id: str,
+    payload: MemberAddRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.add_member(db, actor.id, project_id, payload, ctx)
+
+
+@router.delete("/api/projects/{project_id}/members/{membership_id}", response_model=MembershipOut)
+def remove_project_member(
+    project_id: str,
+    membership_id: str,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.remove_member(db, actor.id, project_id, membership_id, ctx)
+
+
+# ---------- Project Resources (Project Manager) ----------
+
+
+@router.get("/api/projects/{project_id}/resources", response_model=list[ResourceOut])
+def list_project_resources(
+    project_id: str,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.list_resources(db, actor.id, project_id, ctx)
+
+
+@router.post(
+    "/api/projects/{project_id}/resources",
+    response_model=ResourceOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def register_project_resource(
+    project_id: str,
+    payload: ResourceRegisterRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.register_resource(db, actor.id, project_id, payload, ctx)
+
+
+@router.post(
+    "/api/projects/{project_id}/resources/{resource_id}/retire", response_model=ResourceOut
+)
+def retire_project_resource(
+    project_id: str,
+    resource_id: str,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.retire_resource(db, actor.id, project_id, resource_id, ctx)

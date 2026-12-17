@@ -6,10 +6,11 @@ module instead of touching projects repositories/tables directly.
 """
 
 from dataclasses import dataclass
+from datetime import date
 
 from sqlalchemy.orm import Session
 
-from app.modules.projects.models import ProjectStatus
+from app.modules.projects.models import Project, ProjectMembership, ProjectStatus
 from app.modules.projects.repository import project_repo
 
 
@@ -23,19 +24,69 @@ class ProjectSummaryDTO:
     project_manager_id: str
 
 
+@dataclass(frozen=True)
+class MembershipDTO:
+    id: str
+    project_id: str
+    user_id: str
+    start_date: date
+    end_date: date | None
+    status: str
+
+
+def _summary(project: Project) -> ProjectSummaryDTO:
+    return ProjectSummaryDTO(
+        id=project.id,
+        code=project.code,
+        name=project.name,
+        department_code=project.department_code,
+        status=project.status,
+        project_manager_id=project.project_manager_id,
+    )
+
+
+def _membership(m: ProjectMembership) -> MembershipDTO:
+    return MembershipDTO(
+        id=m.id,
+        project_id=m.project_id,
+        user_id=m.user_id,
+        start_date=m.start_date,
+        end_date=m.end_date,
+        status=m.status,
+    )
+
+
 class ProjectsContract:
     def get_project_summary(self, db: Session, project_id: str) -> ProjectSummaryDTO | None:
         project = project_repo.get_by_id(db, project_id)
         if project is None:
             return None
-        return ProjectSummaryDTO(
-            id=project.id,
-            code=project.code,
-            name=project.name,
-            department_code=project.department_code,
-            status=project.status,
-            project_manager_id=project.project_manager_id,
+        return _summary(project)
+
+    def list_active_memberships(
+        self, db: Session, *, user_id: str, on_date: date
+    ) -> list[MembershipDTO]:
+        """Memberships covering on_date (end_date inclusive)."""
+        rows = project_repo.list_memberships_on(db, user_id=user_id, on_date=on_date)
+        return [_membership(m) for m in rows]
+
+    def is_member(self, db: Session, *, user_id: str, project_id: str, on_date: date) -> bool:
+        return bool(
+            project_repo.list_memberships_on(
+                db, user_id=user_id, on_date=on_date, project_id=project_id
+            )
         )
+
+    def find_projects_for_resource(
+        self, db: Session, *, kind: str, ref: str
+    ) -> list[ProjectSummaryDTO]:
+        """Projects that have an active resource matching (kind, ref); ref is normalised."""
+        result: list[ProjectSummaryDTO] = []
+        for resource in project_repo.list_active_resources_by_ref(db, kind=kind, ref=ref):
+            project = project_repo.get_by_id(db, resource.project_id)
+            if project is not None:
+                result.append(_summary(project))
+        return result
 
     def list_active_projects(
         self, db: Session, *, department_code: str | None = None
@@ -43,17 +94,7 @@ class ProjectsContract:
         rows = project_repo.list_projects(
             db, department_code=department_code, status=ProjectStatus.ACTIVE.value
         )
-        return [
-            ProjectSummaryDTO(
-                id=p.id,
-                code=p.code,
-                name=p.name,
-                department_code=p.department_code,
-                status=p.status,
-                project_manager_id=p.project_manager_id,
-            )
-            for p in rows
-        ]
+        return [_summary(p) for p in rows]
 
 
 projects_contract = ProjectsContract()

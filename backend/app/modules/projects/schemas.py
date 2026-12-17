@@ -2,7 +2,12 @@ from datetime import date, datetime
 
 from pydantic import BaseModel, Field
 
-from app.modules.projects.models import ProjectStatus
+from app.modules.projects.models import (
+    MembershipStatus,
+    ProjectStatus,
+    ResourceKind,
+    ResourceStatus,
+)
 
 
 class ProjectCreateRequest(BaseModel):
@@ -59,3 +64,35 @@ class ProjectOut(BaseModel):
     reviewed_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class MemberAddRequest(BaseModel):
+    user_id: str = Field(..., min_length=1)
+
+
+class MembershipOut(BaseModel):
+    id: str
+    project_id: str
+    user_id: str
+    user_name: str
+    user_email: str
+    start_date: date
+    end_date: date | None = None
+    status: MembershipStatus
+    created_by_user_id: str
+    created_at: datetime
+
+
+class ResourceRegisterRequest(BaseModel):
+    kind: ResourceKind
+    ref: str = Field(..., min_length=1, max_length=255)
+
+
+class ResourceOut(BaseModel):
+    id: str
+    project_id: str
+    kind: ResourceKind
+    ref: str
+    status: ResourceStatus
+    created_by_user_id: str
+    created_at: datetime

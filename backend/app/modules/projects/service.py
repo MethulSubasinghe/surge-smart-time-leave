@@ -1,20 +1,36 @@
+import re
 from datetime import datetime, timezone
 
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
+from app.core.dates import business_today
 from app.core.events import DomainEvent, event_bus
 from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
-from app.modules.projects.models import Project, ProjectStatus
-from app.modules.projects.repository import project_repo
+from app.modules.projects.models import (
+    MembershipStatus,
+    Project,
+    ProjectMembership,
+    ProjectResource,
+    ProjectStatus,
+    ResourceKind,
+    ResourceStatus,
+)
+from app.modules.projects.repository import normalize_ref, project_repo
 from app.modules.projects.schemas import (
+    MemberAddRequest,
+    MembershipOut,
     ProjectAssignPMRequest,
     ProjectCreateRequest,
     ProjectManagerOptionOut,
     ProjectOut,
     ProjectReviewRequest,
+    ResourceOut,
+    ResourceRegisterRequest,
 )
+
+_GITHUB_REPO_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*/[a-z0-9_.-]+$")
 
 
 def _utcnow() -> datetime:
@@ -563,6 +579,324 @@ class ProjectService:
         db.commit()
         db.refresh(project)
         return self._serialize(db, project)
+
+    # ---------- Members & Resources (US21, US29) ----------
+
+    def _load_project(self, db: Session, project_id: str) -> Project:
+        project = project_repo.get_by_id(db, project_id)
+        if project is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
+        return project
+
+    def _require_active(self, project: Project, action: str) -> None:
+        if project.status != ProjectStatus.ACTIVE.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Cannot {action} on a '{project.status}' project; it must be active.",
+            )
+
+    def _require_view(
+        self, db: Session, actor: UserSummaryDTO, project: Project, ctx: RequestContext
+    ) -> None:
+        if (
+            actor.is_leadership
+            or (actor.is_sector_manager and project.department_code == actor.department_code)
+            or project.project_manager_id == actor.id
+            or project_repo.list_memberships_on(
+                db, user_id=actor.id, on_date=business_today(), project_id=project.id
+            )
+        ):
+            return
+        self._deny(
+            db,
+            actor,
+            ctx,
+            "Only Leadership, the sector Manager, the project's PM and its members may view this project's team and resources.",
+            metadata={"project_id": project.id},
+        )
+
+    def _serialize_membership(self, db: Session, m: ProjectMembership) -> MembershipOut:
+        user = identity_contract.get_user_summary(db, m.user_id)
+        return MembershipOut(
+            id=m.id,
+            project_id=m.project_id,
+            user_id=m.user_id,
+            user_name=user.full_name if user else "Unknown User",
+            user_email=user.email if user else "",
+            start_date=m.start_date,
+            end_date=m.end_date,
+            status=MembershipStatus(m.status),
+            created_by_user_id=m.created_by_user_id,
+            created_at=_as_utc(m.created_at) or _utcnow(),
+        )
+
+    def _serialize_resource(self, r: ProjectResource) -> ResourceOut:
+        return ResourceOut(
+            id=r.id,
+            project_id=r.project_id,
+            kind=ResourceKind(r.kind),
+            ref=r.ref,
+            status=ResourceStatus(r.status),
+            created_by_user_id=r.created_by_user_id,
+            created_at=_as_utc(r.created_at) or _utcnow(),
+        )
+
+    def _require_sector_manager_of(
+        self, db: Session, actor: UserSummaryDTO, project: Project, ctx: RequestContext
+    ) -> None:
+        if not actor.is_sector_manager or actor.department_code != project.department_code:
+            self._deny(
+                db,
+                actor,
+                ctx,
+                "Only the Sector Manager of this project's sector may change its members.",
+                metadata={"project_id": project.id, "project_sector": project.department_code},
+            )
+
+    def _require_project_pm(
+        self, db: Session, actor: UserSummaryDTO, project: Project, ctx: RequestContext
+    ) -> None:
+        if project.project_manager_id != actor.id:
+            self._deny(
+                db,
+                actor,
+                ctx,
+                "Only this project's Project Manager may register or retire its resources.",
+                metadata={"project_id": project.id},
+            )
+
+    def list_members(
+        self, db: Session, actor_user_id: str, project_id: str, ctx: RequestContext
+    ) -> list[MembershipOut]:
+        actor = self._get_actor_summary(db, actor_user_id)
+        project = self._load_project(db, project_id)
+        self._require_view(db, actor, project, ctx)
+        return [
+            self._serialize_membership(db, m)
+            for m in project_repo.list_memberships(db, project_id=project.id)
+        ]
+
+    def add_member(
+        self,
+        db: Session,
+        actor_user_id: str,
+        project_id: str,
+        payload: MemberAddRequest,
+        ctx: RequestContext,
+    ) -> MembershipOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        project = self._load_project(db, project_id)
+        self._require_sector_manager_of(db, actor, project, ctx)
+        self._require_active(project, "add members")
+
+        member = identity_contract.get_user_summary(db, payload.user_id)
+        if member is None or not member.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Selected employee was not found or is inactive.",
+            )
+        if member.department_code != project.department_code:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Members must belong to the project's sector ({project.department_name}).",
+            )
+        today = business_today()
+        # Date-based, not status-based: a membership ended today still covers today.
+        if project_repo.list_memberships_on(
+            db, user_id=member.id, on_date=today, project_id=project.id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"{member.full_name} is already a member of {project.code} today.",
+            )
+
+        membership = ProjectMembership(
+            project_id=project.id,
+            user_id=member.id,
+            start_date=today,
+            status=MembershipStatus.ACTIVE.value,
+            created_by_user_id=actor.id,
+        )
+        db.add(membership)
+        db.flush()
+        identity_contract.record_audit_log(
+            db,
+            event_type="project.member_added",
+            status="success",
+            detail=f"Added {member.full_name} to project {project.code} from {membership.start_date}",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            target_user_id=member.id,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={
+                "project_id": project.id,
+                "project_code": project.code,
+                "membership_id": membership.id,
+                "start_date": membership.start_date.isoformat(),
+            },
+        )
+        db.commit()
+        db.refresh(membership)
+        return self._serialize_membership(db, membership)
+
+    def remove_member(
+        self,
+        db: Session,
+        actor_user_id: str,
+        project_id: str,
+        membership_id: str,
+        ctx: RequestContext,
+    ) -> MembershipOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        project = self._load_project(db, project_id)
+        self._require_sector_manager_of(db, actor, project, ctx)
+        self._require_active(project, "remove members")
+
+        membership = project_repo.get_membership(db, membership_id)
+        if membership is None or membership.project_id != project.id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Membership not found.")
+        if membership.status != MembershipStatus.ACTIVE.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail="This membership has already ended."
+            )
+
+        membership.end_date = business_today()
+        membership.status = MembershipStatus.ENDED.value
+        identity_contract.record_audit_log(
+            db,
+            event_type="project.member_removed",
+            status="success",
+            detail=f"Ended membership on project {project.code} as of {membership.end_date}",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            target_user_id=membership.user_id,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={
+                "project_id": project.id,
+                "project_code": project.code,
+                "membership_id": membership.id,
+                "end_date": membership.end_date.isoformat(),
+            },
+        )
+        db.commit()
+        db.refresh(membership)
+        return self._serialize_membership(db, membership)
+
+    def list_resources(
+        self, db: Session, actor_user_id: str, project_id: str, ctx: RequestContext
+    ) -> list[ResourceOut]:
+        actor = self._get_actor_summary(db, actor_user_id)
+        project = self._load_project(db, project_id)
+        self._require_view(db, actor, project, ctx)
+        return [self._serialize_resource(r) for r in project_repo.list_resources(db, project_id=project.id)]
+
+    def register_resource(
+        self,
+        db: Session,
+        actor_user_id: str,
+        project_id: str,
+        payload: ResourceRegisterRequest,
+        ctx: RequestContext,
+    ) -> ResourceOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        project = self._load_project(db, project_id)
+        self._require_project_pm(db, actor, project, ctx)
+        self._require_active(project, "register resources")
+
+        kind = payload.kind.value
+        ref = normalize_ref(kind, payload.ref)
+        if not ref:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Resource reference is required.")
+        if kind == ResourceKind.GITHUB_REPO.value and not _GITHUB_REPO_RE.match(ref):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="GitHub repositories must be given as 'owner/name'.",
+            )
+        resource = project_repo.find_resource(db, project_id=project.id, kind=kind, ref=ref)
+        if resource is not None and resource.status == ResourceStatus.ACTIVE.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"{kind} '{ref}' is already registered on {project.code}.",
+            )
+
+        if resource is None:
+            resource = ProjectResource(
+                project_id=project.id,
+                kind=kind,
+                ref=ref,
+                status=ResourceStatus.ACTIVE.value,
+                created_by_user_id=actor.id,
+            )
+            db.add(resource)
+            db.flush()
+        else:
+            # Retired row: reactivate it, since (project, kind, ref) is unique.
+            resource.status = ResourceStatus.ACTIVE.value
+        identity_contract.record_audit_log(
+            db,
+            event_type="project.resource_registered",
+            status="success",
+            detail=f"Registered {kind} '{ref}' on project {project.code}",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={
+                "project_id": project.id,
+                "project_code": project.code,
+                "resource_id": resource.id,
+                "kind": kind,
+                "ref": ref,
+            },
+        )
+        db.commit()
+        db.refresh(resource)
+        return self._serialize_resource(resource)
+
+    def retire_resource(
+        self,
+        db: Session,
+        actor_user_id: str,
+        project_id: str,
+        resource_id: str,
+        ctx: RequestContext,
+    ) -> ResourceOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        project = self._load_project(db, project_id)
+        self._require_project_pm(db, actor, project, ctx)
+        self._require_active(project, "retire resources")
+
+        resource = project_repo.get_resource(db, resource_id)
+        if resource is None or resource.project_id != project.id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resource not found.")
+        if resource.status != ResourceStatus.ACTIVE.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail="This resource is already retired."
+            )
+
+        resource.status = ResourceStatus.RETIRED.value
+        identity_contract.record_audit_log(
+            db,
+            event_type="project.resource_retired",
+            status="success",
+            detail=f"Retired {resource.kind} '{resource.ref}' on project {project.code}",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={
+                "project_id": project.id,
+                "project_code": project.code,
+                "resource_id": resource.id,
+                "kind": resource.kind,
+                "ref": resource.ref,
+            },
+        )
+        db.commit()
+        db.refresh(resource)
+        return self._serialize_resource(resource)
 
 
 project_service = ProjectService()

@@ -8,6 +8,7 @@ import {
   Search,
   Send,
   UserCheck,
+  Users,
   X,
   XCircle,
 } from "lucide-react";
@@ -16,7 +17,11 @@ import type {
   DepartmentCode,
   Project,
   ProjectManagerOption,
+  ProjectMembership,
+  ProjectResource,
   ProjectStatus,
+  ResourceKind,
+  User,
 } from "../../shared/types";
 import { useAuth } from "../auth/AuthContext";
 
@@ -48,6 +53,15 @@ const STATUS_META: Record<ProjectStatus, { label: string; className: string }> =
 
 type ProjectsSubTab = "queue" | "all";
 
+const RESOURCE_KIND_LABELS: Record<ResourceKind, string> = {
+  jira_project: "Jira project",
+  github_repo: "GitHub repo",
+  slack_channel: "Slack channel",
+  workspace: "Workspace",
+  test_environment: "Test environment",
+  design_file: "Design file",
+};
+
 export const ProjectsPage: React.FC = () => {
   const { user: currentUser } = useAuth();
   const [projects, setProjects] = useState<Project[]>([]);
@@ -70,6 +84,7 @@ export const ProjectsPage: React.FC = () => {
     decision: "approve" | "reject";
   } | null>(null);
   const [reassignTarget, setReassignTarget] = useState<Project | null>(null);
+  const [teamTarget, setTeamTarget] = useState<Project | null>(null);
 
   // Create form state
   const [createForm, setCreateForm] = useState({
@@ -536,6 +551,17 @@ export const ProjectsPage: React.FC = () => {
                         </button>
                       )}
 
+                    {project.status === "active" && (
+                      <button
+                        type="button"
+                        onClick={() => setTeamTarget(project)}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-neutral-100 hover:bg-neutral-200 text-[#171717] text-xs font-semibold px-3.5 py-2 transition cursor-pointer"
+                      >
+                        <Users className="w-3.5 h-3.5" />
+                        Members &amp; Resources
+                      </button>
+                    )}
+
                     {isSectorManager && project.status === "pending_approval" && (
                       <button
                         type="button"
@@ -951,6 +977,241 @@ export const ProjectsPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      {teamTarget && (
+        <ProjectTeamModal
+          project={teamTarget}
+          canManageMembers={isSectorManager && teamTarget.department_code === currentUser.department_code}
+          canManageResources={teamTarget.project_manager_id === currentUser.id}
+          onClose={() => setTeamTarget(null)}
+        />
+      )}
+    </div>
+  );
+};
+
+const ProjectTeamModal: React.FC<{
+  project: Project;
+  canManageMembers: boolean;
+  canManageResources: boolean;
+  onClose: () => void;
+}> = ({ project, canManageMembers, canManageResources, onClose }) => {
+  const [members, setMembers] = useState<ProjectMembership[]>([]);
+  const [resources, setResources] = useState<ProjectResource[]>([]);
+  const [sectorStaff, setSectorStaff] = useState<User[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [newMemberId, setNewMemberId] = useState("");
+  const [newKind, setNewKind] = useState<ResourceKind>("jira_project");
+  const [newRef, setNewRef] = useState("");
+
+  const base = `/api/projects/${project.id}`;
+
+  const load = useCallback(async () => {
+    setError(null);
+    try {
+      const [memberList, resourceList, staff] = await Promise.all([
+        apiRequest<ProjectMembership[]>(`${base}/members`),
+        apiRequest<ProjectResource[]>(`${base}/resources`),
+        canManageMembers
+          ? apiRequest<User[]>(`/api/users?department_code=${project.department_code}&is_active=true`)
+          : Promise.resolve([]),
+      ]);
+      setMembers(memberList);
+      setResources(resourceList);
+      setSectorStaff(staff.filter((u) => u.role !== "manager"));
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : "Unable to load members and resources.");
+    }
+  }, [base, canManageMembers, project.department_code]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const run = async (path: string, init: RequestInit) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await apiRequest<unknown>(path, init);
+      await load();
+      return true;
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : "Request failed.");
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const activeMemberIds = new Set(members.filter((m) => m.status === "active").map((m) => m.user_id));
+  const candidates = sectorStaff.filter((u) => !activeMemberIds.has(u.id));
+
+  const handleAddMember = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newMemberId) return;
+    if (await run(`${base}/members`, { method: "POST", body: JSON.stringify({ user_id: newMemberId }) })) {
+      setNewMemberId("");
+    }
+  };
+
+  const handleRegister = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (
+      await run(`${base}/resources`, {
+        method: "POST",
+        body: JSON.stringify({ kind: newKind, ref: newRef.trim() }),
+      })
+    ) {
+      setNewRef("");
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
+      <div className="bg-white rounded-2xl border border-neutral-200 max-w-xl w-full p-6 max-h-[90vh] overflow-y-auto shadow-xl">
+        <div className="flex items-center justify-between mb-4">
+          <div>
+            <h2 className="font-display text-lg font-bold text-[#171717]">Members &amp; Resources</h2>
+            <p className="text-xs text-neutral-500 mt-0.5">
+              {project.code} &mdash; {project.name}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="p-1.5 rounded-full hover:bg-neutral-100 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {error && (
+          <div className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-[#E91D27] mb-4">
+            {error}
+          </div>
+        )}
+
+        <section className="space-y-2 mb-6">
+          <h3 className="text-xs font-semibold text-neutral-700 uppercase">Members</h3>
+          {members.length === 0 ? (
+            <p className="text-xs text-neutral-500">No members yet.</p>
+          ) : (
+            <ul className="divide-y divide-neutral-100 rounded-xl border border-neutral-200">
+              {members.map((m) => (
+                <li key={m.id} className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                  <div>
+                    <div className="font-semibold text-[#171717]">{m.user_name}</div>
+                    <div className="text-neutral-500">
+                      {m.start_date}
+                      {m.end_date ? ` to ${m.end_date}` : " onwards"} &bull; {m.status}
+                    </div>
+                  </div>
+                  {canManageMembers && m.status === "active" && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void run(`${base}/members/${m.id}`, { method: "DELETE" })}
+                      className="rounded-full border border-neutral-200 hover:border-red-300 hover:text-[#E91D27] text-neutral-600 font-semibold px-3 py-1 cursor-pointer disabled:opacity-50"
+                    >
+                      Remove
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          {canManageMembers && (
+            <form onSubmit={handleAddMember} className="flex gap-2 pt-1">
+              <select
+                required
+                aria-label="Employee to add"
+                value={newMemberId}
+                onChange={(e) => setNewMemberId(e.target.value)}
+                className="flex-1 rounded-xl border border-neutral-200 px-3 py-2 text-xs bg-white focus:outline-none focus:border-[#171717]"
+              >
+                <option value="">Select a {project.department_name} employee...</option>
+                {candidates.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.full_name} ({u.email})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="submit"
+                disabled={busy || !newMemberId}
+                className="rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-4 py-2 transition cursor-pointer disabled:opacity-50"
+              >
+                Add
+              </button>
+            </form>
+          )}
+        </section>
+
+        <section className="space-y-2">
+          <h3 className="text-xs font-semibold text-neutral-700 uppercase">Resources</h3>
+          {resources.length === 0 ? (
+            <p className="text-xs text-neutral-500">No resources registered.</p>
+          ) : (
+            <ul className="divide-y divide-neutral-100 rounded-xl border border-neutral-200">
+              {resources.map((r) => (
+                <li key={r.id} className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                  <div>
+                    <div className="font-mono font-semibold text-[#171717]">{r.ref}</div>
+                    <div className="text-neutral-500">
+                      {RESOURCE_KIND_LABELS[r.kind]} &bull; {r.status}
+                    </div>
+                  </div>
+                  {canManageResources && r.status === "active" && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void run(`${base}/resources/${r.id}/retire`, { method: "POST" })}
+                      className="rounded-full border border-neutral-200 hover:border-red-300 hover:text-[#E91D27] text-neutral-600 font-semibold px-3 py-1 cursor-pointer disabled:opacity-50"
+                    >
+                      Retire
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          {canManageResources && (
+            <form onSubmit={handleRegister} className="flex gap-2 pt-1">
+              <select
+                aria-label="Resource kind"
+                value={newKind}
+                onChange={(e) => setNewKind(e.target.value as ResourceKind)}
+                className="rounded-xl border border-neutral-200 px-3 py-2 text-xs bg-white focus:outline-none focus:border-[#171717]"
+              >
+                {(Object.keys(RESOURCE_KIND_LABELS) as ResourceKind[]).map((k) => (
+                  <option key={k} value={k}>
+                    {RESOURCE_KIND_LABELS[k]}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                required
+                maxLength={255}
+                aria-label="Resource reference"
+                placeholder={newKind === "github_repo" ? "owner/name" : newKind === "jira_project" ? "e.g. NOVA" : "Reference"}
+                value={newRef}
+                onChange={(e) => setNewRef(e.target.value)}
+                className="flex-1 rounded-xl border border-neutral-200 px-3 py-2 text-xs font-mono focus:outline-none focus:border-[#171717]"
+              />
+              <button
+                type="submit"
+                disabled={busy}
+                className="rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-4 py-2 transition cursor-pointer disabled:opacity-50"
+              >
+                Register
+              </button>
+            </form>
+          )}
+        </section>
+      </div>
     </div>
   );
 };

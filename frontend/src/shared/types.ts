@@ -196,3 +196,38 @@ export interface Project {
   created_at: string;
   updated_at: string;
 }
+
+export type MembershipStatus = "active" | "ended";
+
+export interface ProjectMembership {
+  id: string;
+  project_id: string;
+  user_id: string;
+  user_name: string;
+  user_email: string;
+  start_date: string;
+  end_date?: string | null;
+  status: MembershipStatus;
+  created_by_user_id: string;
+  created_at: string;
+}
+
+export type ResourceKind =
+  | "jira_project"
+  | "github_repo"
+  | "slack_channel"
+  | "workspace"
+  | "test_environment"
+  | "design_file";
+
+export type ResourceStatus = "active" | "retired";
+
+export interface ProjectResource {
+  id: string;
+  project_id: string;
+  kind: ResourceKind;
+  ref: string;
+  status: ResourceStatus;
+  created_by_user_id: string;
+  created_at: string;
+}

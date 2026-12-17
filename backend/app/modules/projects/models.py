@@ -2,7 +2,7 @@ import uuid
 from datetime import date, datetime, timezone
 from enum import Enum
 
-from sqlalchemy import Date, DateTime, ForeignKey, String, Text
+from sqlalchemy import Date, DateTime, ForeignKey, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -21,6 +21,25 @@ class ProjectStatus(str, Enum):
     ACTIVE = "active"
     REJECTED = "rejected"
     CANCELLED = "cancelled"
+
+
+class MembershipStatus(str, Enum):
+    ACTIVE = "active"
+    ENDED = "ended"
+
+
+class ResourceKind(str, Enum):
+    JIRA_PROJECT = "jira_project"
+    GITHUB_REPO = "github_repo"
+    SLACK_CHANNEL = "slack_channel"
+    WORKSPACE = "workspace"
+    TEST_ENVIRONMENT = "test_environment"
+    DESIGN_FILE = "design_file"
+
+
+class ResourceStatus(str, Enum):
+    ACTIVE = "active"
+    RETIRED = "retired"
 
 
 class Project(Base):
@@ -71,4 +90,61 @@ class Project(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
+class ProjectMembership(Base):
+    """
+    Dated assignment of a sector employee to a project (US21).
+
+    end_date is the last day of membership (inclusive). Rows are never deleted;
+    removal sets end_date and status='ended'.
+    """
+
+    __tablename__ = "projects_memberships"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects_projects.id"), index=True, nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("identity_users.id"), index=True, nullable=False
+    )
+    start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    end_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(16), default=MembershipStatus.ACTIVE.value, index=True, nullable=False
+    )
+    created_by_user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("identity_users.id"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+
+class ProjectResource(Base):
+    """
+    Work resource (Jira project, GitHub repo, ...) registered to a project by its PM (US29).
+
+    ref is stored normalised (see repository.normalize_ref).
+    """
+
+    __tablename__ = "projects_resources"
+    __table_args__ = (UniqueConstraint("project_id", "kind", "ref", name="uq_project_resource"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects_projects.id"), index=True, nullable=False
+    )
+    kind: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    ref: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), default=ResourceStatus.ACTIVE.value, index=True, nullable=False
+    )
+    created_by_user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("identity_users.id"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
     )
