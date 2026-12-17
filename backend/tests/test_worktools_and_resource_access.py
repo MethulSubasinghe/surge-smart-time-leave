@@ -75,18 +75,19 @@ def test_it_only_worktool_connections_encryption_and_public_status(test_env):
             == 403
         )
         assert client.delete("/api/integrations/org/jira", headers=hdrs).status_code == 403
-        # Non-IT roles CAN view safe non-secret public status
+        # Non-IT roles CAN view safe non-secret public status (all 4 start cleanly disconnected)
         pub = client.get("/api/integrations/org/status", headers=hdrs)
         assert pub.status_code == 200
-        assert len(pub.json()) == 3
+        assert len(pub.json()) == 4
+        assert all(item["status"] == "disconnected" for item in pub.json())
 
-    # IT connects company Google Calendar -> secret encrypted at rest, never returned raw
+    # IT connects company Google Calendar AND Outlook Calendar -> secrets encrypted at rest
     raw_secret = "google-oauth-client-secret-9988"
     cal_resp = client.put(
         "/api/integrations/org/google_calendar",
         headers=it_hdrs,
         json={
-            "display_name": "Surge Workspace Calendar",
+            "display_name": "Google Calendar (Workspace)",
             "base_url": "surge.global",
             "organization_name": "primary",
             "account_email": "calendar-admin@surge.global",
@@ -101,6 +102,23 @@ def test_it_only_worktool_connections_encryption_and_public_status(test_env):
     assert body["has_secret"] is True
     assert body["secret_hint"].endswith("9988")
     assert raw_secret not in str(body)
+
+    outlook_resp = client.put(
+        "/api/integrations/org/outlook_calendar",
+        headers=it_hdrs,
+        json={
+            "display_name": "Microsoft Outlook / 365 Calendar",
+            "base_url": "surge.global",
+            "organization_name": "surge-tenant-id-001",
+            "account_email": "it-calendar@surge.global",
+            "auth_mode": "oauth2",
+            "api_token": "azure-client-app-id-4455",
+            "secondary_secret": "azure-client-secret-7788",
+        },
+    )
+    assert outlook_resp.status_code == 200, outlook_resp.text
+    assert outlook_resp.json()["status"] == "connected"
+    assert outlook_resp.json()["has_secondary_secret"] is True
 
     # Confirm DB stores Fernet ciphertext (not plaintext)
     db = SessionFactory()
@@ -211,21 +229,35 @@ def test_manager_assign_employees_and_pm_to_it_resource_access_workflow(test_env
     assert assigned.status_code == 201, assigned.text
 
     # 2. PM -> IT: Request & Grant Project Resource Access
-    # Requesting disconnected Google Calendar -> 400 until IT connects it
+    # Requesting disconnected Jira or Google Calendar -> 400 until IT connects them
     assert (
         client.post(
             f"/api/projects/{atlas['id']}/resource-requests",
             headers=alex_hdrs,
             json={
                 "target_user_id": daniel["user"]["id"],
-                "provider": "google_calendar",
-                "resource_identifier": "atlas-team@surge.global",
-                "access_level": "read",
-                "justification": "Needs sprint ceremony calendar",
+                "provider": "jira",
+                "resource_identifier": "ATLAS",
+                "access_level": "write",
+                "justification": "Needs Jira sprint board access",
             },
         ).status_code
         == 400
     )
+
+    # IT connects Surge's Jira Cloud site first
+    jira_connect = client.put(
+        "/api/integrations/org/jira",
+        headers=it_hdrs,
+        json={
+            "display_name": "Surge Jira Cloud",
+            "base_url": "https://surgeglobal.atlassian.net",
+            "account_email": "it-admin@surge.global",
+            "api_token": "ATATT3x-test-jira-token-1234",
+            "default_project_key": "ATLAS",
+        },
+    )
+    assert jira_connect.status_code == 200, jira_connect.text
 
     # Non-assigned PM (Nina), Tech Manager, HR, IT cannot submit resource access requests on TECH-ATLAS -> 403
     for unauth in (nina_hdrs, tech_hdrs, hr_hdrs, it_hdrs):

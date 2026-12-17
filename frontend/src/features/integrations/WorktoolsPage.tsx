@@ -27,25 +27,72 @@ type SubTab = "connections" | "access_queue";
 
 const PROVIDER_META: Record<
   WorktoolProvider,
-  { title: string; subtitle: string; icon: React.ReactNode; badge: string }
+  {
+    title: string;
+    subtitle: string;
+    icon: React.ReactNode;
+    badge: string;
+    authHeading: string;
+    authChecklist: string[];
+    docsUrl: string;
+    docsLabel: string;
+  }
 > = {
   jira: {
     title: "Jira Cloud Site",
-    subtitle: "Connect Surge's Atlassian Jira Cloud instance for project access & issue activity.",
+    subtitle: "Connect Surge's Atlassian Jira Cloud site for project access & issue activity.",
     icon: <Wrench className="w-5 h-5" />,
     badge: "Atlassian REST v3",
+    authHeading: "Required Jira Cloud Credentials & Permissions",
+    authChecklist: [
+      "Jira Cloud Site URL (https://<your-site>.atlassian.net)",
+      "Atlassian admin/service email with Browse Projects & User lookup access",
+      "Atlassian API Token generated from id.atlassian.com",
+    ],
+    docsUrl: "https://id.atlassian.com/manage-profile/security/api-tokens",
+    docsLabel: "Generate Atlassian API Token",
   },
   github: {
     title: "GitHub Organization",
     subtitle: "Connect Surge's GitHub organization for repository access & commit/PR activity.",
     icon: <GitBranch className="w-5 h-5" />,
     badge: "GitHub REST API",
+    authHeading: "Required GitHub Organization Scopes & Token",
+    authChecklist: [
+      "Organization URL slug (e.g. surge-demo-org)",
+      "Classic PAT scopes: repo + admin:org (or read:org for discovery only)",
+      "Or Fine-grained PAT on this org: Metadata (Read), Administration & Members (Read/Write)",
+    ],
+    docsUrl: "https://github.com/settings/tokens",
+    docsLabel: "Create GitHub Token",
   },
   google_calendar: {
-    title: "Company Calendar",
+    title: "Google Calendar (Workspace)",
     subtitle: "Connect Surge's Google Workspace calendar for project calendars & meeting sync.",
     icon: <Calendar className="w-5 h-5" />,
     badge: "Google Calendar v3",
+    authHeading: "Required Google Cloud / Workspace Authorizations",
+    authChecklist: [
+      "Workspace domain (e.g. surge.global) or dedicated Surge Calendar ID",
+      "Google Calendar API enabled in Google Cloud Console",
+      "OAuth scopes: calendar.readonly + calendar.events (or bearer access token)",
+    ],
+    docsUrl: "https://console.cloud.google.com/apis/credentials",
+    docsLabel: "Open Google Cloud Credentials",
+  },
+  outlook_calendar: {
+    title: "Microsoft Outlook / 365 Calendar",
+    subtitle: "Connect Surge's Microsoft 365 / Entra tenant for Outlook calendar sharing & sync.",
+    icon: <Calendar className="w-5 h-5" />,
+    badge: "Microsoft Graph v1.0",
+    authHeading: "Required Microsoft Entra / Graph Authorizations",
+    authChecklist: [
+      "Microsoft Entra Tenant ID (or 'common') & admin/mailbox email",
+      "Azure App Registration Client ID + Client Secret (or Graph Bearer token)",
+      "Graph API permissions: Calendars.ReadWrite + User.Read (admin consented)",
+    ],
+    docsUrl: "https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
+    docsLabel: "Open Microsoft Entra App Registrations",
   },
 };
 
@@ -262,8 +309,9 @@ export const WorktoolsPage: React.FC = () => {
               Company Worktools &amp; Resource Access
             </h1>
             <p className="text-sm text-neutral-500 mt-1 max-w-2xl">
-              Connect Surge&apos;s Jira Cloud site, GitHub organization, and company calendar with
-              Fernet-encrypted credentials, and fulfill Project Manager resource access requests.
+              Connect Surge&apos;s Jira Cloud site, GitHub organization, Google Calendar, and
+              Microsoft Outlook / 365 Calendar with Fernet-encrypted credentials, and fulfill
+              Project Manager resource access requests.
             </p>
           </div>
         </div>
@@ -281,7 +329,7 @@ export const WorktoolsPage: React.FC = () => {
           }`}
         >
           <Link2 className="w-3.5 h-3.5" />
-          Company Worktools (3)
+          Company Worktools ({connections.length || 4})
         </button>
         <button
           type="button"
@@ -317,9 +365,9 @@ export const WorktoolsPage: React.FC = () => {
 
       {/* ==================== CONNECTIONS TAB ==================== */}
       {subTab === "connections" && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
           {loading ? (
-            <div className="lg:col-span-3 bg-white rounded-2xl border border-neutral-200 p-10 text-center text-sm text-neutral-400">
+            <div className="md:col-span-2 bg-white rounded-2xl border border-neutral-200 p-10 text-center text-sm text-neutral-400">
               Loading company worktool connections...
             </div>
           ) : (
@@ -372,14 +420,18 @@ export const WorktoolsPage: React.FC = () => {
                             ? "Site URL"
                             : conn.provider === "github"
                             ? "Organization"
+                            : conn.provider === "outlook_calendar"
+                            ? "Entra Tenant"
                             : "Workspace / Cal"}
                         </span>
                         <span className="font-semibold text-[#171717] truncate">
                           {conn.provider === "jira"
-                            ? conn.base_url || "—"
+                            ? conn.base_url || "Not configured"
                             : conn.provider === "github"
-                            ? conn.organization_name || "—"
-                            : conn.base_url || conn.organization_name || "—"}
+                            ? conn.organization_name || "Not configured"
+                            : conn.provider === "outlook_calendar"
+                            ? conn.organization_name || conn.base_url || "Not configured"
+                            : conn.base_url || conn.organization_name || "Not configured"}
                         </span>
                       </div>
                       <div className="flex justify-between gap-2">
@@ -602,9 +654,9 @@ export const WorktoolsPage: React.FC = () => {
       {editingConn && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl border border-neutral-200 w-full max-w-lg p-6 shadow-xl">
-            <div className="flex items-center justify-between mb-4">
+            <div className="flex items-center justify-between mb-3">
               <h2 className="font-display text-lg font-bold text-[#171717]">
-                Configure {PROVIDER_META[editingConn.provider].title}
+                Connect {PROVIDER_META[editingConn.provider].title}
               </h2>
               <button
                 type="button"
@@ -613,6 +665,28 @@ export const WorktoolsPage: React.FC = () => {
               >
                 <X className="w-5 h-5" />
               </button>
+            </div>
+
+            {/* Required Information & Authorization Scopes Checklist */}
+            <div className="mb-4 rounded-xl bg-[#FAFAFB] border border-neutral-200/90 p-3.5 text-xs space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-[#171717]">
+                  {PROVIDER_META[editingConn.provider].authHeading}
+                </span>
+                <a
+                  href={PROVIDER_META[editingConn.provider].docsUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-[11px] font-semibold text-[#E91D27] hover:underline shrink-0"
+                >
+                  {PROVIDER_META[editingConn.provider].docsLabel} &rarr;
+                </a>
+              </div>
+              <ul className="list-disc pl-4 space-y-0.5 text-neutral-600">
+                {PROVIDER_META[editingConn.provider].authChecklist.map((line) => (
+                  <li key={line}>{line}</li>
+                ))}
+              </ul>
             </div>
 
             <form onSubmit={handleSaveConnection} className="space-y-3.5">
@@ -715,13 +789,66 @@ export const WorktoolsPage: React.FC = () => {
                 </div>
               )}
 
+              {editingConn.provider === "outlook_calendar" && (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-neutral-500 mb-1">
+                        Microsoft Entra Tenant ID
+                      </label>
+                      <input
+                        required
+                        placeholder="e.g. common or tenant GUID"
+                        value={form.organization_name}
+                        onChange={(e) => setForm({ ...form, organization_name: e.target.value })}
+                        className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-neutral-500 mb-1">
+                        Microsoft 365 Admin / Mailbox Email
+                      </label>
+                      <input
+                        type="email"
+                        placeholder="it-calendar@surge.global"
+                        value={form.account_email}
+                        onChange={(e) => setForm({ ...form, account_email: e.target.value })}
+                        className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-neutral-500 mb-1">
+                      Authorization Mode
+                    </label>
+                    <select
+                      value={form.auth_mode}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          auth_mode: e.target.value as "api_token" | "oauth2" | "service_account",
+                        })
+                      }
+                      className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
+                    >
+                      <option value="oauth2">Azure App OAuth (Client ID + Client Secret)</option>
+                      <option value="api_token">Microsoft Graph Bearer Access Token</option>
+                    </select>
+                  </div>
+                </>
+              )}
+
               <div>
                 <label className="block text-xs font-semibold text-neutral-500 mb-1">
                   {editingConn.provider === "jira"
                     ? "Atlassian API Token"
                     : editingConn.provider === "github"
                     ? "GitHub Organization Token (PAT)"
-                    : "OAuth Client ID or Bearer Access Token"}{" "}
+                    : editingConn.provider === "outlook_calendar"
+                    ? form.auth_mode === "api_token"
+                      ? "Microsoft Graph Bearer Access Token"
+                      : "Azure App Client ID"
+                    : "OAuth Client ID or Google Bearer Access Token"}{" "}
                   {editingConn.has_secret && (
                     <span className="font-normal text-neutral-400">
                       (leave blank to keep existing {editingConn.secret_hint})
@@ -731,17 +858,20 @@ export const WorktoolsPage: React.FC = () => {
                 <input
                   type="password"
                   required={!editingConn.has_secret}
-                  placeholder={editingConn.has_secret ? "••••••••••••" : "Paste token here (stored Fernet-encrypted)"}
+                  placeholder={editingConn.has_secret ? "••••••••••••" : "Paste credential here (stored Fernet-encrypted)"}
                   value={form.api_token}
                   onChange={(e) => setForm({ ...form, api_token: e.target.value })}
                   className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm font-mono"
                 />
               </div>
 
-              {editingConn.provider === "google_calendar" && (
+              {(editingConn.provider === "google_calendar" ||
+                editingConn.provider === "outlook_calendar") && (
                 <div>
                   <label className="block text-xs font-semibold text-neutral-500 mb-1">
-                    OAuth Client Secret (Optional)
+                    {editingConn.provider === "outlook_calendar"
+                      ? "Azure App Client Secret (Optional if using Bearer token)"
+                      : "Google OAuth Client Secret (Optional if using Bearer token)"}
                   </label>
                   <input
                     type="password"

@@ -20,6 +20,7 @@ class WorktoolProvider(str, Enum):
     JIRA = "jira"
     GITHUB = "github"
     GOOGLE_CALENDAR = "google_calendar"
+    OUTLOOK_CALENDAR = "outlook_calendar"
 
 
 class ConnectionStatus(str, Enum):

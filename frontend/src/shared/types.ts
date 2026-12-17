@@ -200,7 +200,7 @@ export interface Project {
   pending_access_request_count: number;
 }
 
-export type WorktoolProvider = "jira" | "github" | "google_calendar";
+export type WorktoolProvider = "jira" | "github" | "google_calendar" | "outlook_calendar";
 export type ConnectionStatus = "disconnected" | "connected" | "error";
 
 export interface OrgConnection {

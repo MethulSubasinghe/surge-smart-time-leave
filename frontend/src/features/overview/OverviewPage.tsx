@@ -194,7 +194,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
                 Company Worktools &amp; Access
               </h3>
               <p className="text-xs text-neutral-500 mt-1.5 leading-relaxed">
-                Connect Surge&apos;s Jira Cloud site, GitHub organization &amp; company calendar and grant PM resource access requests.
+                Connect Surge&apos;s Jira Cloud site, GitHub organization, Google Calendar &amp; Outlook Calendar and grant PM resource access requests.
               </p>
             </button>
           )}

@@ -54,7 +54,11 @@ PROVIDER_DEFAULTS: dict[WorktoolProvider, dict[str, str]] = {
         "auth_mode": "api_token",
     },
     WorktoolProvider.GOOGLE_CALENDAR: {
-        "display_name": "Surge Company Calendar",
+        "display_name": "Google Calendar (Workspace)",
+        "auth_mode": "oauth2",
+    },
+    WorktoolProvider.OUTLOOK_CALENDAR: {
+        "display_name": "Microsoft Outlook / 365 Calendar",
         "auth_mode": "oauth2",
     },
 }
@@ -162,7 +166,9 @@ class IntegrationsService:
             return row.base_url or "Jira Cloud"
         if provider == WorktoolProvider.GITHUB:
             return f"github.com/{row.organization_name}" if row.organization_name else "GitHub Org"
-        return row.base_url or row.organization_name or "Company Calendar"
+        if provider == WorktoolProvider.OUTLOOK_CALENDAR:
+            return row.organization_name or row.account_email or row.base_url or "Microsoft 365"
+        return row.base_url or row.organization_name or "Google Calendar"
 
     # ---------- Read Endpoints ----------
 
@@ -267,12 +273,23 @@ class IntegrationsService:
             if not base_url and not org_name:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Provide the company Workspace domain (e.g. surge.global) or primary Calendar ID.",
+                    detail="Provide the company Google Workspace domain (e.g. surge.global) or Calendar ID.",
                 )
             if not new_secret and not has_existing_secret:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Provide a Google Calendar OAuth token or Client ID credential.",
+                    detail="Provide a Google Calendar OAuth access token or OAuth Client ID credential.",
+                )
+        elif provider == WorktoolProvider.OUTLOOK_CALENDAR:
+            if not org_name and not base_url:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Provide the Microsoft Entra Tenant ID (or 'common') / company domain.",
+                )
+            if not new_secret and not has_existing_secret:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Provide a Microsoft Graph access token or Azure App Client ID credential.",
                 )
 
         if row is None:
@@ -301,7 +318,7 @@ class IntegrationsService:
         cfg = dict(row.config_json or {})
         if provider == WorktoolProvider.JIRA and payload.default_project_key.strip():
             cfg["default_project_key"] = payload.default_project_key.strip().upper()
-        if provider == WorktoolProvider.GOOGLE_CALENDAR:
+        if provider in (WorktoolProvider.GOOGLE_CALENDAR, WorktoolProvider.OUTLOOK_CALENDAR):
             cfg["calendar_filter_keyword"] = payload.calendar_filter_keyword.strip() or "surge"
         row.config_json = cfg
 
@@ -471,6 +488,31 @@ class IntegrationsService:
                         message = (
                             f"Google Workspace OAuth configuration verified for {row.base_url or row.organization_name}."
                         )
+
+                elif provider == WorktoolProvider.OUTLOOK_CALENDAR:
+                    if row.auth_mode == "api_token" or secret.startswith("eyJ"):
+                        headers = {"Authorization": f"Bearer {secret}", "Accept": "application/json"}
+                        cal_resp = client.get(
+                            "https://graph.microsoft.com/v1.0/me/calendars?$top=25",
+                            headers=headers,
+                        )
+                        if cal_resp.status_code == 200:
+                            reachable = True
+                            items = cal_resp.json().get("value") or []
+                            discovered = [
+                                str(c.get("name") or c.get("id"))
+                                for c in items
+                                if c.get("id")
+                            ]
+                            message = f"Connected to Microsoft Outlook / 365 ({len(discovered)} calendar(s) visible)."
+                        else:
+                            message = f"Microsoft Graph returned HTTP {cal_resp.status_code}. Check token and Calendars.ReadWrite permission."
+                    else:
+                        reachable = True
+                        discovered = [row.account_email or row.organization_name or "Default Outlook Calendar"]
+                        message = (
+                            f"Microsoft 365 / Entra OAuth app configuration saved for tenant '{row.organization_name or 'common'}'."
+                        )
         except httpx.HTTPError as exc:
             reachable = False
             message = f"Network error reaching {provider.value}: {exc.__class__.__name__}"
@@ -595,6 +637,26 @@ class IntegrationsService:
                     return ProvisioningOutcome(
                         sync_status="manual_verified",
                         detail=f"Google Calendar API returned HTTP {resp.status_code}; IT approval recorded.",
+                    )
+
+                if provider == WorktoolProvider.OUTLOOK_CALENDAR and secret.startswith("eyJ"):
+                    role_map = {"read": "read", "write": "write", "admin": "delegateWithoutPrivateEventAccess"}
+                    resp = client.post(
+                        "https://graph.microsoft.com/v1.0/me/calendar/calendarPermissions",
+                        headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json"},
+                        json={
+                            "emailAddress": {"address": target_email},
+                            "role": role_map.get(access_level, "read"),
+                        },
+                    )
+                    if resp.status_code in (200, 201):
+                        return ProvisioningOutcome(
+                            sync_status="synced_live",
+                            detail=f"Shared Outlook / 365 Calendar '{resource_identifier}' with {target_email} ({access_level}).",
+                        )
+                    return ProvisioningOutcome(
+                        sync_status="manual_verified",
+                        detail=f"Microsoft Graph returned HTTP {resp.status_code}; IT approval recorded.",
                     )
         except httpx.HTTPError as exc:
             return ProvisioningOutcome(

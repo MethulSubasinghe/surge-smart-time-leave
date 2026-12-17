@@ -395,7 +395,8 @@ export const ProjectTeamDrawer: React.FC<ProjectTeamDrawerProps> = ({
                     >
                       <option value="github">GitHub Organization</option>
                       <option value="jira">Jira Cloud Site</option>
-                      <option value="google_calendar">Company Calendar</option>
+                      <option value="google_calendar">Google Calendar (Workspace)</option>
+                      <option value="outlook_calendar">Microsoft Outlook / 365 Calendar</option>
                     </select>
                   </div>
                 </div>
@@ -414,7 +415,9 @@ export const ProjectTeamDrawer: React.FC<ProjectTeamDrawerProps> = ({
                         ? "Repository (e.g. surge-global/atlas-api)"
                         : reqProvider === "jira"
                         ? "Jira Project Key (e.g. ATLAS)"
-                        : "Calendar ID / Name"}
+                        : reqProvider === "outlook_calendar"
+                        ? "Outlook Calendar Name / Shared Mailbox"
+                        : "Google Calendar ID / Name"}
                     </label>
                     <input
                       required

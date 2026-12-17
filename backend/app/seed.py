@@ -2,7 +2,7 @@ from datetime import date, datetime, timezone
 
 from sqlalchemy.orm import Session
 
-from app.core.security import encrypt_secret, hash_password
+from app.core.security import hash_password
 from app.modules.identity.models import (
     AccountRequest,
     AccountRequestStatus,
@@ -17,19 +17,10 @@ from app.modules.identity.models import (
     UserRole,
 )
 from app.modules.identity.repository import identity_repo
-from app.modules.integrations.models import (
-    ConnectionStatus,
-    OrgWorktoolConnection,
-    WorktoolProvider,
-)
-from app.modules.integrations.repository import integrations_repo
 from app.modules.projects.models import (
     Project,
     ProjectMember,
-    ProjectResourceAccessRequest,
     ProjectStatus,
-    ResourceAccessLevel,
-    ResourceAccessStatus,
 )
 from app.modules.projects.repository import project_repo
 
@@ -358,53 +349,8 @@ def seed_surge_organization(db: Session) -> None:
             )
         )
 
-    # 6. Seed IT company worktool connections (Jira & GitHub demo-connected; Calendar ready for IT setup)
-    existing_conns = integrations_repo.list_connections(db)
-    if not existing_conns:
-        db.add(
-            OrgWorktoolConnection(
-                provider=WorktoolProvider.JIRA.value,
-                display_name="Surge Jira Cloud",
-                status=ConnectionStatus.CONNECTED.value,
-                base_url="https://surgeglobal.atlassian.net",
-                organization_name="surgeglobal",
-                account_email="it-integrations@surge.global",
-                auth_mode="api_token",
-                secret_encrypted=encrypt_secret("demo-jira-api-token-replace-with-live-key"),
-                secret_hint="••••••••-key",
-                config_json={
-                    "default_project_key": "ATLAS",
-                    "discovered_resources": ["ATLAS: ATLAS Cloud Platform", "DSYS: Design System"],
-                },
-                connected_by_user_id=it_manager.id,
-                last_test_status="demo",
-                last_test_message="Demo connection seeded — update with live Atlassian API token and click Test Connection.",
-            )
-        )
-        db.add(
-            OrgWorktoolConnection(
-                provider=WorktoolProvider.GITHUB.value,
-                display_name="Surge GitHub Organization",
-                status=ConnectionStatus.CONNECTED.value,
-                base_url="https://api.github.com",
-                organization_name="surge-global",
-                account_email="it-integrations@surge.global",
-                auth_mode="api_token",
-                secret_encrypted=encrypt_secret("ghp_demo_org_token_replace_with_live_pat"),
-                secret_hint="••••••••_pat",
-                config_json={
-                    "discovered_resources": [
-                        "surge-global/atlas-api",
-                        "surge-global/atlas-web",
-                        "surge-global/design-tokens",
-                    ]
-                },
-                connected_by_user_id=it_manager.id,
-                last_test_status="demo",
-                last_test_message="Demo connection seeded — update with live GitHub org PAT and click Test Connection.",
-            )
-        )
-        db.flush()
+    # 6. Company worktools (Jira, GitHub, Google Calendar, Outlook Calendar) intentionally start
+    # Disconnected until IT connects Surge's real credentials in Worktools & Access.
 
     # 7. Seed sample projects (one Leadership-approved active project + one pending confirmation)
     existing_projects = project_repo.list_projects(db)
@@ -462,21 +408,6 @@ def seed_surge_organization(db: Session) -> None:
                 role_on_project="Backend Engineering Intern",
                 assigned_by_user_id=tech_manager.id,
                 is_active=True,
-            )
-        )
-
-        # Seed one pending PM -> IT Resource Access request for Maya on GitHub
-        db.add(
-            ProjectResourceAccessRequest(
-                project_id=atlas.id,
-                target_user_id=maya_emp.id,
-                requested_by_pm_id=alex_pm.id,
-                provider=WorktoolProvider.GITHUB.value,
-                resource_identifier="surge-global/atlas-api",
-                access_level=ResourceAccessLevel.WRITE.value,
-                external_username="maya-surge",
-                justification="Assigned to TECH-ATLAS API sprint; requires push access to feature branches.",
-                status=ResourceAccessStatus.PENDING.value,
             )
         )
 
