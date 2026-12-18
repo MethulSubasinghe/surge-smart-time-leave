@@ -116,8 +116,10 @@ def _push(repo: str, *commits):
     return {"repository": {"full_name": repo}, "sender": {"login": "mfernando"}, "commits": list(commits)}
 
 
-def _jira_transition(*, account: str = MAYA_JIRA, change_id: int = 10124, field: str = "status", with_project: bool = True):
-    fields = {"summary": "Build login page"}
+def _jira_transition(*, account: str = MAYA_JIRA, change_id: int = 10124, field: str = "status", with_project: bool = True,
+                     assignee: str | None = None):
+    # issue.fields.assignee is a user object, or null when unassigned (Jira Cloud REST v3 issue fields).
+    fields = {"summary": "Build login page", "assignee": {"accountId": assignee} if assignee else None}
     if with_project:
         fields["project"] = {"key": "NOVA"}
     return {
@@ -362,6 +364,87 @@ def test_tc15_jira_status_transition(world):
     assert (row.user_id, row.project_id, row.match_status, row.resource_ref) == (ids["maya"], ids["atlas"], "matched", "NOVA")
     assert abs(row.occurred_at.replace(tzinfo=timezone.utc) - NOW) < timedelta(seconds=1)  # epoch ms
     assert rows["jira:NOVA-2:4"].match_status == "matched"
+
+
+DANIEL_JIRA = "test-jira-account-daniel"
+
+
+def _link_daniel_jira(SessionLocal, ids) -> None:
+    db = SessionLocal()
+    db.add(ExternalIdentity(user_id=ids["daniel"], provider="jira", handle=DANIEL_JIRA))
+    db.commit()
+    db.close()
+
+
+def _discarded(SessionLocal) -> int:
+    db = SessionLocal()
+    try:
+        return sum(r.count for r in db.query(DiscardedEventCount).all())
+    finally:
+        db.close()
+
+
+def test_hand_back_stores_one_row_per_person(world):
+    client, SessionLocal, ids = world
+    _link_daniel_jira(SessionLocal, ids)
+    # Daniel moves Maya's issue: his row is activity, hers carries the time. Each is matched through that
+    # person's own memberships (Daniel has none on Nova here, so his row needs a project).
+    assert _jira(client, _jira_transition(account=DANIEL_JIRA, assignee=MAYA_JIRA), "j1").json() == {"status": "ok"}
+    rows = _rows(SessionLocal)
+    assert set(rows) == {"jira:NOVA-2:10124", "jira:NOVA-2:10124:assignee"}
+    actor, owner = rows["jira:NOVA-2:10124"], rows["jira:NOVA-2:10124:assignee"]
+    assert (actor.user_id, actor.role, actor.external_actor, actor.match_status) == (ids["daniel"], "actor", DANIEL_JIRA, "needs_project")
+    assert (owner.user_id, owner.role, owner.external_actor, owner.match_status) == (ids["maya"], "assignee", MAYA_JIRA, "matched")
+    assert owner.project_id == ids["atlas"]
+    # The same transition in another delivery stores nothing new.
+    assert _jira(client, _jira_transition(account=DANIEL_JIRA, assignee=MAYA_JIRA), "j2").status_code == 200
+    assert len(_rows(SessionLocal)) == 2
+
+    # Unassigned (null) or self-assigned: one row, role both, as before.
+    assert _jira(client, _jira_transition(change_id=2), "j3").status_code == 200
+    assert _jira(client, _jira_transition(change_id=3, assignee=MAYA_JIRA), "j4").status_code == 200
+    # Assignee not linked to anyone: the actor keeps the time; the unknown assignee is not counted.
+    assert _jira(client, _jira_transition(change_id=4, assignee="unknown-account"), "j5").status_code == 200
+    rows = _rows(SessionLocal)
+    for cid in (2, 3, 4):
+        assert (rows[f"jira:NOVA-2:{cid}"].user_id, rows[f"jira:NOVA-2:{cid}"].role) == (ids["maya"], "both")
+    assert len(rows) == 5 and _discarded(SessionLocal) == 0
+
+
+def test_hand_back_privacy_and_unknown_actor_per_person(world):
+    client, SessionLocal, ids = world
+    _link_daniel_jira(SessionLocal, ids)
+    # Unknown actor, linked assignee: Maya's row is stored, the actor only counts as discarded.
+    assert _jira(client, _jira_transition(account="unknown-account", assignee=MAYA_JIRA), "j1").status_code == 200
+    rows = _rows(SessionLocal)
+    assert set(rows) == {"jira:NOVA-2:10124:assignee"} and rows["jira:NOVA-2:10124:assignee"].role == "assignee"
+    assert _discarded(SessionLocal) == 1
+    # Redelivered under a new id: nothing stored, nothing counted twice.
+    assert _jira(client, _jira_transition(account="unknown-account", assignee=MAYA_JIRA), "j2").status_code == 200
+    assert len(_rows(SessionLocal)) == 1 and _discarded(SessionLocal) == 1
+
+    # Maya switches Jira off: Daniel's move stores only his actor row; she is not counted as discarded.
+    maya_hdrs = _auth(_login(client, "maya.fernando@surge.global")["access_token"])
+    assert client.put("/api/auth/me/privacy", headers=maya_hdrs, json={"jira_enabled": False}).status_code == 200
+    assert _jira(client, _jira_transition(account=DANIEL_JIRA, assignee=MAYA_JIRA, change_id=2), "j3").status_code == 200
+    rows = _rows(SessionLocal)
+    assert "jira:NOVA-2:2:assignee" not in rows
+    assert (rows["jira:NOVA-2:2"].user_id, rows["jira:NOVA-2:2"].role) == (ids["daniel"], "actor")
+    assert _discarded(SessionLocal) == 1
+
+    # Maya back on, Daniel off: only Maya's assignee row.
+    assert client.put("/api/auth/me/privacy", headers=maya_hdrs, json={"jira_enabled": True}).status_code == 200
+    daniel_hdrs = _auth(_login(client, "daniel.okafor@surge.global")["access_token"])
+    assert client.put("/api/auth/me/privacy", headers=daniel_hdrs, json={"jira_enabled": False}).status_code == 200
+    assert _jira(client, _jira_transition(account=DANIEL_JIRA, assignee=MAYA_JIRA, change_id=3), "j4").status_code == 200
+    rows = _rows(SessionLocal)
+    assert "jira:NOVA-2:3" not in rows and rows["jira:NOVA-2:3:assignee"].user_id == ids["maya"]
+
+    # Maya's own evidence list shows the role; it never names Daniel's account.
+    week = client.get(f"/api/integrations/evidence?week_start={WEEK.isoformat()}", headers=maya_hdrs)
+    assert week.status_code == 200, week.text
+    assert {e["role"] for e in week.json()} == {"assignee"}
+    assert DANIEL_JIRA not in week.text
 
 
 # ---------- employee and manager views ----------

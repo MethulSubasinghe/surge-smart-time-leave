@@ -95,6 +95,7 @@ class _Event:
     detail: str
     status_from: str | None = None
     status_to: str | None = None
+    assignee: str | None = None  # Jira assignee account id, only when it differs from the actor
 
 
 def _dig(obj, *keys):
@@ -228,6 +229,8 @@ def _jira_events(p: dict) -> list[_Event]:
         project_key = issue_key.split("-", 1)[0]
     change_id = _dig(p, "changelog", "id")
     summary = _text(_dig(p, "issue", "fields", "summary"))
+    # issue.fields.assignee is a user object, or null when the issue is unassigned.
+    assignee = _dig(p, "issue", "fields", "assignee", "accountId")
     return [
         _Event(
             external_event_id=f"jira:{issue_key}:{change_id if change_id is not None else ts}",
@@ -239,6 +242,7 @@ def _jira_events(p: dict) -> list[_Event]:
             detail=_text(f"{issue_key} {summary}".strip()),
             status_from=_text(item.get("fromString"), _STATUS_MAX) or None,
             status_to=_text(item.get("toString"), _STATUS_MAX) or None,
+            assignee=assignee if isinstance(assignee, str) and assignee and assignee != account_id else None,
         )
     ]
 
@@ -296,6 +300,7 @@ def _evidence_out(row: ActivityLog) -> EvidenceOut:
         response=row.response,
         status_from=row.status_from,
         status_to=row.status_to,
+        role=row.role,
         detail=row.detail,
         project_id=row.project_id,
         match_status=MatchStatus(row.match_status),
@@ -350,46 +355,52 @@ class IntegrationsService:
         stored = 0
         try:
             for ev in events:
+                assignee_event_id = f"{ev.external_event_id}:assignee"
                 # The same commit arrives again when a branch is pushed elsewhere.
-                if integrations_repo.activity_exists(db, external_event_id=ev.external_event_id):
+                if integrations_repo.activity_exists(db, external_event_id=ev.external_event_id) or (
+                    ev.assignee and integrations_repo.activity_exists(db, external_event_id=assignee_event_id)
+                ):
                     continue
                 day = business_date(ev.occurred_at)
                 user_id = projects_contract.find_user_by_external_handle(
                     db, provider=source, handle=ev.handle, email=ev.email
                 )
+                assignee_id = ev.assignee and projects_contract.find_user_by_external_handle(
+                    db, provider=source, handle=ev.assignee, email=None
+                )
                 if user_id is None:
-                    integrations_repo.increment_discarded(db, day=day, source=source)
-                    continue
-                if not getattr(identity_contract.get_privacy_flags(db, user_id), flag):
-                    continue  # access is not consent: discard without counting
-                project_id, match_status = self._match(db, user_id=user_id, kind=kind, ref=ev.resource_ref, day=day)
-                # Savepoint: a commit stored concurrently by another delivery skips only that commit.
-                # shortcut: pysqlite's legacy mode commits a savepoint opened before the first write on
-                # release; harmless (rows dedupe on external_event_id), and production runs Postgres.
-                try:
-                    with db.begin_nested():
-                        integrations_repo.add_activity(
-                            db,
-                            ActivityLog(
-                                source=source,
-                                external_event_id=ev.external_event_id,
-                                event_type=ev.event_type,
-                                external_actor=ev.handle or ev.email or "",
-                                resource_ref=ev.resource_ref,
-                                occurred_at=ev.occurred_at,
-                                status_from=ev.status_from,
-                                status_to=ev.status_to,
-                                detail=ev.detail,
-                                user_id=user_id,
-                                project_id=project_id,
-                                match_status=match_status,
-                            ),
-                        )
-                except IntegrityError:
-                    if not integrations_repo.activity_exists(db, external_event_id=ev.external_event_id):
-                        raise  # not a duplicate: outer handler answers 503 so the sender retries
-                    continue
-                stored += 1
+                    integrations_repo.increment_discarded(db, day=day, source=source)  # an unknown assignee is not counted
+                # Jira In Progress time belongs to the issue's assignee: when that is another linked person, the
+                # actor's row is only activity and the assignee gets their own row. Otherwise one row as before.
+                # (external_event_id, user, role, tool account); GitHub rows have no role.
+                split = bool(assignee_id) and assignee_id != user_id
+                rows = [(ev.external_event_id, user_id, "actor" if split else "both", ev.handle or ev.email or "")]
+                if split:
+                    rows.append((assignee_event_id, assignee_id, "assignee", ev.assignee))
+                for external_event_id, person_id, role, account in rows:
+                    if person_id is None:
+                        continue
+                    if not getattr(identity_contract.get_privacy_flags(db, person_id), flag):
+                        continue  # access is not consent: discard without counting
+                    project_id, match_status = self._match(db, user_id=person_id, kind=kind, ref=ev.resource_ref, day=day)
+                    stored += self._add_row(
+                        db,
+                        ActivityLog(
+                            source=source,
+                            external_event_id=external_event_id,
+                            event_type=ev.event_type,
+                            external_actor=account,  # the person's own account, never the other party's
+                            resource_ref=ev.resource_ref,
+                            occurred_at=ev.occurred_at,
+                            status_from=ev.status_from,
+                            status_to=ev.status_to,
+                            role=role if source == EvidenceSource.JIRA.value else None,
+                            detail=ev.detail,
+                            user_id=person_id,
+                            project_id=project_id,
+                            match_status=match_status,
+                        ),
+                    )
             integrations_repo.add_delivery(
                 db, source=source, delivery_id=delivery_id, outcome="stored" if stored else "nothing_stored"
             )
@@ -401,6 +412,20 @@ class IntegrationsService:
             # Any other race: fail so the sender (Jira) retries; delivery dedupe makes that safe.
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Retry later.")
         return {"status": "ok"}
+
+    def _add_row(self, db: Session, row: ActivityLog) -> int:
+        """1 if stored, 0 if a concurrent delivery stored the same row first."""
+        # Savepoint: a commit stored concurrently by another delivery skips only that commit.
+        # shortcut: pysqlite's legacy mode commits a savepoint opened before the first write on
+        # release; harmless (rows dedupe on external_event_id), and production runs Postgres.
+        try:
+            with db.begin_nested():
+                integrations_repo.add_activity(db, row)
+        except IntegrityError:
+            if not integrations_repo.activity_exists(db, external_event_id=row.external_event_id):
+                raise  # not a duplicate: outer handler answers 503 so the sender retries
+            return 0
+        return 1
 
     def _match(self, db: Session, *, user_id: str, kind: str, ref: str, day: date) -> tuple[str | None, str]:
         """Resource projects the person belonged to on that day: one = matched, none / several = employee picks."""

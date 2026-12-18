@@ -69,7 +69,9 @@ def _item(e: EvidenceDTO) -> EvidenceItem:
         end=e.ends_at,
         response=e.response,
         ref=e.issue_key,
+        status_from=e.status_from,
         status_to=e.status_to,
+        role=e.role,
     )
 
 
@@ -247,14 +249,18 @@ class TimesheetService:
                 kept.append(ln)  # confirmed, edited, removed or manual
             else:
                 stale.setdefault(key(ln.day, ln.project_id, ln.source, ln.evidence_ids), []).append(ln)
-        # Per source: a confirmed Jira line lists the meeting inside its window, but the meeting keeps its own line.
+        # Calendar vs work (jira + github): a confirmed Jira line lists the meeting inside its window, but the
+        # meeting keeps its own line; a session relabelled github <-> jira is still the same work.
+        def bucket(source: str) -> str:
+            return source if source == LineSource.CALENDAR.value else "work"
+
         covered: dict[str, set] = {}
         for ln in kept:
-            covered.setdefault(ln.source, set()).update(ln.evidence_ids or [])
+            covered.setdefault(bucket(ln.source), set()).update(ln.evidence_ids or [])
 
         for day in week.values():
             for s in day.lines:
-                if covered.get(s.source, set()).intersection(s.evidence_ids):
+                if covered.get(bucket(s.source), set()).intersection(s.evidence_ids):
                     continue  # the employee already answered for this evidence
                 same = stale.get(key(s.day, s.project_id, s.source, s.evidence_ids))
                 if same:

@@ -14,6 +14,9 @@
       "key": "NOVA-1",
       "fields": {
         "summary": "Login page layout",
+        "assignee": {
+          "accountId": "@jira maya.fernando"
+        },
         "issuetype": {
           "name": "Task"
         },
@@ -55,6 +58,9 @@
       "key": "NOVA-1",
       "fields": {
         "summary": "Login page layout",
+        "assignee": {
+          "accountId": "@jira maya.fernando"
+        },
         "issuetype": {
           "name": "Task"
         },
@@ -96,6 +102,9 @@
       "key": "NOVA-2",
       "fields": {
         "summary": "Client portal dashboard",
+        "assignee": {
+          "accountId": "@jira maya.fernando"
+        },
         "issuetype": {
           "name": "Task"
         },
@@ -137,6 +146,9 @@
       "key": "NOVA-2",
       "fields": {
         "summary": "Client portal dashboard",
+        "assignee": {
+          "accountId": "@jira maya.fernando"
+        },
         "issuetype": {
           "name": "Task"
         },
@@ -178,6 +190,9 @@
       "key": "NOVA-5",
       "fields": {
         "summary": "Release notes for version 0.1",
+        "assignee": {
+          "accountId": "@jira maya.fernando"
+        },
         "issuetype": {
           "name": "Task"
         },
@@ -219,6 +234,9 @@
       "key": "NOVA-5",
       "fields": {
         "summary": "Release notes for version 0.1",
+        "assignee": {
+          "accountId": "@jira maya.fernando"
+        },
         "issuetype": {
           "name": "Task"
         },
@@ -260,6 +278,9 @@
       "key": "ORB-3",
       "fields": {
         "summary": "Technician sign-in",
+        "assignee": {
+          "accountId": "@jira maya.fernando"
+        },
         "issuetype": {
           "name": "Task"
         },
@@ -301,6 +322,9 @@
       "key": "ORB-3",
       "fields": {
         "summary": "Technician sign-in",
+        "assignee": {
+          "accountId": "@jira maya.fernando"
+        },
         "issuetype": {
           "name": "Task"
         },
@@ -342,6 +366,9 @@
       "key": "LUM-1",
       "fields": {
         "summary": "Logo exploration",
+        "assignee": {
+          "accountId": "@jira liam.perera"
+        },
         "issuetype": {
           "name": "Task"
         },
@@ -383,6 +410,9 @@
       "key": "LUM-1",
       "fields": {
         "summary": "Logo exploration",
+        "assignee": {
+          "accountId": "@jira liam.perera"
+        },
         "issuetype": {
           "name": "Task"
         },
@@ -424,6 +454,9 @@
       "key": "ROV-1",
       "fields": {
         "summary": "Motor controller tuning",
+        "assignee": {
+          "accountId": "@jira priya.nair"
+        },
         "issuetype": {
           "name": "Task"
         },
@@ -465,6 +498,9 @@
       "key": "ROV-1",
       "fields": {
         "summary": "Motor controller tuning",
+        "assignee": {
+          "accountId": "@jira priya.nair"
+        },
         "issuetype": {
           "name": "Task"
         },
@@ -506,6 +542,9 @@
       "key": "ROV-2",
       "fields": {
         "summary": "Obstacle avoidance",
+        "assignee": {
+          "accountId": "@jira devon.silva"
+        },
         "issuetype": {
           "name": "Task"
         },
@@ -547,6 +586,9 @@
       "key": "ROV-2",
       "fields": {
         "summary": "Obstacle avoidance",
+        "assignee": {
+          "accountId": "@jira devon.silva"
+        },
         "issuetype": {
           "name": "Task"
         },

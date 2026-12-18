@@ -19,6 +19,7 @@ class EvidenceOut(BaseModel):
     response: str | None
     status_from: str | None
     status_to: str | None
+    role: str | None  # Jira only: actor | assignee | both
     detail: str
     project_id: str | None
     match_status: MatchStatus

@@ -7,6 +7,18 @@ block, then unanswered/tentative meetings as "did you attend?" questions. Overla
 counts once (earlier placement wins), each line is rounded to the nearest 0.25h, the day is
 capped at weekly_capacity_hours / 5 and what is left is Unassigned. Weekend days have cap 0
 and get no lines, whatever their evidence. No database access.
+
+In Progress time belongs to the issue's assignee (integrations stores one row per person with a
+role): "-> In Progress" opens a window only on the owner's rows (role assignee or both); the window
+closes at the issue's next status change in that person's evidence, whoever made it. A move out of
+In Progress is the owner's closer and never a point, even when its opener is not loaded.
+
+Reviewer time comes from activity, never from queue time: other status changes are points, like a
+commit or PR review. Every move a person made on someone else's issue (role actor) is a point, a
+hand-back to In Progress or a move out of it included; a move made by someone else on the person's
+own issue (role assignee) is never a point. Points on the same project join a session while the
+gap is under 2h; a session runs from 30 min before its first point to its last. A session is
+labelled "github" if it holds any GitHub event, else "jira".
 """
 
 from dataclasses import dataclass
@@ -20,7 +32,6 @@ SESSION_GAP = timedelta(hours=2)
 SESSION_LEAD = timedelta(minutes=30)
 GITHUB_KINDS = {"commit", "pull_request", "review"}
 IN_PROGRESS_STATUSES = {"in progress"}
-ZERO_HOUR_FLAGS = {"did_you_attend", "overlap"}  # lines kept at 0h so the employee still sees the question
 
 
 @dataclass(frozen=True)
@@ -39,7 +50,9 @@ class EvidenceItem:
     end: datetime | None = None  # meetings only
     response: str | None = None  # meetings only
     ref: str = ""  # Jira issue key, pairs transitions into windows
+    status_from: str | None = None
     status_to: str | None = None
+    role: str | None = None  # Jira: actor | assignee | both (None behaves as both)
 
 
 @dataclass(frozen=True)
@@ -83,6 +96,18 @@ def _seconds(pieces: list[Interval]) -> int:
     return int(sum((e - s).total_seconds() for s, e in pieces))
 
 
+def _in_progress(status: str | None) -> bool:
+    return (status or "").casefold() in IN_PROGRESS_STATUSES
+
+
+def _is_point(i: EvidenceItem) -> bool:
+    if i.kind in GITHUB_KINDS or (i.kind == "issue_transition" and i.role == "actor"):
+        return True
+    # The owner's openers and closers make blocks; the assignee row of someone else's move is not their activity.
+    return (i.kind == "issue_transition" and i.role != "assignee"
+            and not _in_progress(i.status_to) and not _in_progress(i.status_from))
+
+
 def _jira_windows(items: list[EvidenceItem]) -> list[tuple[EvidenceItem, datetime | None, str | None]]:
     """(opening transition, close time or None, closing id) for each In Progress window."""
     by_ref: dict[str, list[EvidenceItem]] = {}
@@ -91,7 +116,7 @@ def _jira_windows(items: list[EvidenceItem]) -> list[tuple[EvidenceItem, datetim
     windows = []
     for seq in by_ref.values():
         for i, it in enumerate(seq):
-            if (it.status_to or "").casefold() in IN_PROGRESS_STATUSES:
+            if it.role != "actor" and _in_progress(it.status_to):
                 nxt = seq[i + 1] if i + 1 < len(seq) else None
                 windows.append((it, _local(nxt.start) if nxt else None, nxt.id if nxt else None))
     return windows
@@ -154,7 +179,7 @@ def build_suggestions(
             day += timedelta(days=1)
 
     points: dict[str, list[EvidenceItem]] = {}
-    for p in sorted((i for i in items if i.kind in GITHUB_KINDS), key=lambda i: _local(i.start)):
+    for p in sorted(filter(_is_point, items), key=lambda i: _local(i.start)):
         if not any(s <= _local(p.start) < e and pid == p.project_id for s, e, pid in blocks):
             points.setdefault(p.project_id, []).append(p)
     for project_id, seq in points.items():
@@ -166,7 +191,8 @@ def build_suggestions(
                 sessions.append([p])
         for sess in sessions:
             s, e = _local(sess[0].start) - SESSION_LEAD, _local(sess[-1].start)
-            candidates.append((_local(sess[0].start).date(), 2, s, project_id, "development", "github",
+            source = "github" if any(p.kind in GITHUB_KINDS for p in sess) else "jira"
+            candidates.append((_local(sess[0].start).date(), 2, s, project_id, "development", source,
                                [(s, e)], ("estimate",), tuple(p.id for p in sess)))
 
     result: dict[date, DaySuggestion] = {}
@@ -181,7 +207,8 @@ def build_suggestions(
             if _seconds(free) < _seconds(pieces):  # lost time to an earlier-placed line
                 flags = (*flags, "overlap")
             quarters = min((_seconds(free) + QUARTER // 2) // QUARTER, left)  # nearest 0.25h, ties up
-            if quarters or ZERO_HOUR_FLAGS.intersection(flags):
+            # 0h lines stay only for meetings, so the employee still sees the question.
+            if quarters or "did_you_attend" in flags or (source == "calendar" and "overlap" in flags):
                 left -= quarters
                 lines.append(SuggestedLine(day, project_id, type_, source, Decimal(quarters) / 4, flags, ids))
         result[day] = DaySuggestion(day, Decimal(cap) / 4, tuple(lines), Decimal(left) / 4)

@@ -34,7 +34,7 @@ def jira(day, start, end, key, project=NOVA, end_day=None):
                           ref=key, status_to="In Progress")]
     if end:
         items.append(EvidenceItem(f"j{next(_ids)}", "issue_transition", project, at(end_day or day, end),
-                                  ref=key, status_to="Review"))
+                                  ref=key, status_from="In Progress", status_to="Review"))
     return items
 
 
@@ -254,3 +254,83 @@ def test_rounding_tie_goes_up():
 
     assert hours(build([call(450)])[MON]) == [(NOVA, "calendar", Decimal("0.25"), ())]  # 7m30s
     assert build([call(449)])[MON].lines == ()  # 7m29s
+
+
+def transition(day, hhmm, key, status_to, project=NOVA, status_from=None, role=None):
+    return EvidenceItem(f"j{next(_ids)}", "issue_transition", project, at(day, hhmm), ref=key,
+                        status_from=status_from, status_to=status_to, role=role)
+
+
+def test_reviewer_time_comes_from_activity_not_queue_time():
+    # Daniel reviews the PR at 14:40 and moves SCRUM-4 In Review -> Done at 14:45: one session
+    # 14:10-14:45 = 35 min -> 0.5h. It holds a GitHub event, so it is labelled "github".
+    review = EvidenceItem(f"r{next(_ids)}", "review", NOVA, at(TUE, "14:40"))
+    done = transition(TUE, "14:45", "SCRUM-4", "Done")
+    tue = build([review, done])[TUE]
+    assert hours(tue) == [(NOVA, "github", Decimal("0.5"), ("estimate",))]
+    assert tue.lines[0].type == "development" and tue.lines[0].evidence_ids == (review.id, done.id)
+    # A status change alone is still a point; with no GitHub event the session is labelled "jira".
+    assert hours(build([transition(TUE, "14:45", "SCRUM-4", "Done")])[TUE]) == [
+        (NOVA, "jira", Decimal("0.5"), ("estimate",))
+    ]
+
+
+def test_developer_window_closes_at_her_own_next_move():
+    # Maya: In Progress 10:00 -> In Review 12:30 = 2h after lunch. Her 12:30 move closes the block and adds
+    # no session of its own (were it a point, 12:00-12:30 would be a real 0.5h line); Daniel's 15:00 Done
+    # is in his evidence, not hers, so 12:30-15:00 is empty.
+    tue = build(jira(TUE, "10:00", "12:30", "SCRUM-4"))[TUE]
+    assert hours(tue) == [(NOVA, "jira", Decimal("2"), ("weak",))]
+    assert tue.unassigned_hours == 4
+    # A later move by Maya herself (In Review -> Done at 15:00) is activity: a separate 0.5h session.
+    later = build([*jira(TUE, "10:00", "12:30", "SCRUM-4"), transition(TUE, "15:00", "SCRUM-4", "Done")])[TUE]
+    assert hours(later) == [(NOVA, "jira", Decimal("2"), ("weak",)), (NOVA, "jira", Decimal("0.5"), ("estimate",))]
+    # A same-project move on another issue inside the block adds no line and does not make it strong.
+    other = build([*jira(TUE, "10:00", "12:00", "S-4"), transition(TUE, "11:00", "S-9", "Done")])[TUE]
+    assert hours(other) == [(NOVA, "jira", Decimal("2"), ("weak",))]
+
+
+def test_closer_is_known_by_status_from_even_without_its_opener():
+    # The 09:00 "-> In Progress" was more than a week ago and is not loaded: the closer is still no point.
+    assert build([transition(TUE, "11:00", "S-4", "Review", status_from="In Progress")])[TUE].lines == ()
+
+
+def test_hand_back_time_belongs_to_the_assignee():
+    # Maya is assignee of SCRUM-4; Daniel reviews. integrations stores Daniel's moves twice: role actor for
+    # him, role assignee for her. Maya's own moves are role both.
+    k = "SCRUM-4"
+    maya = [
+        transition(TUE, "10:00", k, "In Progress", status_from="To Do", role="both"),
+        transition(TUE, "12:00", k, "In Review", status_from="In Progress", role="both"),
+        transition(TUE, "14:45", k, "In Progress", status_from="In Review", role="assignee"),  # Daniel's hand-back
+        transition(TUE, "16:30", k, "In Review", status_from="In Progress", role="both"),
+        transition(TUE, "17:00", k, "Done", status_from="In Review", role="assignee"),  # Daniel's Done
+    ]
+    tue = build(maya)[TUE]
+    # 10:00-12:00 = 2h and 14:45-16:30 = 1.75h; Daniel's 17:00 Done is not her activity.
+    assert hours(tue) == [(NOVA, "jira", Decimal("2"), ("weak",)), (NOVA, "jira", Decimal("1.75"), ("weak",))]
+    assert tue.lines[1].evidence_ids == (maya[2].id, maya[3].id)
+
+    review = EvidenceItem(f"r{next(_ids)}", "review", NOVA, at(TUE, "14:30"))
+    daniel = [
+        review,
+        transition(TUE, "14:45", k, "In Progress", status_from="In Review", role="actor"),
+        transition(TUE, "17:00", k, "Done", status_from="In Review", role="actor"),
+    ]
+    # No block: two sessions, 14:00-14:45 with his review (0.75h) and 16:30-17:00 (0.5h, 2h15 later).
+    assert hours(build(daniel)[TUE]) == [
+        (NOVA, "github", Decimal("0.75"), ("estimate",)), (NOVA, "jira", Decimal("0.5"), ("estimate",)),
+    ]
+    # Moving someone else's issue out of In Progress is also only a point for the actor.
+    out = transition(WED, "11:00", k, "Blocked", status_from="In Progress", role="actor")
+    assert hours(build([out])[WED]) == [(NOVA, "jira", Decimal("0.5"), ("estimate",))]
+
+
+def test_unassigned_issue_moved_by_maya_behaves_as_before():
+    # No linked assignee: one row per move with role both, the same result as rows with no role at all.
+    k = "SCRUM-7"
+    rows = [transition(TUE, "10:00", k, "In Progress", status_from="To Do", role="both"),
+            transition(TUE, "12:00", k, "Done", status_from="In Progress", role="both")]
+    plain = [transition(TUE, "10:00", k, "In Progress", status_from="To Do"),
+             transition(TUE, "12:00", k, "Done", status_from="In Progress")]
+    assert hours(build(rows)[TUE]) == hours(build(plain)[TUE]) == [(NOVA, "jira", Decimal("2"), ("weak",))]

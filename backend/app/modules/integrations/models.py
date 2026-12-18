@@ -60,6 +60,8 @@ class ActivityLog(Base):
     # Jira status transition (changelog fromString / toString)
     status_from: Mapped[str | None] = mapped_column(String(100), nullable=True)
     status_to: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    # Jira only: actor (moved someone else's issue) | assignee (their issue, moved by someone else) | both
+    role: Mapped[str | None] = mapped_column(String(16), nullable=True)
     detail: Mapped[str] = mapped_column(Text, default="", nullable=False)
     user_id: Mapped[str] = mapped_column(String(36), index=True, nullable=False)
     project_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)

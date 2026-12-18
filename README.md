@@ -110,7 +110,7 @@ Set in `backend/.env` (copy `backend/.env.example`). Never commit real values; `
 - **Leadership**: `elena.vance@surge.global` (Executive read-only org & audit overview)
 
 ## Demo World and Backup Replay (US32)
-- The seed creates the fictional projects **TECH-NOVA** (renamed from `TECH-ATLAS`; Jira `NOVA`, repo `Surge-Global-PPPM/Nova`), **TECH-ORBIT**, **DES-LUMEN** and **ROB-ROVER** with their members, resources and placeholder tool accounts (`DEMO_TOOL_ACCOUNTS` in `backend/app/seed.py`). There are no migrations: after pulling new tables or seed data (for example, a local database that still holds `TECH-ATLAS`), **reset the database** (delete `backend/surge_time_leave_dev.db`, or see [docs/deployment.md](docs/deployment.md) section 8).
+- The seed creates the fictional projects **TECH-NOVA** (renamed from `TECH-ATLAS`; Jira `NOVA`, repo `Surge-Global-PPPM/Nova`), **TECH-ORBIT**, **DES-LUMEN** and **ROB-ROVER** with their members, resources and placeholder tool accounts (`DEMO_TOOL_ACCOUNTS` in `backend/app/seed.py`). There are no migrations: after pulling new tables, columns or seed data (for example, a local database that still holds `TECH-ATLAS`, or one without the Jira `role` column on `integrations_activity_logs`), **reset the database** (delete `backend/surge_time_leave_dev.db`, or see [docs/deployment.md](docs/deployment.md) section 8).
 - Backup replay (needs `GITHUB_WEBHOOK_SECRET` and `JIRA_WEBHOOK_SECRET` set to the server's values): `cd backend && .venv/bin/python -m app.demo.replay [--week-start YYYY-MM-DD] [--base-url URL]`. Running it twice for the same week adds nothing.
 
 ## Deployment

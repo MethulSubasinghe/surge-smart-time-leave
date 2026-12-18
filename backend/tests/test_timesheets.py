@@ -25,7 +25,7 @@ def at(day: date, hhmm: str) -> datetime:
 
 
 def log(user_id, project_id, event_type, day, hhmm, *, end=None, response=None, key=None, status_to=None,
-        match_status="matched"):
+        status_from=None, role=None, match_status="matched"):
     source = {"meeting": "calendar", "issue_transition": "jira"}.get(event_type, "github")
     n = next(_ids)
     return ActivityLog(
@@ -36,7 +36,9 @@ def log(user_id, project_id, event_type, day, hhmm, *, end=None, response=None, 
         occurred_at=at(day, hhmm),
         ends_at=at(day, end) if end else None,
         response=response,
+        status_from=status_from,
         status_to=status_to,
+        role=role,
         detail="private title",
         user_id=user_id,
         project_id=project_id,
@@ -56,7 +58,7 @@ def maya(test_env):
         log(maya_id, nova, "meeting", TUE, "14:00", end="15:30", response="accepted"),  # NOVA client call
         log(maya_id, orbit, "meeting", TUE, "16:00", end="16:30", response="declined"),  # Orbit planning
         log(maya_id, nova, "issue_transition", TUE, "09:30", key="NOVA-2", status_to="In Progress"),
-        log(maya_id, nova, "issue_transition", TUE, "12:00", key="NOVA-2", status_to="Review"),
+        log(maya_id, nova, "issue_transition", TUE, "12:00", key="NOVA-2", status_from="In Progress", status_to="Review"),
         *(log(maya_id, nova, "commit", TUE, t) for t in ("10:15", "11:00", "11:45", "12:40", "13:20")),
         # Unmatched evidence never becomes a suggestion: its time stays Unassigned.
         log(maya_id, None, "commit", TUE, "16:45", match_status="ambiguous"),
@@ -139,13 +141,45 @@ def test_reopen_keeps_answers_and_follows_new_evidence(test_env, maya):
     assert [ln["source"] for ln in lines_on(open_week(client, headers), THU)] == ["github"]
 
 
+def test_hand_back_rows_reach_the_builder_with_their_role(test_env, maya):
+    # Thursday, SCRUM-4 assigned to Maya; Daniel's hand-back (14:45) and Done (17:00) are her assignee rows.
+    client, headers, ids = maya
+    db, maya_id = maya_db(test_env)
+    nova = ids["TECH-NOVA"]
+    db.add_all([
+        log(maya_id, nova, "issue_transition", THU, t, key="SCRUM-4", status_from=f, status_to=to, role=role)
+        for t, f, to, role in [("10:00", "To Do", "In Progress", "both"), ("12:00", "In Progress", "In Review", "both"),
+                               ("14:45", "In Review", "In Progress", "assignee"), ("16:30", "In Progress", "In Review", "both"),
+                               ("17:00", "In Review", "Done", "assignee")]
+    ])
+    db.commit()
+    db.close()
+    assert [(ln["source"], ln["hours"]) for ln in lines_on(open_week(client, headers), THU)] == [("jira", 2.0), ("jira", 1.75)]
+
+
+def test_confirmed_session_relabelled_github_is_not_suggested_again(test_env, maya):
+    client, headers, ids = maya
+    db, maya_id = maya_db(test_env)
+    db.add(log(maya_id, ids["TECH-NOVA"], "issue_transition", THU, "10:00", key="NOVA-4", status_to="Done"))
+    db.commit()
+    (point,) = lines_on(open_week(client, headers), THU)
+    assert (point["source"], point["hours"]) == ("jira", 0.5)
+    resp = client.patch(f"/api/timesheets/lines/{point['id']}", headers=headers, json={"status": "confirmed"})
+    assert resp.status_code == 200, resp.text
+    # A commit joins the same session, which is now labelled github: already answered, no second line.
+    db.add(log(maya_id, ids["TECH-NOVA"], "commit", THU, "10:10"))
+    db.commit()
+    db.close()
+    assert [(ln["id"], ln["status"]) for ln in lines_on(open_week(client, headers), THU)] == [(point["id"], "confirmed")]
+
+
 def test_confirmed_jira_line_keeps_the_meeting_inside_its_window(test_env, maya):
     client, headers, ids = maya
     nova = ids["TECH-NOVA"]
     db, maya_id = maya_db(test_env)
     db.add_all([
         log(maya_id, nova, "issue_transition", WED, "09:00", key="NOVA-3", status_to="In Progress"),
-        log(maya_id, nova, "issue_transition", WED, "12:00", key="NOVA-3", status_to="Review"),
+        log(maya_id, nova, "issue_transition", WED, "12:00", key="NOVA-3", status_from="In Progress", status_to="Review"),
         log(maya_id, nova, "meeting", WED, "10:00", end="11:00", response="accepted"),
     ])
     db.commit()

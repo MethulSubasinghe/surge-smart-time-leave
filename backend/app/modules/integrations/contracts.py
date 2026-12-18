@@ -24,9 +24,11 @@ class EvidenceDTO:
     ends_at: datetime | None
     response: str | None
     match_status: str
+    status_from: str | None
     status_to: str | None
-    issue_key: str  # Jira only, from external_event_id "jira:<KEY>:<id>"; "" otherwise
+    issue_key: str  # Jira only, from external_event_id "jira:<KEY>:<id>[:assignee]"; "" otherwise
     resource_ref: str
+    role: str | None  # Jira only: actor | assignee | both
 
 
 def _utc(dt: datetime | None) -> datetime | None:
@@ -46,9 +48,11 @@ def _evidence(row: ActivityLog) -> EvidenceDTO:
         ends_at=_utc(row.ends_at),
         response=row.response,
         match_status=row.match_status,
+        status_from=row.status_from,
         status_to=row.status_to,
         issue_key=issue_key,
         resource_ref=row.resource_ref,
+        role=row.role,
     )
 
 
