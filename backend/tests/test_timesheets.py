@@ -30,7 +30,8 @@ def log(user_id, project_id, event_type, day, hhmm, *, end=None, response=None, 
     n = next(_ids)
     return ActivityLog(
         source=source,
-        external_event_id=f"jira:{key}:{n}" if key else f"{source}:test:{n}",
+        # Assignee rows get the real id shape, so the contract's issue-key parsing is exercised.
+        external_event_id=(f"jira:{key}:{n}" + (":assignee" if role == "assignee" else "")) if key else f"{source}:test:{n}",
         event_type=event_type,
         resource_ref=key.split("-")[0] if key else "surge-global-pppm/nova",
         occurred_at=at(day, hhmm),
@@ -171,6 +172,31 @@ def test_confirmed_session_relabelled_github_is_not_suggested_again(test_env, ma
     db.commit()
     db.close()
     assert [(ln["id"], ln["status"]) for ln in lines_on(open_week(client, headers), THU)] == [(point["id"], "confirmed")]
+
+
+def test_confirmed_session_does_not_hide_a_later_block_over_its_commit(test_env, maya):
+    client, headers, ids = maya
+    nova = ids["TECH-NOVA"]
+    db, maya_id = maya_db(test_env)
+    transitions = [
+        log(maya_id, None, "issue_transition", MON, "09:00", key="NOVA-5", status_to="In Progress",
+            match_status="needs_project"),
+        log(maya_id, None, "issue_transition", MON, "12:00", key="NOVA-5", status_from="In Progress",
+            status_to="Review", match_status="needs_project"),
+    ]
+    db.add_all([log(maya_id, nova, "commit", MON, "10:40"), *transitions])
+    db.commit()
+    (session,) = lines_on(open_week(client, headers), MON)
+    assert (session["source"], session["hours"]) == ("github", 0.5)
+    resp = client.patch(f"/api/timesheets/lines/{session['id']}", headers=headers, json={"status": "confirmed"})
+    assert resp.status_code == 200, resp.text
+
+    for t in transitions:
+        t.project_id, t.match_status = nova, "matched"
+    db.commit()
+    db.close()
+    mon = sorted((ln["source"], ln["status"], ln["hours"]) for ln in lines_on(open_week(client, headers), MON))
+    assert mon == [("github", "confirmed", 0.5), ("jira", "suggested", 3.0)]
 
 
 def test_confirmed_jira_line_keeps_the_meeting_inside_its_window(test_env, maya):

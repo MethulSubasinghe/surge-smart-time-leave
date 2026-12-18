@@ -447,6 +447,54 @@ def test_hand_back_privacy_and_unknown_actor_per_person(world):
     assert DANIEL_JIRA not in week.text
 
 
+LIAM_JIRA = "test-jira-account-liam"
+
+
+def test_reassignment_while_in_progress_closes_and_opens_assignee_windows(world):
+    client, SessionLocal, ids = world
+    db = SessionLocal()
+    liam = db.query(User).filter_by(email="liam.perera@surge.global").one().id
+    tech = db.query(User).filter_by(email="tech.manager@surge.global").one().id
+    db.add(ExternalIdentity(user_id=liam, provider="jira", handle=LIAM_JIRA))
+    db.add(ProjectMembership(project_id=ids["atlas"], user_id=liam, start_date=business_today() - timedelta(days=30),
+                             created_by_user_id=tech))
+    db.commit()
+    db.close()
+    mon = WEEK - timedelta(days=5)
+
+    def send(change_id, day, hhmm, account, item, status, assignee):
+        h, m = map(int, hhmm.split(":"))
+        p = _jira_transition(account=account, change_id=change_id, assignee=assignee)
+        p["timestamp"] = int(datetime.combine(day, time(h, m), tzinfo=BUSINESS_TZ).timestamp() * 1000)
+        p["changelog"]["items"] = [item]
+        p["issue"]["fields"]["status"] = {"name": status}
+        assert _jira(client, p, f"j{change_id}").status_code == 200
+
+    def handover(old, new):  # changelog item shape for a user field: account ids in from / to
+        return {"field": "assignee", "fieldtype": "jira", "fieldId": "assignee",
+                "from": old, "fromString": "Old Person", "to": new, "toString": "New Person"}
+
+    status = lambda f, t: {"field": "status", "fromString": f, "toString": t}
+    send(1, mon, "10:00", MAYA_JIRA, status("To Do", "In Progress"), "In Progress", MAYA_JIRA)
+    send(2, mon, "11:00", MAYA_JIRA, handover(MAYA_JIRA, LIAM_JIRA), "In Progress", LIAM_JIRA)
+    send(3, mon + timedelta(days=2), "12:00", LIAM_JIRA, status("In Progress", "Review"), "Review", LIAM_JIRA)
+    # Reassigned while not In Progress: no window changes hands, nothing stored.
+    send(4, mon + timedelta(days=2), "13:00", LIAM_JIRA, handover(LIAM_JIRA, MAYA_JIRA), "Review", MAYA_JIRA)
+
+    rows = {k: (r.user_id, r.role, r.external_actor, r.status_from, r.status_to, r.match_status)
+            for k, r in _rows(SessionLocal).items()}
+    assert rows == {
+        "jira:NOVA-2:1": (ids["maya"], "both", MAYA_JIRA, "To Do", "In Progress", "matched"),
+        "jira:NOVA-2:2:from": (ids["maya"], "assignee", MAYA_JIRA, "In Progress", None, "matched"),
+        "jira:NOVA-2:2:to": (liam, "assignee", LIAM_JIRA, None, "In Progress", "matched"),
+        "jira:NOVA-2:3": (liam, "both", LIAM_JIRA, "In Progress", "Review", "matched"),
+    }
+    # Handed to an account nobody is linked to: only the old assignee's closer, and nothing is counted.
+    send(5, mon + timedelta(days=3), "10:00", LIAM_JIRA, handover(LIAM_JIRA, "unknown-account"), "In Progress", None)
+    assert set(_rows(SessionLocal)) - set(rows) == {"jira:NOVA-2:5:from"}
+    assert _discarded(SessionLocal) == 0
+
+
 # ---------- employee and manager views ----------
 
 
@@ -484,8 +532,16 @@ def test_evidence_own_rows_assign_and_manager_presence(world):
     assert done.status_code == 200 and (done.json()["match_status"], done.json()["project_id"]) == ("matched", ids["orbit"])
     assert assign(shared, {"dismiss": True}).json()["match_status"] == "dismissed"
 
+    # Daniel moves Maya's issue on another day: her matched assignee row alone does not light that day.
+    _link_daniel_jira(SessionLocal, ids)
+    quiet = WEEK if DAY != WEEK else WEEK + timedelta(days=1)
+    moved = {**_jira_transition(account=DANIEL_JIRA, assignee=MAYA_JIRA),
+             "timestamp": int(datetime.combine(quiet, time(12), tzinfo=BUSINESS_TZ).timestamp() * 1000)}
+    assert _jira(client, moved, "j1").status_code == 200
+    assert _rows(SessionLocal)["jira:NOVA-2:10124:assignee"].match_status == "matched"
+
     # Manager-safe presence: booleans only
-    presence_url = f"/api/integrations/evidence-presence?user_id={ids['maya']}&week_start={WEEK.isoformat()}"
+    presence_url =f"/api/integrations/evidence-presence?user_id={ids['maya']}&week_start={WEEK.isoformat()}"
     alex_hdrs = _auth(_login(client, "alex.rivera@surge.global")["access_token"])
     resp = client.get(presence_url, headers=alex_hdrs)
     assert resp.status_code == 200, resp.text
@@ -495,6 +551,7 @@ def test_evidence_own_rows_assign_and_manager_presence(world):
     assert set(days) == {"TECH-NOVA", "TECH-ORBIT"}
     assert days["TECH-NOVA"][DAY.isoformat()] is True and days["TECH-ORBIT"][DAY.isoformat()] is True
     assert sum(days["TECH-NOVA"].values()) == 1  # one flag for the day, never a count
+    assert days["TECH-NOVA"][quiet.isoformat()] is False
     for schema in (EvidencePresenceOut, ProjectPresenceOut, DayPresenceOut):
         assert "detail" not in schema.model_fields
 

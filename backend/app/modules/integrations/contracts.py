@@ -26,7 +26,7 @@ class EvidenceDTO:
     match_status: str
     status_from: str | None
     status_to: str | None
-    issue_key: str  # Jira only, from external_event_id "jira:<KEY>:<id>[:assignee]"; "" otherwise
+    issue_key: str  # Jira only, from external_event_id "jira:<KEY>:<id>[:assignee|:from|:to]"; "" otherwise
     resource_ref: str
     role: str | None  # Jira only: actor | assignee | both
 

@@ -96,6 +96,7 @@ class _Event:
     status_from: str | None = None
     status_to: str | None = None
     assignee: str | None = None  # Jira assignee account id, only when it differs from the actor
+    role: str | None = None  # set: one row for `handle` with this role, no actor row (Jira reassignment)
 
 
 def _dig(obj, *keys):
@@ -209,13 +210,12 @@ def _jira_events(p: dict) -> list[_Event]:
     if _dig(p, "webhookEvent") != "jira:issue_updated":
         return []
     items = _dig(p, "changelog", "items")
-    item = (
-        next((i for i in items if _dig(i, "field") == "status"), None)
-        if isinstance(items, list)
-        else None
-    )
+    items = items if isinstance(items, list) else []
+    item = next((i for i in items if _dig(i, "field") == "status"), None)
+    # Changelog items for user fields carry account ids in from / to (fromString / toString are display names).
+    reassigned = next((i for i in items if _dig(i, "field") == "assignee"), None)
     issue_key, account_id, ts = _dig(p, "issue", "key"), _dig(p, "user", "accountId"), _dig(p, "timestamp")
-    if item is None or not isinstance(issue_key, str) or not isinstance(account_id, str) or type(ts) is not int:
+    if (item is None and reassigned is None) or not isinstance(issue_key, str) or type(ts) is not int:
         return []
     # timestamp: epoch MILLISECONDS. Atlassian's webhook docs show "timestamp": 1606480436302
     # (13 digits = 2020-11-27T12:33:56Z). Confirmed by a live Jira Cloud delivery on 2026-12-18.
@@ -228,18 +228,44 @@ def _jira_events(p: dict) -> list[_Event]:
     if not isinstance(project_key, str) or not project_key:
         project_key = issue_key.split("-", 1)[0]
     change_id = _dig(p, "changelog", "id")
-    summary = _text(_dig(p, "issue", "fields", "summary"))
+    event_id = f"jira:{issue_key}:{change_id if change_id is not None else ts}"
+    detail = _text(f"{issue_key} {_text(_dig(p, 'issue', 'fields', 'summary'))}".strip())
+    if item is None:
+        # Reassigned with no status change while In Progress: the old assignee's window closes and the new
+        # one's opens here. Both are assignee rows (never points); the person who reassigned gets nothing.
+        status_name = _text(_dig(p, "issue", "fields", "status", "name"), _STATUS_MAX)
+        if status_name.casefold() != "in progress":
+            return []
+        handover = [(":from", reassigned.get("from"), status_name, None), (":to", reassigned.get("to"), None, status_name)]
+        return [
+            _Event(
+                external_event_id=event_id + suffix,
+                event_type=EvidenceEventType.ISSUE_TRANSITION.value,
+                handle=account,
+                email=None,
+                resource_ref=project_key.upper(),
+                occurred_at=when,
+                detail=detail,
+                status_from=status_from,
+                status_to=status_to,
+                role="assignee",
+            )
+            for suffix, account, status_from, status_to in handover
+            if isinstance(account, str) and account
+        ]
+    if not isinstance(account_id, str):
+        return []
     # issue.fields.assignee is a user object, or null when the issue is unassigned.
     assignee = _dig(p, "issue", "fields", "assignee", "accountId")
     return [
         _Event(
-            external_event_id=f"jira:{issue_key}:{change_id if change_id is not None else ts}",
+            external_event_id=event_id,
             event_type=EvidenceEventType.ISSUE_TRANSITION.value,
             handle=account_id,
             email=None,
             resource_ref=project_key.upper(),
             occurred_at=when,
-            detail=_text(f"{issue_key} {summary}".strip()),
+            detail=detail,
             status_from=_text(item.get("fromString"), _STATUS_MAX) or None,
             status_to=_text(item.get("toString"), _STATUS_MAX) or None,
             assignee=assignee if isinstance(assignee, str) and assignee and assignee != account_id else None,
@@ -357,6 +383,7 @@ class IntegrationsService:
             for ev in events:
                 assignee_event_id = f"{ev.external_event_id}:assignee"
                 # The same commit arrives again when a branch is pushed elsewhere.
+                # shortcut: redelivery under a new id after a privacy change is ignored; revisit if Jira retries with fresh identifiers
                 if integrations_repo.activity_exists(db, external_event_id=ev.external_event_id) or (
                     ev.assignee and integrations_repo.activity_exists(db, external_event_id=assignee_event_id)
                 ):
@@ -368,13 +395,14 @@ class IntegrationsService:
                 assignee_id = ev.assignee and projects_contract.find_user_by_external_handle(
                     db, provider=source, handle=ev.assignee, email=None
                 )
-                if user_id is None:
+                if user_id is None and ev.role is None:
                     integrations_repo.increment_discarded(db, day=day, source=source)  # an unknown assignee is not counted
                 # Jira In Progress time belongs to the issue's assignee: when that is another linked person, the
                 # actor's row is only activity and the assignee gets their own row. Otherwise one row as before.
                 # (external_event_id, user, role, tool account); GitHub rows have no role.
                 split = bool(assignee_id) and assignee_id != user_id
-                rows = [(ev.external_event_id, user_id, "actor" if split else "both", ev.handle or ev.email or "")]
+                role = ev.role or ("actor" if split else "both")
+                rows = [(ev.external_event_id, user_id, role, ev.handle or ev.email or "")]
                 if split:
                     rows.append((assignee_event_id, assignee_id, "assignee", ev.assignee))
                 for external_event_id, person_id, role, account in rows:
@@ -684,7 +712,8 @@ class IntegrationsService:
         seen = {
             (r.project_id, business_date(r.occurred_at))
             for r in integrations_repo.list_user_activity(db, user_id=target.id, start=start, end=end)
-            if r.match_status == MatchStatus.MATCHED.value
+            # An assignee row is someone else's move on the person's issue, not their activity.
+            if r.match_status == MatchStatus.MATCHED.value and r.role != "assignee"
         }
         return EvidencePresenceOut(
             user_id=target.id,

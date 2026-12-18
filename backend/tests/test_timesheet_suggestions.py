@@ -334,3 +334,23 @@ def test_unassigned_issue_moved_by_maya_behaves_as_before():
     plain = [transition(TUE, "10:00", k, "In Progress", status_from="To Do"),
              transition(TUE, "12:00", k, "Done", status_from="In Progress")]
     assert hours(build(rows)[TUE]) == hours(build(plain)[TUE]) == [(NOVA, "jira", Decimal("2"), ("weak",))]
+
+
+def test_reassignment_while_in_progress_hands_the_window_over():
+    # SCRUM-8 In Progress for Maya Mon 10:00; reassigned to Liam Mon 11:00 with no status change; Liam moves it
+    # to Review Wed 12:00. integrations stores the reassignment as two assignee rows (Maya's closer, Liam's opener).
+    k = "SCRUM-8"
+    maya = [transition(MON, "10:00", k, "In Progress", status_from="To Do", role="both"),
+            transition(MON, "11:00", k, None, status_from="In Progress", role="assignee")]
+    maya_week = build(maya)
+    assert hours(maya_week[MON]) == [(NOVA, "jira", Decimal("1"), ("weak",))]
+    assert all(maya_week[d].lines == () for d in (TUE, WED, THU, FRI))
+
+    liam = [transition(MON, "11:00", k, "In Progress", role="assignee"),
+            transition(WED, "12:00", k, "Review", status_from="In Progress", role="both")]
+    liam_week = build(liam)
+    # Mon 11:00-17:00 less lunch = 5.5h; Tue 7.5h capped at 6h; Wed 09:00-12:00 = 3h. No activity inside: weak.
+    assert [hours(liam_week[d]) for d in (MON, TUE, WED)] == [
+        [(NOVA, "jira", Decimal(h), ("weak",))] for h in ("5.5", "6", "3")
+    ]
+    assert liam_week[THU].lines == ()

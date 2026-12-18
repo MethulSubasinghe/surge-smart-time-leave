@@ -254,13 +254,17 @@ class TimesheetService:
         def bucket(source: str) -> str:
             return source if source == LineSource.CALENDAR.value else "work"
 
-        covered: dict[str, set] = {}
+        # A kept session (estimate) covers only sessions: its commit later landing in a Jira block must not hide the block.
+        covered: dict[tuple[str, bool], set] = {}
         for ln in kept:
-            covered.setdefault(bucket(ln.source), set()).update(ln.evidence_ids or [])
+            covered.setdefault((bucket(ln.source), "estimate" in (ln.flags or [])), set()).update(ln.evidence_ids or [])
 
         for day in week.values():
             for s in day.lines:
-                if covered.get(bucket(s.source), set()).intersection(s.evidence_ids):
+                b = bucket(s.source)
+                if covered.get((b, False), set()).intersection(s.evidence_ids) or (
+                    "estimate" in s.flags and covered.get((b, True), set()).intersection(s.evidence_ids)
+                ):
                     continue  # the employee already answered for this evidence
                 same = stale.get(key(s.day, s.project_id, s.source, s.evidence_ids))
                 if same:
