@@ -151,10 +151,16 @@ def test_import_rules_and_reimport_without_duplicates(world):
     resp = _upload(client, maya_hdrs, _ics(names))
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert (body["imported"], body["updated"], body["unchanged"]) == (0, 2, 4)
+    # Still-unconfirmed rows (tentative, organizer) that did not change count as unchanged, not updated (TC-26).
+    assert (body["imported"], body["updated"], body["unchanged"]) == (0, 0, 6)
     again = _rows(SessionLocal)
     assert len(again) == 6
     assert (again["unanswered"].project_id, again["unanswered"].match_status) == (ids["orbit"], "matched")
+
+    # A real change to an unconfirmed row is still reported and stored.
+    resp = _upload(client, maya_hdrs, _ics(names).replace(b"PARTSTAT=TENTATIVE", b"PARTSTAT=ACCEPTED"))
+    assert (resp.json()["updated"], resp.json()["unchanged"]) == (1, 5)
+    assert _rows(SessionLocal)["tentative"].response == "accepted"
 
     # Meeting titles stay with the employee: the manager-safe view carries none of them.
     alex_hdrs = _auth(_login(client, "alex.rivera@surge.global")["access_token"])

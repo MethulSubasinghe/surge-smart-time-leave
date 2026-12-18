@@ -1,8 +1,8 @@
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 from app.modules.timesheets.models import LineSource, LineStatus, TimesheetStatus
 
@@ -10,7 +10,7 @@ from app.modules.timesheets.models import LineSource, LineStatus, TimesheetStatu
 class ManualLineRequest(BaseModel):
     project_id: str | None = None  # None = Internal
     # Free text: 6.0.1 lets HR add types beyond the preset list (e.g. "fire-safety training").
-    type: str = Field(..., min_length=2, max_length=64)
+    type: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=64)]
     day: date
     hours: Decimal = Field(..., gt=0, le=24)
     note: str = Field(default="", max_length=500)

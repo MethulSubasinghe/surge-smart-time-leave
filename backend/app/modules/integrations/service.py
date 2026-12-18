@@ -531,9 +531,11 @@ class IntegrationsService:
             if not unconfirmed:
                 # The employee's project choice stands; only the answer follows the calendar (a cancelled meeting is back on).
                 return self._set_response(row, fields["response"])
-            for name, value in fields.items():
+            # SQLite hands ends_at back naive: compare in UTC, or every re-import would count as "updated".
+            changed = {n: v for n, v in fields.items() if (_as_utc(row.ends_at) if n == "ends_at" else getattr(row, n)) != v}
+            for name, value in changed.items():
                 setattr(row, name, value)
-            return "updated"
+            return "updated" if changed else "unchanged"
         integrations_repo.add_activity(
             db,
             ActivityLog(

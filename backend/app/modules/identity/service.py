@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
 from fastapi import HTTPException, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -1248,7 +1249,14 @@ class IdentityService:
                 is_active=True,
             )
             db.add(user)
-            db.flush()
+            try:
+                db.flush()
+            except IntegrityError:  # another IT reviewer created this email between the check above and now
+                db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="An account with this email already exists.",
+                )
             db.add(UserPrivacySetting(user_id=user.id))
 
             if role_enum == UserRole.MANAGER:

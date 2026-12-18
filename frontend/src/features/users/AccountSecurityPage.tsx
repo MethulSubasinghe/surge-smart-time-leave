@@ -257,6 +257,9 @@ export const AccountSecurityPage: React.FC = () => {
                     </div>
                     <button
                       type="button"
+                      role="switch"
+                      aria-checked={privacy[field]}
+                      aria-label={title}
                       disabled={savingPrivacy}
                       onClick={() => void handleTogglePrivacy(field, !privacy[field])}
                       className={`relative inline-flex h-6 w-11 shrink-0 rounded-full transition-colors cursor-pointer ${
