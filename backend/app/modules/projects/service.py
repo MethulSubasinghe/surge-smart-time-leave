@@ -372,6 +372,7 @@ class ProjectService:
                     "department_code": project.department_code,
                     "project_manager_id": pm.id,
                 },
+                db=db,
             )
         )
         return self._serialize(db, project)
@@ -486,6 +487,7 @@ class ProjectService:
                     "department_code": project.department_code,
                     "project_manager_id": project.project_manager_id,
                 },
+                db=db,
             )
         )
         return self._serialize(db, project)
@@ -553,6 +555,14 @@ class ProjectService:
         )
         db.commit()
         db.refresh(project)
+
+        event_bus.publish(
+            DomainEvent(
+                name="projects.pm_reassigned",
+                payload={"project_id": project.id, "old_pm_id": previous_pm_id, "new_pm_id": new_pm.id},
+                db=db,
+            )
+        )
         return self._serialize(db, project)
 
     # ---------- Cancel Pending Project Request (Sector Manager Only) ----------
@@ -1038,6 +1048,19 @@ class ProjectService:
         )
         db.commit()
         db.refresh(request)
+
+        event_bus.publish(
+            DomainEvent(
+                name="projects.access_requested",
+                payload={
+                    "access_request_id": request.id,
+                    "project_id": request.project_id,
+                    "target_user_id": request.target_user_id,
+                    "requested_by_user_id": request.requested_by_user_id,
+                },
+                db=db,
+            )
+        )
         return self._serialize_access_request(db, request)
 
     def list_project_access_requests(
@@ -1168,6 +1191,7 @@ class ProjectService:
                     "target_user_id": request.target_user_id,
                     "requested_by_user_id": request.requested_by_user_id,
                 },
+                db=db,
             )
         )
         return self._serialize_access_request(db, request)

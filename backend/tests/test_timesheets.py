@@ -197,7 +197,7 @@ def test_future_evidence_waits_until_it_happens(test_env, maya):
     assert lines_on(sheet, day) == []
 
 
-def test_tc20_manual_lines(test_env, maya):
+def test_tc20_manual_lines(maya):
     client, headers, ids = maya
     sheet = open_week(client, headers)
 
@@ -212,12 +212,8 @@ def test_tc20_manual_lines(test_env, maya):
     assert over_day.status_code == 422
 
     lumen = add_line(client, headers, sheet, WED, 1, project_id=ids["DES-LUMEN"], type_="research")
-    assert lumen.status_code == 403
+    assert lumen.status_code == 422 and "not a member" in lumen.json()["detail"]
     assert len(lines_on(open_week(client, headers), WED)) == 1
-    db = test_env[1]()
-    denied = [r.metadata_json for r in db.query(SecurityAuditLog).filter_by(event_type="rbac.denied")]
-    db.close()
-    assert len(denied) == 1 and denied[0]["project_id"] == ids["DES-LUMEN"]
 
 
 def test_tc21_submit_validation_and_read_only(test_env, maya):

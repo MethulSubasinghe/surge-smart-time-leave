@@ -40,6 +40,13 @@ class LineStatus(str, Enum):
     REMOVED = "removed"
 
 
+class ApprovalDecision(str, Enum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    RETURNED = "returned"
+    SUPERSEDED = "superseded"  # an earlier chain, ended by a return
+
+
 class Timesheet(Base):
     """One employee's Saturday-Friday week (sprint-1-flow-concept.md 6.0)."""
 
@@ -80,7 +87,13 @@ class TimesheetLine(Base):
 
 
 class GroupApproval(Base):
-    """One approval step per project group (None = Internal). Used from Phase 8."""
+    """
+    One step of a submission's approval chain (sprint-1-flow-concept.md 6.1).
+
+    project_id set: that project's group, approved by its PM. project_id None: the final step
+    (sector manager, or Leadership for a manager's own sheet); it also covers Internal hours and
+    any group the employee manages themselves, and opens only when no project step is pending.
+    """
 
     __tablename__ = "timesheets_group_approvals"
 
@@ -90,6 +103,6 @@ class GroupApproval(Base):
     )
     project_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     approver_user_id: Mapped[str] = mapped_column(String(36), index=True, nullable=False)
-    decision: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
+    decision: Mapped[str] = mapped_column(String(16), default=ApprovalDecision.PENDING.value, nullable=False)
     note: Mapped[str] = mapped_column(Text, default="", nullable=False)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -1,5 +1,7 @@
-import React from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import {
+  Bell,
+  ClipboardCheck,
   Clock,
   FolderKanban,
   KeyRound,
@@ -10,6 +12,8 @@ import {
   Users,
 } from "lucide-react";
 import { useAuth } from "../../features/auth/AuthContext";
+import { apiRequest } from "../api/client";
+import type { Notification } from "../types";
 import { SurgeLogo } from "./SurgeLogo";
 
 export type NavTab =
@@ -17,6 +21,7 @@ export type NavTab =
   | "users"
   | "projects"
   | "timesheet"
+  | "approvals"
   | "access_requests"
   | "audit_logs"
   | "account";
@@ -59,6 +64,13 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
       icon: <Clock className="w-4 h-4" />,
       // No capability for this yet: everyone but Leadership keeps a weekly timesheet.
       visible: user.role !== "leadership",
+    },
+    {
+      id: "approvals",
+      label: "Approvals",
+      icon: <ClipboardCheck className="w-4 h-4" />,
+      // Role-based like the timesheet tab: PMs, sector managers and Leadership approve.
+      visible: user.role !== "employee",
     },
     {
       id: "access_requests",
@@ -134,6 +146,12 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
 
           {/* Right: User Identity + Pill Logout CTA */}
           <div className="flex items-center gap-3">
+            <NotificationBell
+              onOpenLink={(link) => {
+                const target = navItems.find((item) => item.visible && item.id === link);
+                if (target) onSelectTab(target.id);
+              }}
+            />
             <div className="hidden sm:block text-right leading-tight">
               <div className="text-sm font-semibold text-[#171717]">{user.full_name}</div>
               <div className="text-[11px] text-neutral-500 font-medium">{roleDisplay}</div>
@@ -176,6 +194,107 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8">
         {children}
       </main>
+    </div>
+  );
+};
+
+const POLL_MS = 60_000;
+
+const NotificationBell: React.FC<{ onOpenLink: (link: string) => void }> = ({ onOpenLink }) => {
+  const [items, setItems] = useState<Notification[]>([]);
+  const [open, setOpen] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      setItems(await apiRequest<Notification[]>("/api/notifications"));
+    } catch {
+      // Background poll: a failed refresh keeps the last list; a 401 already logs out via the client.
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+    const timer = window.setInterval(() => void load(), POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [load]);
+
+  const unread = items.filter((n) => !n.read_at).length;
+
+  const toggle = () => {
+    if (!open) void load();
+    setOpen(!open);
+  };
+
+  const select = async (n: Notification) => {
+    setOpen(false);
+    if (!n.read_at) {
+      try {
+        await apiRequest<Notification>(`/api/notifications/${n.id}/read`, { method: "POST" });
+      } catch {
+        // Still navigate; the next poll shows it unread again.
+      }
+      void load();
+    }
+    onOpenLink(n.link);
+  };
+
+  return (
+    <div className="relative" onKeyDown={(e) => e.key === "Escape" && setOpen(false)}>
+      <button
+        type="button"
+        aria-label={`Notifications, ${unread} unread`}
+        aria-haspopup="true"
+        aria-expanded={open}
+        aria-controls="notification-panel"
+        onClick={toggle}
+        className="relative p-2 rounded-full text-neutral-500 hover:text-[#171717] hover:bg-neutral-100 cursor-pointer"
+      >
+        <Bell className="w-4 h-4" />
+        {unread > 0 && (
+          <span
+            aria-hidden="true"
+            className="absolute -top-0.5 -right-0.5 min-w-4 h-4 px-1 rounded-full bg-[#E91D27] text-white text-[10px] font-bold leading-4 text-center"
+          >
+            {unread > 9 ? "9+" : unread}
+          </span>
+        )}
+      </button>
+      {open && (
+        <div
+          id="notification-panel"
+          className="absolute right-0 mt-2 w-80 max-h-96 overflow-y-auto bg-white rounded-2xl border border-neutral-200 shadow-xl z-40"
+        >
+          <div className="px-4 py-3 border-b border-neutral-100 text-xs font-bold text-[#171717]">Notifications</div>
+          {items.length === 0 ? (
+            <div className="px-4 py-6 text-center text-xs text-neutral-500">No notifications.</div>
+          ) : (
+            <ul className="divide-y divide-neutral-100">
+              {items.map((n) => (
+                <li key={n.id}>
+                  <button
+                    type="button"
+                    onClick={() => void select(n)}
+                    className={`w-full text-left px-4 py-3 text-xs hover:bg-neutral-50 focus:bg-neutral-50 focus:outline-none cursor-pointer ${
+                      n.read_at ? "text-neutral-500" : "text-[#171717] font-semibold"
+                    }`}
+                  >
+                    <span className="flex items-start gap-2">
+                      {!n.read_at && <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-[#E91D27]" />}
+                      <span>
+                        {n.message}
+                        {!n.read_at && <span className="sr-only"> (unread)</span>}
+                        <span className="block mt-0.5 text-[11px] font-normal text-neutral-400">
+                          {new Date(n.created_at).toLocaleString()}
+                        </span>
+                      </span>
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
     </div>
   );
 };

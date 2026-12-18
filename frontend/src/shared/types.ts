@@ -355,3 +355,52 @@ export interface CalendarImportResult {
   skipped_no_end: number;
   skipped_invalid: number;
 }
+
+// ---------- Approvals (timesheets/schemas.py) ----------
+// Approver view: hours, notes and source labels only. No evidence ids or `detail`.
+
+export interface ApprovalLine {
+  day: string;
+  type: string;
+  hours: number;
+  source_label: string; // from activity | edited (was Xh) | manual
+  note: string;
+  flags: string[];
+}
+
+export interface ApprovalGroup {
+  project_id: string | null; // null = Internal
+  name: string;
+  lines: ApprovalLine[];
+}
+
+export interface Approval {
+  id: string;
+  timesheet_id: string;
+  stage: "project" | "final";
+  employee_name: string;
+  week_start: string;
+  status: TimesheetStatus;
+  submitted_at: string | null;
+  groups: ApprovalGroup[];
+}
+
+export interface ApprovalDecision {
+  id: string;
+  decision: string;
+  timesheet_id: string;
+  timesheet_status: TimesheetStatus;
+}
+
+// ---------- Notifications (notifications/schemas.py) ----------
+
+export interface Notification {
+  id: string;
+  event: string;
+  ref_type: string;
+  ref_id: string;
+  message: string;
+  link: string; // a tab name: projects | access_requests | timesheet | approvals
+  read_at: string | null;
+  created_at: string;
+}

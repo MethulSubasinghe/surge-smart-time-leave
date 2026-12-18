@@ -7,7 +7,15 @@ from app.core.database import get_db
 from app.modules.identity.models import User
 from app.modules.identity.router import get_current_user, get_request_context
 from app.modules.identity.service import RequestContext
-from app.modules.timesheets.schemas import LineUpdateRequest, ManualLineRequest, SubmitRequest, TimesheetOut
+from app.modules.timesheets.schemas import (
+    ApprovalDecisionOut,
+    ApprovalOut,
+    LineUpdateRequest,
+    ManualLineRequest,
+    ReturnRequest,
+    SubmitRequest,
+    TimesheetOut,
+)
 from app.modules.timesheets.service import timesheet_service
 
 router = APIRouter(tags=["Timesheets"])
@@ -53,3 +61,29 @@ def submit_timesheet(
     ctx: RequestContext = Depends(get_request_context),
 ):
     return timesheet_service.submit(db, actor.id, timesheet_id, payload, ctx)
+
+
+@router.get("/api/timesheets/approvals", response_model=list[ApprovalOut])
+def list_my_approvals(actor: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return timesheet_service.list_approvals(db, actor.id)
+
+
+@router.post("/api/timesheets/approvals/{approval_id}/approve", response_model=ApprovalDecisionOut)
+def approve_step(
+    approval_id: str,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return timesheet_service.approve(db, actor.id, approval_id, ctx)
+
+
+@router.post("/api/timesheets/approvals/{approval_id}/return", response_model=ApprovalDecisionOut)
+def return_timesheet(
+    approval_id: str,
+    payload: ReturnRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return timesheet_service.return_sheet(db, actor.id, approval_id, payload, ctx)

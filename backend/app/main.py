@@ -9,6 +9,8 @@ from app.modules.identity import models as _identity_models  # noqa: F401
 from app.modules.identity.router import router as identity_router
 from app.modules.integrations import models as _integrations_models  # noqa: F401
 from app.modules.integrations.router import router as integrations_router
+from app.modules.notifications import models as _notifications_models  # noqa: F401
+from app.modules.notifications.router import router as notifications_router
 from app.modules.projects import models as _projects_models  # noqa: F401
 from app.modules.projects.router import router as projects_router
 from app.modules.timesheets import models as _timesheets_models  # noqa: F401
@@ -61,7 +63,7 @@ def create_app() -> FastAPI:
         return {
             "status": "ok",
             "architecture": "modular_monolith",
-            "modules_loaded": ["identity", "projects", "integrations", "timesheets"],
+            "modules_loaded": ["identity", "projects", "integrations", "timesheets", "notifications"],
             "environment": settings.environment,
         }
 
@@ -70,6 +72,7 @@ def create_app() -> FastAPI:
     app.include_router(projects_router)
     app.include_router(integrations_router)
     app.include_router(timesheets_router)
+    app.include_router(notifications_router)
 
     return app
 

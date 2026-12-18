@@ -26,6 +26,10 @@ class SubmitRequest(BaseModel):
     acknowledge_under_cap: bool = False
 
 
+class ReturnRequest(BaseModel):
+    reason: str = Field(..., min_length=1, max_length=400)
+
+
 # Hours go out as float: every value is a whole quarter, exact in binary.
 class LineOut(BaseModel):
     id: str
@@ -63,3 +67,38 @@ class TimesheetOut(BaseModel):
     return_reason: str
     days: list[DayOut]
     groups: list[GroupOut]
+
+
+# Approver view (TC-24): hours, notes and source labels only. Never evidence ids or `detail`
+# (commit messages, issue or meeting titles): those stay private to the employee.
+class ApprovalLineOut(BaseModel):
+    day: date
+    type: str
+    hours: float
+    source_label: str  # from activity | edited (was Xh) | manual
+    note: str
+    flags: list[str]
+
+
+class ApprovalGroupOut(BaseModel):
+    project_id: str | None  # None = Internal
+    name: str
+    lines: list[ApprovalLineOut]
+
+
+class ApprovalOut(BaseModel):
+    id: str
+    timesheet_id: str
+    stage: Literal["project", "final"]
+    employee_name: str
+    week_start: date
+    status: TimesheetStatus
+    submitted_at: datetime | None
+    groups: list[ApprovalGroupOut]
+
+
+class ApprovalDecisionOut(BaseModel):
+    id: str
+    decision: str
+    timesheet_id: str
+    timesheet_status: TimesheetStatus

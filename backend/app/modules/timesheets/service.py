@@ -6,11 +6,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.dates import BUSINESS_TZ, business_today
+from app.core.events import DomainEvent, event_bus
 from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
 from app.modules.integrations.contracts import EvidenceDTO, integrations_contract
 from app.modules.projects.contracts import projects_contract
 from app.modules.timesheets.models import (
+    ApprovalDecision,
+    GroupApproval,
     LineSource,
     LineStatus,
     Timesheet,
@@ -19,11 +22,16 @@ from app.modules.timesheets.models import (
 )
 from app.modules.timesheets.repository import timesheet_repo
 from app.modules.timesheets.schemas import (
+    ApprovalDecisionOut,
+    ApprovalGroupOut,
+    ApprovalLineOut,
+    ApprovalOut,
     DayOut,
     GroupOut,
     LineOut,
     LineUpdateRequest,
     ManualLineRequest,
+    ReturnRequest,
     SubmitRequest,
     TimesheetOut,
 )
@@ -91,6 +99,42 @@ def _line_out(ln: TimesheetLine) -> LineOut:
         evidence_ids=list(ln.evidence_ids or []),
         flags=list(ln.flags or []),
     )
+
+
+def _grouped(db: Session, lines: list[TimesheetLine]) -> list[tuple[str | None, str, list[TimesheetLine]]]:
+    """(project_id, name, lines) per project by name, then Internal last."""
+    by_project: dict[str | None, list[TimesheetLine]] = {}
+    for ln in lines:
+        by_project.setdefault(ln.project_id, []).append(ln)
+    groups = []
+    for project_id, group_lines in by_project.items():
+        if project_id is not None:
+            project = projects_contract.get_project_summary(db, project_id)
+            groups.append((project_id, project.name if project else "Unknown project", group_lines))
+    groups.sort(key=lambda g: g[1])
+    groups.append((None, "Internal", by_project.get(None, [])))
+    return groups
+
+
+def _source_label(ln: TimesheetLine) -> str:
+    if ln.source == LineSource.MANUAL.value:
+        return "manual"
+    if ln.status == LineStatus.EDITED.value:
+        return f"edited (was {float(ln.was_hours):g}h)"
+    return "from activity"
+
+
+def _pm_pending(rows: list[GroupApproval]) -> bool:
+    return any(r.project_id is not None and r.decision == ApprovalDecision.PENDING.value for r in rows)
+
+
+def _publish(db: Session, name: str, sheet: Timesheet, **payload) -> None:
+    event_bus.publish(DomainEvent(
+        name=name,
+        payload={"timesheet_id": sheet.id, "user_id": sheet.user_id,
+                 "week_start": sheet.week_start.isoformat(), **payload},
+        db=db,
+    ))
 
 
 class TimesheetService:
@@ -235,17 +279,8 @@ class TimesheetService:
             days.append(DayOut(day=day, cap_hours=float(cap), total_hours=float(total),
                                unassigned_hours=float(max(cap - total, Decimal(0)))))
 
-        by_project: dict[str | None, list[LineOut]] = {}
-        for ln in lines:
-            by_project.setdefault(ln.project_id, []).append(_line_out(ln))
-        groups = []
-        for project_id, group_lines in by_project.items():
-            if project_id is not None:
-                project = projects_contract.get_project_summary(db, project_id)
-                groups.append(GroupOut(project_id=project_id, name=project.name if project else "Unknown project",
-                                       lines=group_lines))
-        groups.sort(key=lambda g: g.name)
-        groups.append(GroupOut(project_id=None, name="Internal", lines=by_project.get(None, [])))
+        groups = [GroupOut(project_id=p, name=name, lines=[_line_out(ln) for ln in group_lines])
+                  for p, name, group_lines in _grouped(db, lines)]
 
         return TimesheetOut(
             id=sheet.id,
@@ -274,13 +309,7 @@ class TimesheetService:
         if payload.project_id and not projects_contract.is_member(
             db, user_id=actor.id, project_id=payload.project_id, on_date=payload.day
         ):
-            self._deny(
-                db,
-                actor,
-                ctx,
-                f"You were not a member of that project on {payload.day.isoformat()}.",
-                metadata={"timesheet_id": sheet.id, "project_id": payload.project_id},
-            )
+            raise _unprocessable(f"You were not a member of that project on {payload.day.isoformat()}.")
         line = TimesheetLine(
             timesheet_id=sheet.id,
             day=payload.day,
@@ -363,13 +392,157 @@ class TimesheetService:
                 "days": [{"day": d.isoformat(), "flags": sorted(f)} for d, f in sorted(problems.items())],
             })
 
-        sheet.status, sheet.submitted_at = TimesheetStatus.SUBMITTED.value, _utcnow()
+        final_approver_id = self._final_approver_id(db, actor)
+        if final_approver_id is None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail="No one can approve this timesheet: you have no manager on record.")
+        steps = []
+        project_ids = {ln.project_id for ln in lines
+                       if ln.project_id and ln.status != LineStatus.REMOVED.value and ln.hours > 0}
+        for project_id in sorted(project_ids):
+            project = projects_contract.get_project_summary(db, project_id)
+            if project and project.project_manager_id != actor.id:  # a PM's own group goes to the final step
+                steps.append(GroupApproval(timesheet_id=sheet.id, project_id=project_id,
+                                           approver_user_id=project.project_manager_id))
+        final = GroupApproval(timesheet_id=sheet.id, project_id=None, approver_user_id=final_approver_id)
+        for step in (*steps, final):
+            timesheet_repo.add(db, step)
+
+        sheet.status, sheet.submitted_at, sheet.return_reason = TimesheetStatus.SUBMITTED.value, _utcnow(), ""
         self._audit(db, actor, ctx, "timesheet.submitted", {
             "timesheet_id": sheet.id, "week_start": sheet.week_start.isoformat(),
             "acknowledge_under_cap": payload.acknowledge_under_cap,
         })
         db.commit()
+        awaiting: dict[str, str] = {}  # one notification per approver who can act now
+        for step in steps or [final]:
+            awaiting.setdefault(step.approver_user_id, step.id)
+        _publish(db, "timesheets.submitted", sheet, approvals=awaiting)
         return self._serialize(db, actor, sheet)
+
+    def _final_approver_id(self, db: Session, employee: UserSummaryDTO) -> str | None:
+        """The department manager (sector manager for sector staff); managers have none, so Leadership."""
+        if employee.manager_id:
+            return employee.manager_id
+        leaders = identity_contract.list_department_employees(db, "leadership")
+        return next((u.id for u in leaders if u.id != employee.id), None)
+
+    # ---------- Approvals (US10) ----------
+
+    def list_approvals(self, db: Session, actor_user_id: str) -> list[ApprovalOut]:
+        actor = self._get_actor_summary(db, actor_user_id)
+        items = []
+        for step in timesheet_repo.list_pending_for_approver(db, approver_user_id=actor.id):
+            if step.project_id is None and _pm_pending(timesheet_repo.list_approvals(db, timesheet_id=step.timesheet_id)):
+                continue  # the sector manager sees the sheet once every PM has approved
+            items.append(self._approval_out(db, step))
+        return sorted(items, key=lambda i: (i.week_start, i.employee_name))
+
+    def _approval_out(self, db: Session, step: GroupApproval) -> ApprovalOut:
+        sheet = timesheet_repo.get(db, step.timesheet_id)
+        employee = identity_contract.get_user_summary(db, sheet.user_id)
+        lines = [ln for ln in timesheet_repo.list_lines(db, timesheet_id=sheet.id)
+                 if ln.status != LineStatus.REMOVED.value
+                 and (step.project_id is None or ln.project_id == step.project_id)]
+        groups = [
+            ApprovalGroupOut(project_id=p, name=name, lines=[
+                ApprovalLineOut(day=ln.day, type=ln.type, hours=float(ln.hours), source_label=_source_label(ln),
+                                note=ln.note, flags=list(ln.flags or []))
+                for ln in group_lines
+            ])
+            for p, name, group_lines in _grouped(db, lines) if group_lines
+        ]
+        return ApprovalOut(
+            id=step.id,
+            timesheet_id=sheet.id,
+            stage="final" if step.project_id is None else "project",
+            employee_name=employee.full_name if employee else "Unknown employee",
+            week_start=sheet.week_start,
+            status=TimesheetStatus(sheet.status),
+            submitted_at=sheet.submitted_at,
+            groups=groups,
+        )
+
+    def _actionable_step(
+        self, db: Session, actor: UserSummaryDTO, approval_id: str, ctx: RequestContext
+    ) -> tuple[GroupApproval, list[GroupApproval], Timesheet]:
+        step = timesheet_repo.get_approval(db, approval_id)
+        if step is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval not found.")
+        # Lock the sheet first so two decisions on it run one after the other; the steps are re-read under the lock.
+        sheet = timesheet_repo.get(db, step.timesheet_id, for_update=True)
+        steps = timesheet_repo.list_approvals(db, timesheet_id=step.timesheet_id)
+        if step.approver_user_id != actor.id:
+            self._deny(db, actor, ctx, "Only the assigned approver may decide this step.",
+                       metadata={"approval_id": approval_id, "timesheet_id": step.timesheet_id})
+        if step.decision != ApprovalDecision.PENDING.value:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail=f"This approval step is already {step.decision}.")
+        if step.project_id is None and _pm_pending(steps):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail="Every project manager must approve before the final approval.")
+        return step, steps, sheet
+
+    def _decision_out(self, step: GroupApproval, sheet: Timesheet) -> ApprovalDecisionOut:
+        return ApprovalDecisionOut(id=step.id, decision=step.decision, timesheet_id=sheet.id,
+                                   timesheet_status=TimesheetStatus(sheet.status))
+
+    def approve(self, db: Session, actor_user_id: str, approval_id: str, ctx: RequestContext) -> ApprovalDecisionOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        step, steps, sheet = self._actionable_step(db, actor, approval_id, ctx)
+        step.decision, step.decided_at = ApprovalDecision.APPROVED.value, _utcnow()
+        meta = {"timesheet_id": sheet.id, "approval_id": step.id, "project_id": step.project_id}
+
+        if step.project_id is None:
+            sheet.status = TimesheetStatus.APPROVED.value  # locked: no longer editable
+            self._audit(db, actor, ctx, "timesheet.approved", meta)
+            db.commit()
+            _publish(db, "timesheets.approved", sheet, approval_id=step.id)
+            return self._decision_out(step, sheet)
+
+        self._audit(db, actor, ctx, "timesheet.group_approved", meta)
+        all_pms_done = not _pm_pending(steps)
+        if all_pms_done:
+            sheet.status = TimesheetStatus.PM_APPROVED.value
+        db.commit()
+        if all_pms_done:
+            final = next(s for s in steps if s.project_id is None and s.decision == ApprovalDecision.PENDING.value)
+            _publish(db, "timesheets.pm_approved", sheet, approvals={final.approver_user_id: final.id})
+        return self._decision_out(step, sheet)
+
+    def return_sheet(
+        self, db: Session, actor_user_id: str, approval_id: str, payload: ReturnRequest, ctx: RequestContext
+    ) -> ApprovalDecisionOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        step, steps, sheet = self._actionable_step(db, actor, approval_id, ctx)
+        reason = payload.reason.strip()
+        if not reason:
+            raise _unprocessable("A reason is required to return a timesheet.")
+
+        now = _utcnow()
+        for other in steps:  # resubmission starts a fresh chain
+            if other.decision in (ApprovalDecision.PENDING.value, ApprovalDecision.APPROVED.value):
+                other.decision = ApprovalDecision.SUPERSEDED.value
+        step.decision, step.note, step.decided_at = ApprovalDecision.RETURNED.value, reason, now
+        sheet.status, sheet.return_reason = TimesheetStatus.RETURNED.value, reason
+        self._audit(db, actor, ctx, "timesheet.returned", {
+            "timesheet_id": sheet.id, "approval_id": step.id, "project_id": step.project_id, "reason": reason,
+        })
+        db.commit()
+        _publish(db, "timesheets.returned", sheet, approval_id=step.id, reason=reason)
+        return self._decision_out(step, sheet)
 
 
 timesheet_service = TimesheetService()
+
+
+def _on_pm_reassigned(e: DomainEvent) -> None:
+    """projects.pm_reassigned: the new PM takes over the project's undecided steps."""
+    for step in timesheet_repo.list_pending_for_approver(e.db, approver_user_id=e.payload["old_pm_id"]):
+        if step.project_id == e.payload["project_id"]:
+            step.approver_user_id = e.payload["new_pm_id"]
+    e.db.commit()
+
+
+# Module import runs once per process, so this never doubles up (never subscribe in create_app()).
+event_bus.subscribe("projects.pm_reassigned", _on_pm_reassigned)
