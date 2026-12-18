@@ -217,7 +217,7 @@ def _jira_events(p: dict) -> list[_Event]:
     if item is None or not isinstance(issue_key, str) or not isinstance(account_id, str) or type(ts) is not int:
         return []
     # timestamp: epoch MILLISECONDS. Atlassian's webhook docs show "timestamp": 1606480436302
-    # (13 digits = 2020-11-27T12:33:56Z). Confirm with the first real delivery.
+    # (13 digits = 2020-11-27T12:33:56Z). Confirmed by a live Jira Cloud delivery on 2026-12-18.
     try:
         when = datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
     except (OverflowError, OSError, ValueError):
