@@ -639,3 +639,161 @@ def test_it_provisions_google_email_and_org_jira_github_on_onboarding_and_existi
     assert it_link.json()["user"]["jira_site_linked"] is True
     assert it_link.json()["user"]["github_org_linked"] is True
     assert it_link.json()["user"]["github_username"] == "alex-rivera"
+
+
+def test_hr_initiated_termination_removes_jira_site_and_github_org_access(test_env, monkeypatch):
+    import httpx
+    from app.modules.integrations.service import integrations_service
+
+    client, SessionFactory = test_env
+    hr = _login(client, "hr.manager@surge.global")
+    it = _login(client, IT_MANAGER_EMAIL)
+    hr_hdrs = _auth_header(hr["access_token"])
+    it_hdrs = _auth_header(it["access_token"])
+
+    # IT connects company Jira Cloud + GitHub Org
+    assert (
+        client.put(
+            "/api/integrations/org/jira",
+            headers=it_hdrs,
+            json={
+                "base_url": "https://surgeglobal.atlassian.net",
+                "account_email": "it-admin@surge.global",
+                "api_token": "jira-test-token-9999",
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        client.put(
+            "/api/integrations/org/github",
+            headers=it_hdrs,
+            json={
+                "organization_name": "Surge-Global-PPPM",
+                "api_token": "ghp-test-token-9999",
+            },
+        ).status_code
+        == 200
+    )
+
+    # Mark target user as linked to Jira site and GitHub org
+    daniel = _login(client, "daniel.okafor@surge.global")["user"]
+    db = SessionFactory()
+    try:
+        row = db.query(User).filter(User.id == daniel["id"]).first()
+        assert row is not None
+        row.jira_site_linked = True
+        row.jira_account_id = "jira-acc-daniel-01"
+        row.github_org_linked = True
+        row.github_username = "daniel-okafor"
+        db.commit()
+    finally:
+        db.close()
+
+    # IT STILL cannot initiate termination without HR
+    assert (
+        client.post(
+            "/api/account-requests/lifecycle",
+            headers=it_hdrs,
+            json={
+                "target_user_id": daniel["id"],
+                "request_type": "deactivation",
+                "reason": "IT trying to initiate termination",
+            },
+        ).status_code
+        == 403
+    )
+
+    # HR initiates termination request
+    term_req = client.post(
+        "/api/account-requests/lifecycle",
+        headers=hr_hdrs,
+        json={
+            "target_user_id": daniel["id"],
+            "request_type": "deactivation",
+            "reason": "Employee resigned — final day completed",
+        },
+    )
+    assert term_req.status_code == 201, term_req.text
+    req_data = term_req.json()
+    assert req_data["payload_json"]["github_username"] == "daniel-okafor"
+    assert req_data["payload_json"]["jira_site_linked"] is True
+    assert req_data["payload_json"]["github_org_linked"] is True
+
+    # Intercept outbound Jira & GitHub API calls during IT approval
+    called: list[tuple[str, str]] = []
+
+    class FakeResponse:
+        def __init__(self, status_code: int, body=None):
+            self.status_code = status_code
+            self._body = body if body is not None else {}
+
+        def json(self):
+            return self._body
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, params=None, headers=None):
+            called.append(("GET", url))
+            if url.endswith("/orgs/Surge-Global-PPPM/invitations"):
+                return FakeResponse(200, [{"id": 77, "email": "daniel.okafor@surge.global"}])
+            return FakeResponse(200, [])
+
+        def delete(self, url, params=None, headers=None):
+            called.append(("DELETE", url))
+            if url.endswith("/rest/api/3/user") and (params or {}).get("accountId") == "jira-acc-daniel-01":
+                return FakeResponse(204)
+            if url.endswith("/orgs/Surge-Global-PPPM/invitations/77"):
+                return FakeResponse(204)
+            if url.endswith("/orgs/Surge-Global-PPPM/memberships/daniel-okafor"):
+                return FakeResponse(204)
+            return FakeResponse(404)
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+
+    # IT approves HR termination with Jira + GitHub org removal enabled
+    approve = client.post(
+        f"/api/account-requests/{req_data['id']}/review",
+        headers=it_hdrs,
+        json={
+            "decision": "approve",
+            "unlink_jira_site": True,
+            "unlink_github_org": True,
+            "review_note": "Deactivated SSO and removed Jira + GitHub org access",
+        },
+    )
+    assert approve.status_code == 200, approve.text
+    body = approve.json()
+    assert body["status"] == "approved"
+    deprov = body["payload_json"]["deprovisioning"]
+    assert deprov["jira_unlinked"] is True
+    assert deprov["jira_status"] == "removed_live"
+    assert deprov["github_unlinked"] is True
+    assert deprov["github_status"] == "removed_live"
+
+    assert ("DELETE", "https://surgeglobal.atlassian.net/rest/api/3/user") in called
+    assert ("DELETE", "https://api.github.com/orgs/Surge-Global-PPPM/invitations/77") in called
+    assert ("DELETE", "https://api.github.com/orgs/Surge-Global-PPPM/memberships/daniel-okafor") in called
+
+    # Verify user flags are cleared and account is deactivated
+    db = SessionFactory()
+    try:
+        updated = db.query(User).filter(User.id == daniel["id"]).first()
+        assert updated is not None
+        assert updated.is_active is False
+        assert updated.jira_site_linked is False
+        assert updated.jira_account_id == ""
+        assert updated.github_org_linked is False
+    finally:
+        db.close()
+
+    # Keep flake8/pyflakes happy if integrations_service unused
+    assert integrations_service is not None

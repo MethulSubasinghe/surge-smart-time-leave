@@ -78,6 +78,13 @@ class ProjectRepository:
         )
         return list(db.scalars(stmt).all())
 
+    def list_user_active_memberships(self, db: Session, user_id: str) -> list[ProjectMember]:
+        stmt = select(ProjectMember).where(
+            ProjectMember.user_id == user_id,
+            ProjectMember.is_active.is_(True),
+        )
+        return list(db.scalars(stmt).all())
+
     # ---------- Resource Access Requests ----------
 
     def get_resource_request(self, db: Session, request_id: str) -> ProjectResourceAccessRequest | None:

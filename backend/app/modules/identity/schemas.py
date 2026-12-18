@@ -226,6 +226,8 @@ class AccountRequestReview(BaseModel):
     provisioned_email: EmailStr | None = None
     link_jira_site: bool = True
     link_github_org: bool = True
+    unlink_jira_site: bool = True
+    unlink_github_org: bool = True
     github_username: str = Field(default="", max_length=120)
     initial_password: str | None = Field(default=None, max_length=128)
     review_note: str = Field(default="", max_length=255)

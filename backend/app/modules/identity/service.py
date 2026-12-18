@@ -83,10 +83,22 @@ class IdentityService:
 
     def __init__(self) -> None:
         self._org_worktool_provisioner: Callable[..., Any] | None = None
+        self._org_worktool_deprovisioner: Callable[..., Any] | None = None
+        self._user_deactivated_cleanup: Callable[[Session, str, str], int] | None = None
 
     def register_org_worktool_provisioner(self, provisioner: Callable[..., Any]) -> None:
         """Registered by main.py from modules/integrations to keep strict module boundaries."""
         self._org_worktool_provisioner = provisioner
+
+    def register_org_worktool_deprovisioner(self, deprovisioner: Callable[..., Any]) -> None:
+        """Registered by main.py from modules/integrations to keep strict module boundaries."""
+        self._org_worktool_deprovisioner = deprovisioner
+
+    def register_user_deactivated_cleanup(
+        self, cleanup_fn: Callable[[Session, str, str], int]
+    ) -> None:
+        """Registered by main.py from modules/projects to revoke project grants on termination."""
+        self._user_deactivated_cleanup = cleanup_fn
 
     def _run_org_worktool_provisioning(
         self,
@@ -126,6 +138,42 @@ class IdentityService:
             "github_username": github_username.strip().lstrip("@"),
             "github_status": "manual_verified" if link_github_org else "skipped",
             "github_detail": "Marked linked to GitHub org." if link_github_org else "Skipped.",
+        }
+
+    def _run_org_worktool_deprovisioning(
+        self,
+        db: Session,
+        *,
+        email: str,
+        jira_account_id: str,
+        github_username: str,
+        unlink_jira_site: bool,
+        unlink_github_org: bool,
+    ) -> dict[str, Any]:
+        if self._org_worktool_deprovisioner is not None:
+            outcome = self._org_worktool_deprovisioner(
+                db,
+                email=email,
+                jira_account_id=jira_account_id,
+                github_username=github_username,
+                unlink_jira_site=unlink_jira_site,
+                unlink_github_org=unlink_github_org,
+            )
+            return {
+                "jira_unlinked": bool(outcome.jira_unlinked),
+                "jira_status": str(outcome.jira_status),
+                "jira_detail": str(outcome.jira_detail),
+                "github_unlinked": bool(outcome.github_unlinked),
+                "github_status": str(outcome.github_status),
+                "github_detail": str(outcome.github_detail),
+            }
+        return {
+            "jira_unlinked": bool(unlink_jira_site),
+            "jira_status": "manual_verified" if unlink_jira_site else "skipped",
+            "jira_detail": "Marked unlinked from Jira site." if unlink_jira_site else "Skipped.",
+            "github_unlinked": bool(unlink_github_org),
+            "github_status": "manual_verified" if unlink_github_org else "skipped",
+            "github_detail": "Marked unlinked from GitHub org." if unlink_github_org else "Skipped.",
         }
 
     # ---------- Role & Department Capability Helpers ----------
@@ -1294,6 +1342,9 @@ class IdentityService:
                 "department_code": target.department.code,
                 "department_name": target.department.name,
                 "role": target.role,
+                "jira_site_linked": bool(target.jira_site_linked),
+                "github_org_linked": bool(target.github_org_linked),
+                "github_username": target.github_username or "",
             },
             reason=payload.reason.strip(),
         )
@@ -1523,22 +1574,59 @@ class IdentityService:
                     detail="An IT reviewer cannot approve deactivation of their own active account.",
                 )
 
+            effective_gh = payload.github_username.strip().lstrip("@") or (target.github_username or "")
+            deprov_res = self._run_org_worktool_deprovisioning(
+                db,
+                email=target.email,
+                jira_account_id=target.jira_account_id or "",
+                github_username=effective_gh,
+                unlink_jira_site=payload.unlink_jira_site,
+                unlink_github_org=payload.unlink_github_org,
+            )
+
             target.is_active = False
+            if payload.unlink_jira_site:
+                target.jira_site_linked = False
+                target.jira_account_id = ""
+            if payload.unlink_github_org:
+                target.github_org_linked = False
+
             revoked_sessions = identity_repo.revoke_all_user_tokens(db, target.id)
+            revoked_project_grants = 0
+            if self._user_deactivated_cleanup is not None:
+                revoked_project_grants = int(
+                    self._user_deactivated_cleanup(db, target.id, actor.id) or 0
+                )
+
             if target.role == UserRole.MANAGER.value:
                 db.flush()
                 self._sync_department_employee_managers(db, target.department_id)
 
+            data = dict(req.payload_json or {})
+            data["deprovisioning"] = {
+                "jira_unlinked": deprov_res["jira_unlinked"],
+                "jira_status": deprov_res["jira_status"],
+                "jira_detail": deprov_res["jira_detail"],
+                "github_unlinked": deprov_res["github_unlinked"],
+                "github_username": effective_gh,
+                "github_status": deprov_res["github_status"],
+                "github_detail": deprov_res["github_detail"],
+                "revoked_project_grants": revoked_project_grants,
+            }
+            req.payload_json = data
             req.status = AccountRequestStatus.APPROVED.value
             req.reviewed_by_user_id = actor.id
-            req.review_note = review_note or "Approved and deactivated by IT"
+            req.review_note = review_note or "Approved, deactivated, and removed org worktool access by IT"
             req.reviewed_at = now
 
             identity_repo.add_audit_log(
                 db,
                 event_type="user.deactivated",
                 status="success",
-                detail=f"IT approved HR deactivation request for {target.email}: {req.reason}",
+                detail=(
+                    f"IT approved HR deactivation request for {target.email}: {req.reason} "
+                    f"[Jira site: {deprov_res['jira_status']}, GitHub org: {deprov_res['github_status']}]"
+                ),
                 actor_user_id=actor.id,
                 actor_email=actor.email,
                 target_user_id=target.id,
@@ -1549,6 +1637,11 @@ class IdentityService:
                     "requested_by_hr": req.requested_by.email,
                     "reason": req.reason,
                     "revoked_sessions": revoked_sessions,
+                    "revoked_project_grants": revoked_project_grants,
+                    "jira_unlinked": deprov_res["jira_unlinked"],
+                    "jira_status": deprov_res["jira_status"],
+                    "github_unlinked": deprov_res["github_unlinked"],
+                    "github_status": deprov_res["github_status"],
                 },
             )
             db.commit()

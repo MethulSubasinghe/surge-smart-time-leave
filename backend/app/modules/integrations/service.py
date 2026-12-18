@@ -84,6 +84,16 @@ class OrgWorktoolProvisioningResult:
 
 
 @dataclass(frozen=True)
+class OrgWorktoolDeprovisioningResult:
+    jira_unlinked: bool
+    jira_status: str  # removed_live | groups_removed_live | not_found | manual_verified | skipped
+    jira_detail: str
+    github_unlinked: bool
+    github_status: str  # removed_live | invite_cancelled_live | not_found | manual_verified | skipped
+    github_detail: str
+
+
+@dataclass(frozen=True)
 class JiraProjectDTO:
     jira_project_id: str
     key: str
@@ -972,6 +982,243 @@ class IntegrationsService:
             jira_detail=jira_detail,
             github_linked=github_linked,
             github_username=gh_handle,
+            github_status=github_status,
+            github_detail=github_detail,
+        )
+
+    # ---------- Org-Level Termination Deprovisioning (Jira Site + GitHub Org) ----------
+
+    def deprovision_org_memberships(
+        self,
+        db: Session,
+        *,
+        email: str,
+        jira_account_id: str = "",
+        github_username: str = "",
+        unlink_jira_site: bool = True,
+        unlink_github_org: bool = True,
+    ) -> OrgWorktoolDeprovisioningResult:
+        """
+        Removes a terminated employee from Surge's company-wide Jira site and
+        GitHub organization (and cancels any pending GitHub org invitation).
+        """
+        normalized_email = email.strip().lower()
+        gh_handle = github_username.strip().lstrip("@")
+        target_jira_id = jira_account_id.strip()
+
+        jira_unlinked = False
+        jira_status = "skipped"
+        jira_detail = "Jira site removal not selected."
+
+        if unlink_jira_site:
+            jira_row = integrations_repo.get_by_provider(db, WorktoolProvider.JIRA.value)
+            if (
+                jira_row is None
+                or jira_row.status != ConnectionStatus.CONNECTED.value
+                or not jira_row.secret_encrypted
+                or not jira_row.base_url
+                or not jira_row.account_email
+            ):
+                jira_unlinked = True
+                jira_status = "manual_verified"
+                jira_detail = "Jira site not live-connected; marked unlinked for IT manual removal."
+            else:
+                secret = decrypt_secret(jira_row.secret_encrypted)
+                basic = base64.b64encode(
+                    f"{jira_row.account_email}:{secret}".encode("utf-8")
+                ).decode("ascii")
+                headers = {
+                    "Authorization": f"Basic {basic}",
+                    "Accept": "application/json",
+                }
+                base_url = jira_row.base_url.rstrip("/")
+                try:
+                    with httpx.Client(timeout=10.0) as client:
+                        if not target_jira_id:
+                            search_resp = client.get(
+                                f"{base_url}/rest/api/3/user/search",
+                                params={"query": normalized_email},
+                                headers=headers,
+                            )
+                            matches = search_resp.json() if search_resp.status_code == 200 else []
+                            if isinstance(matches, list) and matches:
+                                exact = next(
+                                    (
+                                        m
+                                        for m in matches
+                                        if str(m.get("emailAddress") or "").strip().lower()
+                                        == normalized_email
+                                    ),
+                                    matches[0],
+                                )
+                                target_jira_id = str(exact.get("accountId") or "").strip()
+
+                        if not target_jira_id:
+                            jira_unlinked = True
+                            jira_status = "not_found"
+                            jira_detail = f"No active account found on Jira site ({base_url})."
+                        else:
+                            del_resp = client.delete(
+                                f"{base_url}/rest/api/3/user",
+                                params={"accountId": target_jira_id},
+                                headers=headers,
+                            )
+                            if del_resp.status_code in (200, 204):
+                                jira_unlinked = True
+                                jira_status = "removed_live"
+                                jira_detail = f"Removed from Jira site ({base_url})."
+                            elif del_resp.status_code == 404:
+                                jira_unlinked = True
+                                jira_status = "not_found"
+                                jira_detail = f"User already absent from Jira site ({base_url})."
+                            else:
+                                # Fallback on Atlassian Cloud: strip Jira product access groups
+                                removed_groups: list[str] = []
+                                grp_resp = client.get(
+                                    f"{base_url}/rest/api/3/user/groups",
+                                    params={"accountId": target_jira_id},
+                                    headers=headers,
+                                )
+                                if grp_resp.status_code == 200 and isinstance(grp_resp.json(), list):
+                                    for grp in grp_resp.json():
+                                        grp_name = str(grp.get("name") or "").strip()
+                                        grp_id = str(grp.get("groupId") or "").strip()
+                                        if not grp_name:
+                                            continue
+                                        lower_name = grp_name.lower()
+                                        if "jira" in lower_name or "site-access" in lower_name:
+                                            rm_params = (
+                                                {"groupId": grp_id, "accountId": target_jira_id}
+                                                if grp_id
+                                                else {"groupname": grp_name, "accountId": target_jira_id}
+                                            )
+                                            rm_resp = client.delete(
+                                                f"{base_url}/rest/api/3/group/user",
+                                                params=rm_params,
+                                                headers=headers,
+                                            )
+                                            if rm_resp.status_code in (200, 204):
+                                                removed_groups.append(grp_name)
+
+                                jira_unlinked = True
+                                if removed_groups:
+                                    jira_status = "groups_removed_live"
+                                    jira_detail = (
+                                        f"Removed Jira access groups ({', '.join(removed_groups)}) on {base_url}."
+                                    )
+                                else:
+                                    jira_status = "manual_verified"
+                                    jira_detail = (
+                                        f"Jira site returned HTTP {del_resp.status_code}; "
+                                        "complete removal in Atlassian Admin."
+                                    )
+                except httpx.HTTPError as exc:
+                    jira_unlinked = True
+                    jira_status = "manual_verified"
+                    jira_detail = f"Jira site unreachable ({exc.__class__.__name__}); recorded for manual removal."
+
+        github_unlinked = False
+        github_status = "skipped"
+        github_detail = "GitHub org removal not selected."
+
+        if unlink_github_org:
+            gh_row = integrations_repo.get_by_provider(db, WorktoolProvider.GITHUB.value)
+            if (
+                gh_row is None
+                or gh_row.status != ConnectionStatus.CONNECTED.value
+                or not gh_row.secret_encrypted
+                or not gh_row.organization_name
+            ):
+                github_unlinked = True
+                github_status = "manual_verified"
+                github_detail = "GitHub org not live-connected; marked unlinked for IT manual removal."
+            else:
+                secret = decrypt_secret(gh_row.secret_encrypted)
+                org_name = gh_row.organization_name.strip()
+                headers = {
+                    "Authorization": f"Bearer {secret}",
+                    "Accept": "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                }
+                try:
+                    with httpx.Client(timeout=10.0) as client:
+                        cancelled_invites = 0
+                        inv_list_resp = client.get(
+                            f"https://api.github.com/orgs/{org_name}/invitations",
+                            params={"per_page": 100},
+                            headers=headers,
+                        )
+                        if inv_list_resp.status_code == 200 and isinstance(inv_list_resp.json(), list):
+                            for inv in inv_list_resp.json():
+                                inv_email = str(inv.get("email") or "").strip().lower()
+                                inv_login = str(inv.get("login") or "").strip().lower()
+                                inv_id = inv.get("id")
+                                if inv_id and (
+                                    (inv_email and inv_email == normalized_email)
+                                    or (gh_handle and inv_login == gh_handle.lower())
+                                ):
+                                    cancel_resp = client.delete(
+                                        f"https://api.github.com/orgs/{org_name}/invitations/{inv_id}",
+                                        headers=headers,
+                                    )
+                                    if cancel_resp.status_code in (200, 204):
+                                        cancelled_invites += 1
+
+                        if gh_handle:
+                            mem_resp = client.delete(
+                                f"https://api.github.com/orgs/{org_name}/memberships/{gh_handle}",
+                                headers=headers,
+                            )
+                            github_unlinked = True
+                            if mem_resp.status_code in (200, 204):
+                                github_status = "removed_live"
+                                github_detail = f"Removed '{gh_handle}' from GitHub org '{org_name}'."
+                            elif mem_resp.status_code == 404:
+                                if cancelled_invites > 0:
+                                    github_status = "invite_cancelled_live"
+                                    github_detail = (
+                                        f"Cancelled pending GitHub org invitation in '{org_name}'."
+                                    )
+                                else:
+                                    github_status = "not_found"
+                                    github_detail = (
+                                        f"'{gh_handle}' is not a member of GitHub org '{org_name}'."
+                                    )
+                            else:
+                                if cancelled_invites > 0:
+                                    github_status = "invite_cancelled_live"
+                                    github_detail = (
+                                        f"Cancelled pending GitHub org invitation in '{org_name}'."
+                                    )
+                                else:
+                                    github_status = "manual_verified"
+                                    github_detail = (
+                                        f"GitHub org API returned HTTP {mem_resp.status_code}; "
+                                        f"complete removal in org '{org_name}'."
+                                    )
+                        else:
+                            github_unlinked = True
+                            if cancelled_invites > 0:
+                                github_status = "invite_cancelled_live"
+                                github_detail = (
+                                    f"Cancelled pending GitHub org invitation for {normalized_email} in '{org_name}'."
+                                )
+                            else:
+                                github_status = "manual_verified"
+                                github_detail = (
+                                    f"No pending invite or GitHub username on file; "
+                                    f"verify removal in org '{org_name}'."
+                                )
+                except httpx.HTTPError as exc:
+                    github_unlinked = True
+                    github_status = "manual_verified"
+                    github_detail = f"GitHub API unreachable ({exc.__class__.__name__}); recorded for manual removal."
+
+        return OrgWorktoolDeprovisioningResult(
+            jira_unlinked=jira_unlinked,
+            jira_status=jira_status,
+            jira_detail=jira_detail,
+            github_unlinked=github_unlinked,
             github_status=github_status,
             github_detail=github_detail,
         )

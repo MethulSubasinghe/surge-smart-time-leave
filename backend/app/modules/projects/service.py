@@ -1303,5 +1303,36 @@ class ProjectService:
         db.refresh(req)
         return self._serialize_resource_request(db, req)
 
+    def revoke_all_for_terminated_user(
+        self, db: Session, user_id: str, actor_user_id: str
+    ) -> int:
+        """
+        Called by identity_service when IT approves an HR termination request.
+        Deactivates project memberships and revokes/cancels project resource access grants.
+        """
+        now = _utcnow()
+        for membership in project_repo.list_user_active_memberships(db, user_id):
+            membership.is_active = False
+            membership.removed_at = now
+            membership.removed_by_user_id = actor_user_id
+
+        revoked_count = 0
+        for req in project_repo.list_resource_requests(db, target_user_id=user_id):
+            if req.status == ResourceAccessStatus.GRANTED.value:
+                req.status = ResourceAccessStatus.REVOKED.value
+                req.reviewed_by_it_id = actor_user_id
+                req.review_note = "Automatically revoked upon account termination"
+                req.reviewed_at = now
+                revoked_count += 1
+            elif req.status == ResourceAccessStatus.PENDING.value:
+                req.status = ResourceAccessStatus.CANCELLED.value
+                req.reviewed_by_it_id = actor_user_id
+                req.review_note = "Cancelled upon account termination"
+                req.reviewed_at = now
+                revoked_count += 1
+
+        db.flush()
+        return revoked_count
+
 
 project_service = ProjectService()

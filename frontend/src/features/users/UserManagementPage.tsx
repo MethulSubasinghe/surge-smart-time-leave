@@ -105,6 +105,8 @@ export const UserManagementPage: React.FC = () => {
   const [provisionEmail, setProvisionEmail] = useState("");
   const [linkJiraSite, setLinkJiraSite] = useState(true);
   const [linkGithubOrg, setLinkGithubOrg] = useState(true);
+  const [unlinkJiraSite, setUnlinkJiraSite] = useState(true);
+  const [unlinkGithubOrg, setUnlinkGithubOrg] = useState(true);
   const [provisionGithubUsername, setProvisionGithubUsername] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -296,6 +298,13 @@ export const UserManagementPage: React.FC = () => {
         body.provisioned_email = provisionEmail.trim();
         body.link_jira_site = linkJiraSite;
         body.link_github_org = linkGithubOrg;
+        body.github_username = provisionGithubUsername.trim();
+      } else if (
+        reviewModal.decision === "approve" &&
+        reviewModal.request.request_type === "deactivation"
+      ) {
+        body.unlink_jira_site = unlinkJiraSite;
+        body.unlink_github_org = unlinkGithubOrg;
         body.github_username = provisionGithubUsername.trim();
       }
 
@@ -890,6 +899,13 @@ export const UserManagementPage: React.FC = () => {
                           GitHub — {String((payload.provisioning as Record<string, unknown>).github_detail || "")}
                         </p>
                       )}
+                      {Boolean(payload.deprovisioning) && (
+                        <p className="text-[11px] text-neutral-500">
+                          <span className="font-semibold text-neutral-700">Access Removed:</span>{" "}
+                          Jira — {String((payload.deprovisioning as Record<string, unknown>).jira_detail || "")} &bull;{" "}
+                          GitHub — {String((payload.deprovisioning as Record<string, unknown>).github_detail || "")}
+                        </p>
+                      )}
                     </div>
 
                     {/* Action Controls */}
@@ -904,7 +920,11 @@ export const UserManagementPage: React.FC = () => {
                               setProvisionEmail(String(req.payload_json?.email || ""));
                               setLinkJiraSite(true);
                               setLinkGithubOrg(true);
-                              setProvisionGithubUsername("");
+                              setUnlinkJiraSite(true);
+                              setUnlinkGithubOrg(true);
+                              setProvisionGithubUsername(
+                                String(req.payload_json?.github_username || "")
+                              );
                             }}
                             className="inline-flex items-center gap-1.5 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-4 py-2 transition cursor-pointer"
                           >
@@ -1457,6 +1477,42 @@ export const UserManagementPage: React.FC = () => {
                         />
                       )}
                     </div>
+                  </div>
+                )}
+
+              {reviewModal.decision === "approve" &&
+                reviewModal.request.request_type === "deactivation" && (
+                  <div className="space-y-2 rounded-xl bg-red-50/60 border border-red-200/70 p-3.5">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-red-700">
+                      Revoke Organization Worktool Access
+                    </div>
+                    <label className="flex items-center gap-2 text-xs text-neutral-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={unlinkJiraSite}
+                        onChange={(e) => setUnlinkJiraSite(e.target.checked)}
+                        className="rounded border-neutral-300 accent-[#E91D27]"
+                      />
+                      Remove account from company Jira site
+                    </label>
+                    <label className="flex items-center gap-2 text-xs text-neutral-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={unlinkGithubOrg}
+                        onChange={(e) => setUnlinkGithubOrg(e.target.checked)}
+                        className="rounded border-neutral-300 accent-[#E91D27]"
+                      />
+                      Remove account from company GitHub organization
+                    </label>
+                    {unlinkGithubOrg && (
+                      <input
+                        type="text"
+                        value={provisionGithubUsername}
+                        onChange={(e) => setProvisionGithubUsername(e.target.value)}
+                        placeholder="GitHub username (optional — cancels pending invite by email if blank)"
+                        className="w-full px-3 py-1.5 rounded-lg border border-neutral-200 bg-white text-xs"
+                      />
+                    )}
                   </div>
                 )}
 

@@ -13,6 +13,7 @@ from app.modules.integrations.router import router as integrations_router
 from app.modules.integrations.service import integrations_service
 from app.modules.projects import models as _projects_models  # noqa: F401
 from app.modules.projects.router import router as projects_router
+from app.modules.projects.service import project_service
 from app.seed import seed_surge_organization
 
 
@@ -66,8 +67,12 @@ def create_app() -> FastAPI:
             "environment": settings.environment,
         }
 
-    # Wire vertical domain modules & org-level worktool provisioning callback
+    # Wire vertical domain modules & org-level worktool provisioning/deprovisioning callbacks
     identity_service.register_org_worktool_provisioner(integrations_service.provision_org_memberships)
+    identity_service.register_org_worktool_deprovisioner(
+        integrations_service.deprovision_org_memberships
+    )
+    identity_service.register_user_deactivated_cleanup(project_service.revoke_all_for_terminated_user)
     app.include_router(identity_router)
     app.include_router(integrations_router)
     app.include_router(projects_router)
