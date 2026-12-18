@@ -7,11 +7,17 @@ from sqlalchemy.pool import StaticPool
 from app.core.database import Base, get_db
 from app.main import create_app
 from app.modules.integrations.service import JiraProjectDTO, integrations_service
-from app.seed import DEFAULT_DEMO_PASSWORD, seed_surge_organization
+from app.seed import seed_surge_organization
+from tests.google_auth_helpers import (
+    IT_MANAGER_EMAIL,
+    configure_test_google_oauth,
+    google_sso_login,
+)
 
 
 @pytest.fixture()
 def test_env():
+    configure_test_google_oauth()
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -40,10 +46,8 @@ def test_env():
         yield client, TestingSessionLocal
 
 
-def _login(client: TestClient, email: str, password: str = DEFAULT_DEMO_PASSWORD) -> dict:
-    resp = client.post("/api/auth/login", json={"email": email, "password": password})
-    assert resp.status_code == 200, resp.text
-    return resp.json()
+def _login(client: TestClient, email: str) -> dict:
+    return google_sso_login(client, email)
 
 
 def _auth(token: str) -> dict[str, str]:
@@ -55,7 +59,7 @@ def test_jira_only_project_import_sync_github_link_and_no_manual_creation(test_e
     tech_mgr = _login(client, "tech.manager@surge.global")
     leadership = _login(client, "elena.vance@surge.global")
     alex_pm = _login(client, "alex.rivera@surge.global")
-    it_mgr = _login(client, "it.manager@surge.global")
+    it_mgr = _login(client, IT_MANAGER_EMAIL)
 
     tech_hdrs = _auth(tech_mgr["access_token"])
     lead_hdrs = _auth(leadership["access_token"])
@@ -210,7 +214,7 @@ def test_project_rbac_sector_isolation_and_archive(test_env, monkeypatch):
     tech_mgr = _login(client, "tech.manager@surge.global")
     design_mgr = _login(client, "design.manager@surge.global")
     hr_mgr = _login(client, "hr.manager@surge.global")
-    it_mgr = _login(client, "it.manager@surge.global")
+    it_mgr = _login(client, IT_MANAGER_EMAIL)
     lead = _login(client, "elena.vance@surge.global")
     nina_design_pm = _login(client, "nina.kaur@surge.global")
     daniel_tech_emp = _login(client, "daniel.okafor@surge.global")

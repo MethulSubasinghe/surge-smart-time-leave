@@ -1,17 +1,29 @@
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlparse
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app.core.config import get_settings
 from app.core.database import Base, get_db
 from app.core.security import decrypt_secret, encrypt_secret
 from app.main import create_app
-from app.seed import DEFAULT_DEMO_PASSWORD, seed_surge_organization
+from app.modules.identity.models import User
+from app.seed import seed_surge_organization
+from tests.google_auth_helpers import (
+    IT_MANAGER_EMAIL,
+    configure_test_google_oauth,
+    google_sso_callback,
+    google_sso_login,
+)
 
 
 @pytest.fixture()
 def test_env():
+    configure_test_google_oauth()
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -40,10 +52,8 @@ def test_env():
         yield client, TestingSessionLocal
 
 
-def _login(client: TestClient, email: str, password: str = DEFAULT_DEMO_PASSWORD) -> dict:
-    resp = client.post("/api/auth/login", json={"email": email, "password": password})
-    assert resp.status_code == 200, resp.text
-    return resp.json()
+def _login(client: TestClient, email: str) -> dict:
+    return google_sso_login(client, email)
 
 
 def _auth_header(token: str) -> dict[str, str]:
@@ -64,6 +74,90 @@ def test_fernet_token_encryption_roundtrip():
     encrypted = encrypt_secret(secret)
     assert encrypted != secret
     assert decrypt_secret(encrypted) == secret
+
+
+def test_google_sso_only_blocks_passwords_demo_unprovisioned_and_code_replay(test_env):
+    client, _ = test_env
+
+    # Public Google config reports personal accounts allowed temporarily (allowed_domains == [])
+    cfg = client.get("/api/auth/google/config")
+    assert cfg.status_code == 200
+    assert cfg.json()["configured"] is True
+    assert cfg.json()["personal_accounts_allowed"] is True
+
+    # Password login is completely disabled (403); demo login obeys ENABLE_DEMO_LOGIN flag
+    assert (
+        client.post(
+            "/api/auth/login",
+            json={"email": IT_MANAGER_EMAIL, "password": "AnyPassword#2026"},
+        ).status_code
+        == 403
+    )
+    settings = get_settings()
+    settings.enable_demo_login = True
+    assert len(client.get("/api/auth/demo-accounts").json()) >= 1
+    assert client.post("/api/auth/demo-login", json={"email": IT_MANAGER_EMAIL}).status_code == 200
+
+    settings.enable_demo_login = False
+    try:
+        assert client.post("/api/auth/demo-login", json={"email": IT_MANAGER_EMAIL}).status_code == 403
+        assert client.get("/api/auth/demo-accounts").json() == []
+    finally:
+        settings.enable_demo_login = True
+
+    # Unprovisioned personal Gmail is denied on Google OAuth callback (no self-signup)
+    unprov = google_sso_callback(client, "stranger.personal@gmail.com")
+    assert unprov.status_code == 302
+    qs = parse_qs(urlparse(unprov.headers["location"]).query)
+    assert "auth_error" in qs
+    assert "No Surge account is provisioned" in qs["auth_error"][0]
+
+    # Bootstrap IT Manager (methulrs@gmail.com) authenticates via Google SSO
+    cb = google_sso_callback(client, IT_MANAGER_EMAIL)
+    assert cb.status_code == 302
+    code = parse_qs(urlparse(cb.headers["location"]).query)["google_code"][0]
+
+    ex = client.post("/api/auth/google/exchange", json={"code": code})
+    assert ex.status_code == 200, ex.text
+    it_user = ex.json()["user"]
+    assert it_user["email"] == IT_MANAGER_EMAIL
+    assert it_user["department_code"] == "it"
+    assert it_user["role"] == "manager"
+    assert it_user["google_linked"] is True
+
+    # Replaying the single-use Google exchange code fails with 401
+    replay = client.post("/api/auth/google/exchange", json={"code": code})
+    assert replay.status_code == 401
+
+    # Password change and IT password reset endpoints are disabled (403)
+    it_hdrs = _auth_header(ex.json()["access_token"])
+    assert (
+        client.put(
+            "/api/auth/me/password",
+            headers=it_hdrs,
+            json={"current_password": "OldPassword#123", "new_password": "NewPassword#1234"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"/api/users/{it_user['id']}/reset-password",
+            headers=it_hdrs,
+            json={"new_password": "NewPassword#1234", "reason": "Testing disabled reset"},
+        ).status_code
+        == 403
+    )
+
+    # Optional domain restriction blocks personal @gmail.com when GOOGLE_ALLOWED_DOMAINS is set
+    settings = get_settings()
+    settings.google_allowed_domains = "surge.global"
+    try:
+        restricted_cb = google_sso_callback(client, IT_MANAGER_EMAIL)
+        restricted_qs = parse_qs(urlparse(restricted_cb.headers["location"]).query)
+        assert "auth_error" in restricted_qs
+        assert "surge.global" in restricted_qs["auth_error"][0]
+    finally:
+        settings.google_allowed_domains = ""
 
 
 def test_surge_seven_departments_and_hierarchy_invariants(test_env):
@@ -92,14 +186,14 @@ def test_surge_seven_departments_and_hierarchy_invariants(test_env):
     assert by_code["leadership"]["manager_id"] is None
 
     # Direct POST /api/users is blocked for BOTH HR and IT (dual-control required)
-    it = _login(client, "it.manager@surge.global")
+    it = _login(client, IT_MANAGER_EMAIL)
     it_headers = _auth_header(it["access_token"])
     for actor_headers in (headers, it_headers):
         direct_create = client.post(
             "/api/users",
             headers=actor_headers,
             json={
-                "email": "bypass.attempt@surge.global",
+                "email": "bypass.attempt@gmail.com",
                 "full_name": "Bypass Attempt",
                 "password": "SurgeValid#2026",
                 "role": "employee",
@@ -114,7 +208,7 @@ def test_surge_seven_departments_and_hierarchy_invariants(test_env):
         "/api/account-requests/onboarding",
         headers=headers,
         json={
-            "email": "invalid.lead@surge.global",
+            "email": "invalid.lead@gmail.com",
             "full_name": "Invalid Lead",
             "role": "employee",
             "department_code": "leadership",
@@ -129,7 +223,7 @@ def test_surge_seven_departments_and_hierarchy_invariants(test_env):
         "/api/account-requests/onboarding",
         headers=headers,
         json={
-            "email": "second.design.mgr@surge.global",
+            "email": "second.design.mgr@gmail.com",
             "full_name": "Second Design Mgr",
             "role": "manager",
             "department_code": "design",
@@ -140,10 +234,10 @@ def test_surge_seven_departments_and_hierarchy_invariants(test_env):
     assert dup_mgr.status_code == 409
 
 
-def test_hr_to_it_dual_control_onboarding_and_contract_defaults(test_env):
+def test_hr_to_it_passwordless_google_onboarding_and_contract_defaults(test_env):
     client, _ = test_env
     hr = _login(client, "hr.manager@surge.global")
-    it = _login(client, "it.manager@surge.global")
+    it = _login(client, IT_MANAGER_EMAIL)
     hr_headers = _auth_header(hr["access_token"])
     it_headers = _auth_header(it["access_token"])
 
@@ -152,7 +246,7 @@ def test_hr_to_it_dual_control_onboarding_and_contract_defaults(test_env):
         "/api/account-requests/onboarding",
         headers=it_headers,
         json={
-            "email": "shadow.it@surge.global",
+            "email": "shadow.it@gmail.com",
             "full_name": "Shadow Account",
             "role": "employee",
             "department_code": "it",
@@ -162,18 +256,18 @@ def test_hr_to_it_dual_control_onboarding_and_contract_defaults(test_env):
     )
     assert it_onboard.status_code == 403
 
-    # HR submits part-time onboarding request without explicit hours -> defaults to 20h/wk
+    # HR submits part-time onboarding request using a personal Gmail account -> defaults to 20h/wk
     pt_req_resp = client.post(
         "/api/account-requests/onboarding",
         headers=hr_headers,
         json={
-            "email": "parttime.mkt@surge.global",
+            "email": "tariq.fernando@gmail.com",
             "full_name": "Tariq Fernando",
             "role": "employee",
             "department_code": "marketing",
             "job_title": "Content Specialist",
             "employment_type": "part_time",
-            "reason": "Approved Marketing Q1 hire",
+            "reason": "Approved Marketing Q1 hire (personal Gmail temporarily)",
         },
     )
     assert pt_req_resp.status_code == 201, pt_req_resp.text
@@ -186,18 +280,17 @@ def test_hr_to_it_dual_control_onboarding_and_contract_defaults(test_env):
     hr_self_approve = client.post(
         f"/api/account-requests/{pt_req['id']}/review",
         headers=hr_headers,
-        json={"decision": "approve", "initial_password": "SurgeValid#2026"},
+        json={"decision": "approve"},
     )
     assert hr_self_approve.status_code == 403
 
-    # IT approves & sets initial credentials -> account created strictly from HR details
+    # IT approves WITHOUT any initial password (pure passwordless Google SSO)
     it_approve = client.post(
         f"/api/account-requests/{pt_req['id']}/review",
         headers=it_headers,
         json={
             "decision": "approve",
-            "initial_password": "SurgeValid#2026",
-            "review_note": "Provisioned SSO & email",
+            "review_note": "Provisioned Google SSO access",
         },
     )
     assert it_approve.status_code == 200, it_approve.text
@@ -205,18 +298,19 @@ def test_hr_to_it_dual_control_onboarding_and_contract_defaults(test_env):
     assert approved["status"] == "approved"
     assert approved["target_user_id"] is not None
 
-    # New employee can immediately sign in and is linked to Marketing Manager (Kavya Silva)
-    tariq_login = _login(client, "parttime.mkt@surge.global", "SurgeValid#2026")
+    # New employee can immediately sign in via Google SSO and is linked to Marketing Manager
+    tariq_login = _login(client, "tariq.fernando@gmail.com")
     assert tariq_login["user"]["weekly_capacity_hours"] == 20.0
     assert tariq_login["user"]["paid_leave_eligible"] is True
     assert tariq_login["user"]["manager_name"] == "Kavya Silva"
+    assert tariq_login["user"]["google_linked"] is True
 
     # Consultant onboarding with custom 24h cap & fixed end date
     cons_req = client.post(
         "/api/account-requests/onboarding",
         headers=hr_headers,
         json={
-            "email": "consultant.tech@surge.global",
+            "email": "sora.takahashi@gmail.com",
             "full_name": "Sora Takahashi",
             "role": "employee",
             "department_code": "technology",
@@ -231,10 +325,10 @@ def test_hr_to_it_dual_control_onboarding_and_contract_defaults(test_env):
     cons_approve = client.post(
         f"/api/account-requests/{cons_req.json()['id']}/review",
         headers=it_headers,
-        json={"decision": "approve", "initial_password": "SurgeValid#2026"},
+        json={"decision": "approve"},
     )
     assert cons_approve.status_code == 200
-    sora = _login(client, "consultant.tech@surge.global", "SurgeValid#2026")["user"]
+    sora = _login(client, "sora.takahashi@gmail.com")["user"]
     assert sora["weekly_capacity_hours"] == 24.0
     assert sora["paid_leave_eligible"] is False
     assert sora["contract_end_date"] == "2027-06-30"
@@ -261,7 +355,7 @@ def test_jwt_refresh_rotation_replay_detection_and_logout(test_env):
     assert compromised.status_code == 401
 
     # Verify audit log recorded auth.token_reuse_detected
-    it_session = _login(client, "it.manager@surge.global")
+    it_session = _login(client, IT_MANAGER_EMAIL)
     logs = client.get(
         "/api/security/audit-logs?event_type=auth.token_reuse_detected",
         headers=_auth_header(it_session["access_token"]),
@@ -270,23 +364,26 @@ def test_jwt_refresh_rotation_replay_detection_and_logout(test_env):
     assert len(logs.json()) >= 1
 
 
-def test_lockout_it_unlock_password_reset_and_deactivation_kills_sessions(test_env):
-    client, _ = test_env
+def test_lockout_it_unlock_hr_email_update_and_deactivation_kills_sessions(test_env):
+    client, SessionFactory = test_env
     target_email = "rohan.dias@surge.global"
 
-    # 5 failed logins -> account locks
-    for _ in range(5):
-        bad = client.post("/api/auth/login", json={"email": target_email, "password": "WrongPassword1"})
-        assert bad.status_code == 401
+    # Simulate a temporarily locked account -> Google SSO blocks sign-in with auth_error
+    db = SessionFactory()
+    rohan_row = db.query(User).filter(User.email == target_email).first()
+    assert rohan_row is not None
+    rohan_id = rohan_row.id
+    rohan_row.locked_until = datetime.now(timezone.utc) + timedelta(minutes=15)
+    db.commit()
+    db.close()
 
-    locked = client.post("/api/auth/login", json={"email": target_email, "password": DEFAULT_DEMO_PASSWORD})
-    assert locked.status_code == 423
+    locked_cb = google_sso_callback(client, target_email)
+    locked_qs = parse_qs(urlparse(locked_cb.headers["location"]).query)
+    assert "auth_error" in locked_qs
+    assert "locked" in locked_qs["auth_error"][0].lower()
 
     # HR cannot unlock accounts (IT-only security op)
     hr = _login(client, "hr.manager@surge.global")
-    users = client.get("/api/users?search=rohan.dias", headers=_auth_header(hr["access_token"])).json()
-    rohan_id = users[0]["id"]
-
     hr_unlock = client.patch(
         f"/api/users/{rohan_id}/status",
         headers=_auth_header(hr["access_token"]),
@@ -295,7 +392,7 @@ def test_lockout_it_unlock_password_reset_and_deactivation_kills_sessions(test_e
     assert hr_unlock.status_code == 403
 
     # IT CANNOT edit user profile/contract details (strictly HR-only)
-    it = _login(client, "it.manager@surge.global")
+    it = _login(client, IT_MANAGER_EMAIL)
     it_headers = _auth_header(it["access_token"])
     assert it["user"]["capabilities"]["can_edit_users"] is False
     assert hr["user"]["capabilities"]["can_edit_users"] is True
@@ -307,16 +404,17 @@ def test_lockout_it_unlock_password_reset_and_deactivation_kills_sessions(test_e
     )
     assert it_edit.status_code == 403
 
-    # HR CAN edit user details
+    # HR CAN edit user details including updating their Google email
     hr_edit = client.patch(
         f"/api/users/{rohan_id}",
         headers=_auth_header(hr["access_token"]),
-        json={"job_title": "Senior Growth Strategist"},
+        json={"job_title": "Senior Growth Strategist", "email": "rohan.dias@gmail.com"},
     )
     assert hr_edit.status_code == 200
     assert hr_edit.json()["job_title"] == "Senior Growth Strategist"
+    assert hr_edit.json()["email"] == "rohan.dias@gmail.com"
 
-    # IT unlocks account -> Rohan can log in again
+    # IT unlocks account -> Rohan can sign in via Google using his updated Gmail
     it_unlock = client.patch(
         f"/api/users/{rohan_id}/status",
         headers=it_headers,
@@ -325,7 +423,7 @@ def test_lockout_it_unlock_password_reset_and_deactivation_kills_sessions(test_e
     assert it_unlock.status_code == 200
     assert it_unlock.json()["is_locked"] is False
 
-    rohan_session = _login(client, target_email)
+    rohan_session = _login(client, "rohan.dias@gmail.com")
     rohan_access = rohan_session["access_token"]
     rohan_refresh = rohan_session["refresh_token"]
 
@@ -348,7 +446,7 @@ def test_lockout_it_unlock_password_reset_and_deactivation_kills_sessions(test_e
         == 403
     )
 
-    # HR submits deactivation request -> IT approves -> kills BOTH access & refresh tokens immediately
+    # HR submits deactivation request -> IT approves -> kills BOTH access & refresh tokens + blocks Google SSO
     deact_req = client.post(
         "/api/account-requests/lifecycle",
         headers=_auth_header(hr["access_token"]),
@@ -371,12 +469,17 @@ def test_lockout_it_unlock_password_reset_and_deactivation_kills_sessions(test_e
     assert client.get("/api/auth/me", headers=_auth_header(rohan_access)).status_code == 401
     assert client.post("/api/auth/refresh", json={"refresh_token": rohan_refresh}).status_code == 401
 
+    deact_cb = google_sso_callback(client, "rohan.dias@gmail.com")
+    deact_qs = parse_qs(urlparse(deact_cb.headers["location"]).query)
+    assert "auth_error" in deact_qs
+    assert "deactivated" in deact_qs["auth_error"][0].lower()
+
 
 def test_standalone_project_manager_role_and_sector_isolation(test_env):
     client, _ = test_env
     tech_mgr = _login(client, "tech.manager@surge.global")
     hr_mgr = _login(client, "hr.manager@surge.global")
-    it_mgr = _login(client, "it.manager@surge.global")
+    it_mgr = _login(client, IT_MANAGER_EMAIL)
 
     tech_headers = _auth_header(tech_mgr["access_token"])
     hr_headers = _auth_header(hr_mgr["access_token"])
@@ -402,7 +505,7 @@ def test_standalone_project_manager_role_and_sector_isolation(test_env):
             "/api/account-requests/onboarding",
             headers=hr_headers,
             json={
-                "email": f"pm.{internal_dept}@surge.global",
+                "email": f"pm.{internal_dept}@gmail.com",
                 "full_name": "Invalid Internal PM",
                 "role": "project_manager",
                 "department_code": internal_dept,
@@ -412,12 +515,12 @@ def test_standalone_project_manager_role_and_sector_isolation(test_env):
         )
         assert bad_pm.status_code == 400
 
-    # HR submits onboarding request for a standalone Project Manager in Robotics -> IT approves
+    # HR submits onboarding request for a standalone Project Manager in Robotics -> IT approves (passwordless)
     pm_req = client.post(
         "/api/account-requests/onboarding",
         headers=hr_headers,
         json={
-            "email": "robotics.pm@surge.global",
+            "email": "robotics.pm@gmail.com",
             "full_name": "Kiran Fernando",
             "role": "project_manager",
             "department_code": "robotics",
@@ -429,11 +532,11 @@ def test_standalone_project_manager_role_and_sector_isolation(test_env):
     approve = client.post(
         f"/api/account-requests/{pm_req.json()['id']}/review",
         headers=it_headers,
-        json={"decision": "approve", "initial_password": "SurgeValid#2026"},
+        json={"decision": "approve"},
     )
     assert approve.status_code == 200
 
-    kiran = _login(client, "robotics.pm@surge.global", "SurgeValid#2026")["user"]
+    kiran = _login(client, "robotics.pm@gmail.com")["user"]
     assert kiran["role"] == "project_manager"
     assert kiran["department_code"] == "robotics"
     assert kiran["manager_name"] == "Dineth Jayawardena"
@@ -444,7 +547,7 @@ def test_audit_log_rbac(test_env):
     client, _ = test_env
 
     # Audit logs: IT, HR, Leadership allowed; Sector Manager & Employee denied
-    for allowed_email in ("it.manager@surge.global", "hr.manager@surge.global", "elena.vance@surge.global"):
+    for allowed_email in (IT_MANAGER_EMAIL, "hr.manager@surge.global", "elena.vance@surge.global"):
         sess = _login(client, allowed_email)
         assert client.get("/api/security/audit-logs", headers=_auth_header(sess["access_token"])).status_code == 200
 
@@ -453,31 +556,86 @@ def test_audit_log_rbac(test_env):
         assert client.get("/api/security/audit-logs", headers=_auth_header(sess["access_token"])).status_code == 403
 
 
-def test_strong_password_policy_enforcement(test_env):
+def test_it_provisions_google_email_and_org_jira_github_on_onboarding_and_existing_users(test_env):
     client, _ = test_env
-    alex = _login(client, "alex.rivera@surge.global")
-    headers = _auth_header(alex["access_token"])
+    hr = _login(client, "hr.manager@surge.global")
+    it = _login(client, IT_MANAGER_EMAIL)
+    hr_hdrs = _auth_header(hr["access_token"])
+    it_hdrs = _auth_header(it["access_token"])
 
-    weak_passwords = [
-        "Surge2026!",         # too short (10 chars)
-        "SurgeGlobal2026",    # missing symbol
-        "surgeglobal2026!",   # missing uppercase
-        "SURGEGLOBAL2026!",   # missing lowercase
-        "SurgeGlobalPass!",   # missing number
-    ]
-    for weak in weak_passwords:
-        resp = client.put(
-            "/api/auth/me/password",
-            headers=headers,
-            json={"current_password": DEFAULT_DEMO_PASSWORD, "new_password": weak},
-        )
-        assert resp.status_code in (400, 422), f"Expected weak password {weak!r} to be rejected"
-
-    # Strong 12+ char password with upper, lower, number & symbol succeeds
-    ok = client.put(
-        "/api/auth/me/password",
-        headers=headers,
-        json={"current_password": DEFAULT_DEMO_PASSWORD, "new_password": "SurgeStrong#2026"},
+    # HR submits onboarding details WITHOUT pre-creating an email (IT creates the Google account)
+    req_resp = client.post(
+        "/api/account-requests/onboarding",
+        headers=hr_hdrs,
+        json={
+            "full_name": "Nimal Perera",
+            "role": "employee",
+            "department_code": "technology",
+            "job_title": "Full-Stack Engineer",
+            "employment_type": "full_time",
+            "reason": "New Technology engineering hire",
+        },
     )
-    assert ok.status_code == 200, ok.text
-    assert _login(client, "alex.rivera@surge.global", "SurgeStrong#2026")["user"]["email"] == "alex.rivera@surge.global"
+    assert req_resp.status_code == 201, req_resp.text
+    req_id = req_resp.json()["id"]
+    assert req_resp.json()["payload_json"]["email"] == ""
+
+    # IT cannot approve without entering the created Google account email -> 400
+    missing_email = client.post(
+        f"/api/account-requests/{req_id}/review",
+        headers=it_hdrs,
+        json={"decision": "approve"},
+    )
+    assert missing_email.status_code == 400
+
+    # IT provisions Google account + links company Jira site & GitHub organization (site/org level only)
+    approved = client.post(
+        f"/api/account-requests/{req_id}/review",
+        headers=it_hdrs,
+        json={
+            "decision": "approve",
+            "provisioned_email": "nimal.perera@gmail.com",
+            "link_jira_site": True,
+            "link_github_org": True,
+            "github_username": "nimal-dev",
+            "review_note": "Created Google account and sent org invites",
+        },
+    )
+    assert approved.status_code == 200, approved.text
+    body = approved.json()
+    assert body["status"] == "approved"
+    assert body["payload_json"]["email"] == "nimal.perera@gmail.com"
+    assert body["payload_json"]["provisioning"]["jira_site_linked"] is True
+    assert body["payload_json"]["provisioning"]["github_org_linked"] is True
+
+    # Newly provisioned user signs in via Google SSO and reflects Jira site + GitHub org link flags
+    nimal = _login(client, "nimal.perera@gmail.com")["user"]
+    assert nimal["email"] == "nimal.perera@gmail.com"
+    assert nimal["jira_site_linked"] is True
+    assert nimal["github_org_linked"] is True
+    assert nimal["github_username"] == "nimal-dev"
+
+    # Existing user org worktool linking is IT-only (HR -> 403, IT -> 200)
+    alex = _login(client, "alex.rivera@surge.global")["user"]
+    assert (
+        client.post(
+            f"/api/users/{alex['id']}/provision-worktools",
+            headers=hr_hdrs,
+            json={"link_jira_site": True, "link_github_org": True},
+        ).status_code
+        == 403
+    )
+    it_link = client.post(
+        f"/api/users/{alex['id']}/provision-worktools",
+        headers=it_hdrs,
+        json={
+            "link_jira_site": True,
+            "link_github_org": True,
+            "github_username": "alex-rivera",
+            "note": "Linked existing PM to company Jira site & GitHub org",
+        },
+    )
+    assert it_link.status_code == 200, it_link.text
+    assert it_link.json()["user"]["jira_site_linked"] is True
+    assert it_link.json()["user"]["github_org_linked"] is True
+    assert it_link.json()["user"]["github_username"] == "alex-rivera"

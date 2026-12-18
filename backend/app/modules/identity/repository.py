@@ -7,6 +7,7 @@ from app.modules.identity.models import (
     AccountRequest,
     AccountRequestStatus,
     Department,
+    OAuthExchangeCode,
     RefreshToken,
     SecurityAuditLog,
     User,
@@ -64,6 +65,23 @@ class IdentityRepository:
             .where(func.lower(User.email) == normalized)
         )
         return db.execute(stmt).unique().scalar_one_or_none()
+
+    def get_user_by_google_sub(self, db: Session, google_sub: str) -> User | None:
+        stmt = (
+            select(User)
+            .options(
+                joinedload(User.department),
+                joinedload(User.manager),
+                joinedload(User.privacy_setting),
+            )
+            .where(User.google_sub == google_sub)
+        )
+        return db.execute(stmt).unique().scalar_one_or_none()
+
+    def get_oauth_exchange_code_by_hash(
+        self, db: Session, code_hash: str
+    ) -> OAuthExchangeCode | None:
+        return db.scalar(select(OAuthExchangeCode).where(OAuthExchangeCode.code_hash == code_hash))
 
     def list_users(
         self,

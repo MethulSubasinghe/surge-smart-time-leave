@@ -135,7 +135,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
               </h3>
               <p className="text-xs text-neutral-500 mt-1.5 leading-relaxed">
                 {caps.can_run_security_ops
-                  ? "Approve/reject HR onboarding & termination requests, unlock accounts, reset passwords & revoke sessions (profile edits are HR-only)."
+                  ? "Approve/reject HR Google SSO onboarding & termination requests, unlock accounts, revoke sessions & view Audit Logs (profile edits are HR-only)."
                   : caps.can_edit_users
                   ? "Edit employee details & contracts (source of truth) and send onboarding/termination requests to IT for execution."
                   : "Review your department team, contracted weekly hours, and reporting lines."}
@@ -241,7 +241,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
               Account, Privacy &amp; Sessions
             </h3>
             <p className="text-xs text-neutral-500 mt-1.5 leading-relaxed">
-              Configure timesheet suggestion opt-in, manage active devices, and update your password.
+              Configure timesheet suggestion opt-in, review your Google SSO status, and manage active devices.
             </p>
           </button>
 

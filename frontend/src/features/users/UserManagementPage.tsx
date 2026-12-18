@@ -4,7 +4,7 @@ import {
   CheckCircle2,
   ClipboardList,
   Edit3,
-  KeyRound,
+  Link2,
   Lock,
   Power,
   Search,
@@ -18,10 +18,6 @@ import {
   XCircle,
 } from "lucide-react";
 import { ApiError, apiRequest } from "../../shared/api/client";
-import {
-  evaluatePasswordPolicy,
-  PasswordPolicyChecklist,
-} from "../../shared/components/PasswordPolicyChecklist";
 import {
   EMPLOYMENT_DEFAULTS,
   ROLE_LABELS,
@@ -73,13 +69,13 @@ export const UserManagementPage: React.FC = () => {
     requestType: "deactivation" | "reactivation";
   } | null>(null);
   const [unlockTarget, setUnlockTarget] = useState<User | null>(null);
-  const [resetPwUser, setResetPwUser] = useState<User | null>(null);
+  const [linkWorktoolsUser, setLinkWorktoolsUser] = useState<User | null>(null);
   const [reviewModal, setReviewModal] = useState<{
     request: AccountRequest;
     decision: "approve" | "reject";
   } | null>(null);
 
-  // HR Onboarding Request form (no password — IT sets credentials upon approval)
+  // HR Onboarding Request form (passwordless Google SSO — IT activates the account upon approval)
   const [onboardingForm, setOnboardingForm] = useState({
     full_name: "",
     email: "",
@@ -94,6 +90,7 @@ export const UserManagementPage: React.FC = () => {
 
   // HR Edit form
   const [editForm, setEditForm] = useState({
+    email: "",
     full_name: "",
     job_title: "",
     department_code: "technology" as DepartmentCode,
@@ -104,9 +101,11 @@ export const UserManagementPage: React.FC = () => {
   });
 
   const [actionReason, setActionReason] = useState("");
-  const [initialPassword, setInitialPassword] = useState("SurgeWelcome#2026");
-  const [resetNewPassword, setResetNewPassword] = useState("SurgeReset#2026");
   const [reviewNote, setReviewNote] = useState("");
+  const [provisionEmail, setProvisionEmail] = useState("");
+  const [linkJiraSite, setLinkJiraSite] = useState(true);
+  const [linkGithubOrg, setLinkGithubOrg] = useState(true);
+  const [provisionGithubUsername, setProvisionGithubUsername] = useState("");
   const [busy, setBusy] = useState(false);
 
   const canSeeRequests = Boolean(
@@ -158,6 +157,7 @@ export const UserManagementPage: React.FC = () => {
   const openEditModal = (u: User) => {
     setEditingUser(u);
     setEditForm({
+      email: u.email,
       full_name: u.full_name,
       job_title: u.job_title,
       department_code: u.department_code,
@@ -179,6 +179,7 @@ export const UserManagementPage: React.FC = () => {
         method: "POST",
         body: JSON.stringify({
           ...onboardingForm,
+          email: onboardingForm.email.trim() || null,
           contract_end_date: onboardingForm.contract_end_date || null,
         }),
       });
@@ -292,7 +293,10 @@ export const UserManagementPage: React.FC = () => {
         reviewModal.decision === "approve" &&
         reviewModal.request.request_type === "onboarding"
       ) {
-        body.initial_password = initialPassword;
+        body.provisioned_email = provisionEmail.trim();
+        body.link_jira_site = linkJiraSite;
+        body.link_github_org = linkGithubOrg;
+        body.github_username = provisionGithubUsername.trim();
       }
 
       const updated = await apiRequest<AccountRequest>(
@@ -317,7 +321,7 @@ export const UserManagementPage: React.FC = () => {
     }
   };
 
-  // IT direct security ops: Unlock / Reset Password / Force Revoke Sessions
+  // IT direct security ops: Unlock / Force Revoke Sessions
   const handleUnlockSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!unlockTarget) return;
@@ -340,28 +344,33 @@ export const UserManagementPage: React.FC = () => {
     }
   };
 
-  const handleResetPassword = async (e: React.FormEvent) => {
+  const handleLinkOrgWorktools = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!resetPwUser) return;
+    if (!linkWorktoolsUser) return;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      const res = await apiRequest<{ message: string }>(
-        `/api/users/${resetPwUser.id}/reset-password`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            new_password: resetNewPassword,
-            reason: actionReason.trim(),
-          }),
-        }
+      const res = await apiRequest<{
+        user: User;
+        provisioning: { jira_detail: string; github_detail: string };
+      }>(`/api/users/${linkWorktoolsUser.id}/provision-worktools`, {
+        method: "POST",
+        body: JSON.stringify({
+          link_jira_site: linkJiraSite,
+          link_github_org: linkGithubOrg,
+          github_username: provisionGithubUsername.trim(),
+          note: actionReason.trim(),
+        }),
+      });
+      setNotice(
+        `Updated worktool org links for ${res.user.full_name} — Jira: ${res.provisioning.jira_detail} GitHub: ${res.provisioning.github_detail}`
       );
-      setNotice(res.message);
-      setResetPwUser(null);
+      setLinkWorktoolsUser(null);
       setActionReason("");
+      await loadDirectory();
     } catch (err) {
-      setError(err instanceof ApiError ? err.detail : "Password reset failed.");
+      setError(err instanceof ApiError ? err.detail : "Failed to link org worktools.");
     } finally {
       setBusy(false);
     }
@@ -404,7 +413,7 @@ export const UserManagementPage: React.FC = () => {
               {caps.can_submit_account_requests
                 ? "HR edits employee profiles & contracts directly, and submits onboarding or deactivation requests to IT for execution."
                 : caps.can_review_account_requests
-                ? "IT approves HR onboarding & deactivation requests and manages unlocks, password resets, and sessions (cannot create or edit accounts unilaterally)."
+                ? "Review HR account requests, unlocks, and active sessions."
                 : "Read-only roster scoped to your permissions."}
             </p>
           </div>
@@ -627,20 +636,36 @@ export const UserManagementPage: React.FC = () => {
                           </td>
 
                           <td className="py-3.5 px-4">
-                            {!u.is_active ? (
-                              <span className="inline-flex items-center gap-1 rounded-full bg-neutral-200 text-neutral-600 text-xs font-semibold px-2.5 py-0.5">
-                                Deactivated
-                              </span>
-                            ) : u.is_locked ? (
-                              <span className="inline-flex items-center gap-1 rounded-full bg-red-100 text-red-700 text-xs font-semibold px-2.5 py-0.5">
-                                <Lock className="w-3 h-3" />
-                                Locked
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 text-emerald-700 text-xs font-semibold px-2.5 py-0.5">
-                                Active
-                              </span>
-                            )}
+                            <div className="flex flex-col gap-1 items-start">
+                              {!u.is_active ? (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-neutral-200 text-neutral-600 text-xs font-semibold px-2.5 py-0.5">
+                                  Deactivated
+                                </span>
+                              ) : u.is_locked ? (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-red-100 text-red-700 text-xs font-semibold px-2.5 py-0.5">
+                                  <Lock className="w-3 h-3" />
+                                  Locked
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 text-emerald-700 text-xs font-semibold px-2.5 py-0.5">
+                                  Active
+                                </span>
+                              )}
+                              {(u.jira_site_linked || u.github_org_linked) && (
+                                <div className="flex items-center gap-1">
+                                  {u.jira_site_linked && (
+                                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-blue-50 text-blue-700">
+                                      Jira
+                                    </span>
+                                  )}
+                                  {u.github_org_linked && (
+                                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-neutral-100 text-neutral-700">
+                                      GitHub
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
                           </td>
 
                           {caps.can_manage_users && (
@@ -701,17 +726,22 @@ export const UserManagementPage: React.FC = () => {
 
                                 {caps.can_run_security_ops && (
                                   <>
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setResetPwUser(u);
-                                        setActionReason("");
-                                      }}
-                                      title="IT Reset password"
-                                      className="p-1.5 rounded-lg text-neutral-500 hover:text-[#E91D27] hover:bg-red-50 transition cursor-pointer"
-                                    >
-                                      <KeyRound className="w-4 h-4" />
-                                    </button>
+                                    {u.is_active && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setLinkWorktoolsUser(u);
+                                          setLinkJiraSite(true);
+                                          setLinkGithubOrg(true);
+                                          setProvisionGithubUsername(u.github_username ?? "");
+                                          setActionReason("");
+                                        }}
+                                        title="IT Link Jira site & GitHub organization"
+                                        className="p-1.5 rounded-lg text-neutral-500 hover:text-[#171717] hover:bg-neutral-100 transition cursor-pointer"
+                                      >
+                                        <Link2 className="w-4 h-4" />
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
                                       onClick={() => void handleForceRevokeSessions(u)}
@@ -853,6 +883,13 @@ export const UserManagementPage: React.FC = () => {
                           {req.review_note || "Processed"}
                         </p>
                       )}
+                      {Boolean(payload.provisioning) && (
+                        <p className="text-[11px] text-neutral-500">
+                          <span className="font-semibold text-neutral-700">Provisioned:</span>{" "}
+                          Jira — {String((payload.provisioning as Record<string, unknown>).jira_detail || "")} &bull;{" "}
+                          GitHub — {String((payload.provisioning as Record<string, unknown>).github_detail || "")}
+                        </p>
+                      )}
                     </div>
 
                     {/* Action Controls */}
@@ -864,13 +901,16 @@ export const UserManagementPage: React.FC = () => {
                             onClick={() => {
                               setReviewModal({ request: req, decision: "approve" });
                               setReviewNote("");
-                              setInitialPassword("SurgeWelcome2026!");
+                              setProvisionEmail(String(req.payload_json?.email || ""));
+                              setLinkJiraSite(true);
+                              setLinkGithubOrg(true);
+                              setProvisionGithubUsername("");
                             }}
                             className="inline-flex items-center gap-1.5 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-4 py-2 transition cursor-pointer"
                           >
                             <Check className="w-3.5 h-3.5" />
                             {req.request_type === "onboarding"
-                              ? "Approve & Create"
+                              ? "Provision & Approve"
                               : req.request_type === "deactivation"
                               ? "Approve & Deactivate"
                               : "Approve & Reactivate"}
@@ -924,8 +964,7 @@ export const UserManagementPage: React.FC = () => {
               </button>
             </div>
             <p className="text-xs text-neutral-500 mb-4">
-              Submit verified employee details to IT. IT will review, set initial credentials, and
-              provision the account without altering HR&apos;s data.
+              Submit employee details to IT for account approval and provisioning.
             </p>
 
             <form onSubmit={handleSubmitOnboarding} className="space-y-3.5">
@@ -942,15 +981,16 @@ export const UserManagementPage: React.FC = () => {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-neutral-500 mb-1">Work Email</label>
+                  <label className="block text-xs font-semibold text-neutral-500 mb-1">
+                    Proposed Email (Optional)
+                  </label>
                   <input
                     type="email"
-                    required
                     value={onboardingForm.email}
                     onChange={(e) =>
                       setOnboardingForm({ ...onboardingForm, email: e.target.value })
                     }
-                    placeholder="name@surge.global"
+                    placeholder="IT assigns Google account"
                     className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
                   />
                 </div>
@@ -1139,6 +1179,20 @@ export const UserManagementPage: React.FC = () => {
             </div>
 
             <form onSubmit={handleEditUser} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-semibold text-neutral-500 mb-1">
+                  Work Email
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={editForm.email}
+                  onChange={(e) => setEditForm({ ...editForm, email: e.target.value })}
+                  placeholder="name@surge.global"
+                  className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
+                />
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-neutral-500 mb-1">Full Name</label>
@@ -1356,19 +1410,53 @@ export const UserManagementPage: React.FC = () => {
             <form onSubmit={handleReviewSubmit} className="space-y-3">
               {reviewModal.decision === "approve" &&
                 reviewModal.request.request_type === "onboarding" && (
-                  <div className="space-y-2">
-                    <label className="block text-xs font-semibold text-neutral-500">
-                      Initial Temporary Password (IT Security)
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      minLength={12}
-                      value={initialPassword}
-                      onChange={(e) => setInitialPassword(e.target.value)}
-                      className="w-full px-3.5 py-2 rounded-xl border border-neutral-200 text-sm font-mono"
-                    />
-                    <PasswordPolicyChecklist password={initialPassword} />
+                  <div className="space-y-3 rounded-xl bg-[#F7F7F8] border border-neutral-200/80 p-3.5">
+                    <div>
+                      <label className="block text-xs font-semibold text-neutral-600 mb-1">
+                        Created Google Account Email *
+                      </label>
+                      <input
+                        type="email"
+                        required
+                        value={provisionEmail}
+                        onChange={(e) => setProvisionEmail(e.target.value)}
+                        placeholder="employee@surge.global"
+                        className="w-full px-3 py-2 rounded-xl border border-neutral-200 bg-white text-sm"
+                      />
+                    </div>
+
+                    <div className="space-y-2 pt-1">
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">
+                        Organization Worktool Links
+                      </div>
+                      <label className="flex items-center gap-2 text-xs text-neutral-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={linkJiraSite}
+                          onChange={(e) => setLinkJiraSite(e.target.checked)}
+                          className="rounded border-neutral-300 accent-[#E91D27]"
+                        />
+                        Link account to company Jira site
+                      </label>
+                      <label className="flex items-center gap-2 text-xs text-neutral-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={linkGithubOrg}
+                          onChange={(e) => setLinkGithubOrg(e.target.checked)}
+                          className="rounded border-neutral-300 accent-[#E91D27]"
+                        />
+                        Link account to company GitHub organization
+                      </label>
+                      {linkGithubOrg && (
+                        <input
+                          type="text"
+                          value={provisionGithubUsername}
+                          onChange={(e) => setProvisionGithubUsername(e.target.value)}
+                          placeholder="GitHub username (optional — invites by email if blank)"
+                          className="w-full px-3 py-1.5 rounded-lg border border-neutral-200 bg-white text-xs"
+                        />
+                      )}
+                    </div>
                   </div>
                 )}
 
@@ -1383,7 +1471,7 @@ export const UserManagementPage: React.FC = () => {
                   onChange={(e) => setReviewNote(e.target.value)}
                   placeholder={
                     reviewModal.decision === "approve"
-                      ? "e.g. Provisioned SSO & hardware access"
+                      ? "e.g. Provisioned Google SSO & hardware access"
                       : "Explain why IT rejected this request..."
                   }
                   className="w-full px-3.5 py-2 rounded-xl border border-neutral-200 text-sm"
@@ -1400,12 +1488,7 @@ export const UserManagementPage: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  disabled={
-                    busy ||
-                    (reviewModal.decision === "approve" &&
-                      reviewModal.request.request_type === "onboarding" &&
-                      !evaluatePasswordPolicy(initialPassword).isValid)
-                  }
+                  disabled={busy}
                   className={`px-5 py-2 rounded-full text-white text-sm font-semibold capitalize cursor-pointer disabled:opacity-50 ${
                     reviewModal.decision === "approve"
                       ? "bg-[#171717] hover:bg-[#E91D27]"
@@ -1413,6 +1496,73 @@ export const UserManagementPage: React.FC = () => {
                   }`}
                 >
                   Confirm {reviewModal.decision}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== IT LINK ORG WORKTOOLS MODAL ==================== */}
+      {linkWorktoolsUser && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-neutral-200 w-full max-w-md p-6 shadow-xl">
+            <h2 className="font-display text-lg font-bold text-[#171717]">
+              Link Org Worktools &mdash; {linkWorktoolsUser.full_name}
+            </h2>
+            <p className="text-xs text-neutral-500 mt-1 mb-4">
+              Account: <strong>{linkWorktoolsUser.email}</strong> (site &amp; organization access only).
+            </p>
+            <form onSubmit={handleLinkOrgWorktools} className="space-y-3">
+              <div className="space-y-2 rounded-xl bg-[#F7F7F8] border border-neutral-200/80 p-3.5">
+                <label className="flex items-center gap-2 text-xs text-neutral-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={linkJiraSite}
+                    onChange={(e) => setLinkJiraSite(e.target.checked)}
+                    className="rounded border-neutral-300 accent-[#E91D27]"
+                  />
+                  Link to company Jira site
+                </label>
+                <label className="flex items-center gap-2 text-xs text-neutral-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={linkGithubOrg}
+                    onChange={(e) => setLinkGithubOrg(e.target.checked)}
+                    className="rounded border-neutral-300 accent-[#E91D27]"
+                  />
+                  Link to company GitHub organization
+                </label>
+                {linkGithubOrg && (
+                  <input
+                    type="text"
+                    value={provisionGithubUsername}
+                    onChange={(e) => setProvisionGithubUsername(e.target.value)}
+                    placeholder="GitHub username (optional)"
+                    className="w-full px-3 py-1.5 rounded-lg border border-neutral-200 bg-white text-xs"
+                  />
+                )}
+              </div>
+              <input
+                value={actionReason}
+                onChange={(e) => setActionReason(e.target.value)}
+                placeholder="IT note (optional)"
+                className="w-full px-3.5 py-2 rounded-xl border border-neutral-200 text-sm"
+              />
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setLinkWorktoolsUser(null)}
+                  className="px-4 py-2 rounded-full text-sm font-semibold text-neutral-600 hover:bg-neutral-100 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy || (!linkJiraSite && !linkGithubOrg)}
+                  className="px-5 py-2 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {busy ? "Linking..." : "Link Worktools"}
                 </button>
               </div>
             </form>
@@ -1428,7 +1578,7 @@ export const UserManagementPage: React.FC = () => {
               IT Unlock Account &mdash; {unlockTarget.full_name}
             </h2>
             <p className="text-xs text-neutral-500 mt-1 mb-4">
-              Clears brute-force lockout so the user can sign in again immediately.
+              Clears account lockout so the user can sign in via Google again immediately.
             </p>
             <form onSubmit={handleUnlockSubmit} className="space-y-3">
               <input
@@ -1453,64 +1603,6 @@ export const UserManagementPage: React.FC = () => {
                   className="px-5 py-2 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
                 >
                   Unlock Account
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* ==================== IT PASSWORD RESET MODAL ==================== */}
-      {resetPwUser && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-neutral-200 w-full max-w-md p-6 shadow-xl">
-            <h2 className="font-display text-lg font-bold text-[#171717]">
-              IT Password Reset &mdash; {resetPwUser.full_name}
-            </h2>
-            <p className="text-xs text-neutral-500 mt-1 mb-4">
-              Resets password, clears lockouts, and immediately revokes all existing sessions.
-            </p>
-            <form onSubmit={handleResetPassword} className="space-y-3">
-              <div className="space-y-2">
-                <label className="block text-xs font-semibold text-neutral-500">
-                  New Temporary Password
-                </label>
-                <input
-                  required
-                  minLength={12}
-                  value={resetNewPassword}
-                  onChange={(e) => setResetNewPassword(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-xl border border-neutral-200 text-sm font-mono"
-                />
-                <PasswordPolicyChecklist password={resetNewPassword} />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-neutral-500 mb-1">
-                  IT Ticket / Audit Reason
-                </label>
-                <input
-                  required
-                  minLength={3}
-                  value={actionReason}
-                  onChange={(e) => setActionReason(e.target.value)}
-                  placeholder="e.g. IT-402 user forgot credentials"
-                  className="w-full px-3.5 py-2 rounded-xl border border-neutral-200 text-sm"
-                />
-              </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setResetPwUser(null)}
-                  className="px-4 py-2 rounded-full text-sm font-semibold text-neutral-600 hover:bg-neutral-100 cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={busy || !evaluatePasswordPolicy(resetNewPassword).isValid}
-                  className="px-5 py-2 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
-                >
-                  Reset Password
                 </button>
               </div>
             </form>

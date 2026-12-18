@@ -6,6 +6,7 @@ import httpx
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.security import decrypt_secret, encrypt_secret
 from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
@@ -68,6 +69,18 @@ PROVIDER_DEFAULTS: dict[WorktoolProvider, dict[str, str]] = {
 class ProvisioningOutcome:
     sync_status: str  # synced_live | manual_verified | sync_failed
     detail: str
+
+
+@dataclass(frozen=True)
+class OrgWorktoolProvisioningResult:
+    jira_linked: bool
+    jira_account_id: str
+    jira_status: str  # synced_live | invited_live | manual_verified | skipped
+    jira_detail: str
+    github_linked: bool
+    github_username: str
+    github_status: str  # synced_live | invited_live | manual_verified | skipped
+    github_detail: str
 
 
 @dataclass(frozen=True)
@@ -800,6 +813,231 @@ class IntegrationsService:
             pass
 
         return cached
+
+    # ---------- Org-Level Onboarding Provisioning (Jira Site + GitHub Org Only) ----------
+
+    def provision_org_memberships(
+        self,
+        db: Session,
+        *,
+        email: str,
+        full_name: str,
+        link_jira_site: bool = True,
+        link_github_org: bool = True,
+        github_username: str = "",
+    ) -> OrgWorktoolProvisioningResult:
+        """
+        Links a newly provisioned employee to Surge's company-wide Jira site and
+        GitHub organization ONLY (never specific Jira project spaces or GitHub repos —
+        those remain gated by PM -> IT ProjectResourceAccessRequest).
+        """
+        normalized_email = email.strip().lower()
+        gh_handle = github_username.strip().lstrip("@")
+
+        jira_linked = False
+        jira_account_id = ""
+        jira_status = "skipped"
+        jira_detail = "Jira site linking not selected."
+
+        if link_jira_site:
+            jira_row = integrations_repo.get_by_provider(db, WorktoolProvider.JIRA.value)
+            if (
+                jira_row is None
+                or jira_row.status != ConnectionStatus.CONNECTED.value
+                or not jira_row.secret_encrypted
+                or not jira_row.base_url
+                or not jira_row.account_email
+            ):
+                jira_linked = True
+                jira_status = "manual_verified"
+                jira_detail = "Jira site not live-connected; marked linked for IT manual invite."
+            else:
+                secret = decrypt_secret(jira_row.secret_encrypted)
+                basic = base64.b64encode(
+                    f"{jira_row.account_email}:{secret}".encode("utf-8")
+                ).decode("ascii")
+                headers = {
+                    "Authorization": f"Basic {basic}",
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                }
+                base_url = jira_row.base_url.rstrip("/")
+                try:
+                    with httpx.Client(timeout=10.0) as client:
+                        search_resp = client.get(
+                            f"{base_url}/rest/api/3/user/search",
+                            params={"query": normalized_email},
+                            headers=headers,
+                        )
+                        matches = search_resp.json() if search_resp.status_code == 200 else []
+                        if isinstance(matches, list) and matches:
+                            jira_account_id = str(matches[0].get("accountId") or "")
+                            jira_linked = True
+                            jira_status = "synced_live"
+                            jira_detail = f"Linked to Jira site ({base_url})."
+                        else:
+                            create_resp = client.post(
+                                f"{base_url}/rest/api/3/user",
+                                headers=headers,
+                                json={
+                                    "emailAddress": normalized_email,
+                                    "displayName": full_name.strip() or normalized_email,
+                                    "products": ["jira-software"],
+                                },
+                            )
+                            if create_resp.status_code in (200, 201):
+                                body = create_resp.json()
+                                jira_account_id = str(body.get("accountId") or "")
+                                jira_linked = True
+                                jira_status = "invited_live"
+                                jira_detail = f"Invited to Jira site ({base_url})."
+                            else:
+                                jira_linked = True
+                                jira_status = "manual_verified"
+                                jira_detail = (
+                                    f"Jira site returned HTTP {create_resp.status_code}; "
+                                    "complete site invite in Atlassian Admin."
+                                )
+                except httpx.HTTPError as exc:
+                    jira_linked = True
+                    jira_status = "manual_verified"
+                    jira_detail = f"Jira site unreachable ({exc.__class__.__name__}); recorded for manual invite."
+
+        github_linked = False
+        github_status = "skipped"
+        github_detail = "GitHub org linking not selected."
+
+        if link_github_org:
+            gh_row = integrations_repo.get_by_provider(db, WorktoolProvider.GITHUB.value)
+            if (
+                gh_row is None
+                or gh_row.status != ConnectionStatus.CONNECTED.value
+                or not gh_row.secret_encrypted
+                or not gh_row.organization_name
+            ):
+                github_linked = True
+                github_status = "manual_verified"
+                github_detail = "GitHub org not live-connected; marked linked for IT manual invite."
+            else:
+                secret = decrypt_secret(gh_row.secret_encrypted)
+                org_name = gh_row.organization_name.strip()
+                headers = {
+                    "Authorization": f"Bearer {secret}",
+                    "Accept": "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                }
+                try:
+                    with httpx.Client(timeout=10.0) as client:
+                        invite_payload: dict[str, object] = {"role": "direct_member"}
+                        if gh_handle:
+                            user_resp = client.get(
+                                f"https://api.github.com/users/{gh_handle}", headers=headers
+                            )
+                            if user_resp.status_code == 200 and user_resp.json().get("id"):
+                                invite_payload["invitee_id"] = user_resp.json()["id"]
+                            else:
+                                invite_payload["email"] = normalized_email
+                        else:
+                            invite_payload["email"] = normalized_email
+
+                        inv_resp = client.post(
+                            f"https://api.github.com/orgs/{org_name}/invitations",
+                            headers=headers,
+                            json=invite_payload,
+                        )
+                        if inv_resp.status_code in (200, 201):
+                            github_linked = True
+                            github_status = "invited_live"
+                            github_detail = f"Invited to GitHub org '{org_name}'."
+                        elif inv_resp.status_code == 422 and "already" in inv_resp.text.lower():
+                            github_linked = True
+                            github_status = "synced_live"
+                            github_detail = f"Already a member of GitHub org '{org_name}'."
+                        else:
+                            github_linked = True
+                            github_status = "manual_verified"
+                            github_detail = (
+                                f"GitHub org API returned HTTP {inv_resp.status_code}; "
+                                f"complete invite in org '{org_name}'."
+                            )
+                except httpx.HTTPError as exc:
+                    github_linked = True
+                    github_status = "manual_verified"
+                    github_detail = f"GitHub API unreachable ({exc.__class__.__name__}); recorded for manual invite."
+
+        return OrgWorktoolProvisioningResult(
+            jira_linked=jira_linked,
+            jira_account_id=jira_account_id,
+            jira_status=jira_status,
+            jira_detail=jira_detail,
+            github_linked=github_linked,
+            github_username=gh_handle,
+            github_status=github_status,
+            github_detail=github_detail,
+        )
+
+    def bootstrap_connections_from_env(self, db: Session) -> None:
+        """
+        Idempotently seeds Jira Cloud & GitHub Org connections from backend/.env so
+        worktools stay connected across restarts and fresh local databases.
+        Respects an explicit IT manual disconnect (last_test_status == 'disconnected').
+        """
+        settings = get_settings()
+        changed = False
+
+        jira_url = settings.jira_site_url.strip().rstrip("/")
+        jira_email = settings.jira_admin_email.strip().lower()
+        jira_token = settings.jira_api_token.strip()
+        if jira_url.startswith("https://") and "@" in jira_email and jira_token:
+            row = integrations_repo.get_by_provider(db, WorktoolProvider.JIRA.value)
+            if row is None:
+                row = OrgWorktoolConnection(
+                    provider=WorktoolProvider.JIRA.value,
+                    display_name=PROVIDER_DEFAULTS[WorktoolProvider.JIRA]["display_name"],
+                    auth_mode="api_token",
+                )
+                db.add(row)
+                changed = True
+            if row.last_test_status != "disconnected" and (
+                row.status != ConnectionStatus.CONNECTED.value
+                or not row.secret_encrypted
+                or row.last_test_message == "Loaded from server configuration."
+            ):
+                row.base_url = jira_url
+                row.account_email = jira_email
+                row.secret_encrypted = encrypt_secret(jira_token)
+                row.secret_hint = _mask_secret(jira_token)
+                row.status = ConnectionStatus.CONNECTED.value
+                row.last_test_message = "Loaded from server configuration."
+                changed = True
+
+        gh_org = settings.github_org_name.strip()
+        gh_token = settings.github_api_token.strip()
+        if gh_org and gh_token:
+            row = integrations_repo.get_by_provider(db, WorktoolProvider.GITHUB.value)
+            if row is None:
+                row = OrgWorktoolConnection(
+                    provider=WorktoolProvider.GITHUB.value,
+                    display_name=PROVIDER_DEFAULTS[WorktoolProvider.GITHUB]["display_name"],
+                    auth_mode="api_token",
+                )
+                db.add(row)
+                changed = True
+            if row.last_test_status != "disconnected" and (
+                row.status != ConnectionStatus.CONNECTED.value
+                or not row.secret_encrypted
+                or row.last_test_message == "Loaded from server configuration."
+            ):
+                row.base_url = "https://api.github.com"
+                row.organization_name = gh_org
+                row.secret_encrypted = encrypt_secret(gh_token)
+                row.secret_hint = _mask_secret(gh_token)
+                row.status = ConnectionStatus.CONNECTED.value
+                row.last_test_message = "Loaded from server configuration."
+                changed = True
+
+        if changed:
+            db.commit()
 
 
 integrations_service = IntegrationsService()

@@ -1,20 +1,23 @@
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from typing import Any, Callable
 
 from fastapi import HTTPException, status
+import jwt
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.events import DomainEvent, event_bus
 from app.core.security import (
     create_access_token,
+    create_oauth_state_token,
+    generate_exchange_code,
     generate_refresh_token,
-    hash_password,
     hash_token,
-    validate_password_strength,
-    verify_password,
+    verify_oauth_state_token,
 )
+from app.modules.identity.google_oauth import google_oauth_client
 from app.modules.identity.models import (
     AccountRequest,
     AccountRequestStatus,
@@ -24,6 +27,7 @@ from app.modules.identity.models import (
     DepartmentKind,
     EMPLOYMENT_CONTRACT_DEFAULTS,
     EmploymentType,
+    OAuthExchangeCode,
     RefreshToken,
     SecurityAuditLog,
     User,
@@ -38,10 +42,12 @@ from app.modules.identity.schemas import (
     DemoAccountOut,
     DepartmentHierarchyOut,
     DepartmentSummaryOut,
+    GoogleAuthConfigOut,
     LifecycleRequestCreate,
     OnboardingRequestCreate,
     PrivacySettingsOut,
     PrivacySettingsUpdate,
+    ProvisionWorktoolsRequest,
     SessionOut,
     TokenResponse,
     UserCapabilities,
@@ -72,8 +78,55 @@ class RequestContext:
 
 class IdentityService:
     """
-    Core business logic for Surge's Identity, Hierarchy, Security, RBAC, and PM Elevation module.
+    Core business logic for Surge's Identity, Hierarchy, Security, RBAC, and IT Account Provisioning.
     """
+
+    def __init__(self) -> None:
+        self._org_worktool_provisioner: Callable[..., Any] | None = None
+
+    def register_org_worktool_provisioner(self, provisioner: Callable[..., Any]) -> None:
+        """Registered by main.py from modules/integrations to keep strict module boundaries."""
+        self._org_worktool_provisioner = provisioner
+
+    def _run_org_worktool_provisioning(
+        self,
+        db: Session,
+        *,
+        email: str,
+        full_name: str,
+        link_jira_site: bool,
+        link_github_org: bool,
+        github_username: str,
+    ) -> dict[str, Any]:
+        if self._org_worktool_provisioner is not None:
+            outcome = self._org_worktool_provisioner(
+                db,
+                email=email,
+                full_name=full_name,
+                link_jira_site=link_jira_site,
+                link_github_org=link_github_org,
+                github_username=github_username,
+            )
+            return {
+                "jira_linked": bool(outcome.jira_linked),
+                "jira_account_id": str(outcome.jira_account_id or ""),
+                "jira_status": str(outcome.jira_status),
+                "jira_detail": str(outcome.jira_detail),
+                "github_linked": bool(outcome.github_linked),
+                "github_username": str(outcome.github_username or ""),
+                "github_status": str(outcome.github_status),
+                "github_detail": str(outcome.github_detail),
+            }
+        return {
+            "jira_linked": bool(link_jira_site),
+            "jira_account_id": "",
+            "jira_status": "manual_verified" if link_jira_site else "skipped",
+            "jira_detail": "Marked linked to Jira site." if link_jira_site else "Skipped.",
+            "github_linked": bool(link_github_org),
+            "github_username": github_username.strip().lstrip("@"),
+            "github_status": "manual_verified" if link_github_org else "skipped",
+            "github_detail": "Marked linked to GitHub org." if link_github_org else "Skipped.",
+        }
 
     # ---------- Role & Department Capability Helpers ----------
 
@@ -150,6 +203,13 @@ class IdentityService:
             is_locked=is_locked,
             locked_until=locked_until if is_locked else None,
             failed_login_attempts=user.failed_login_attempts,
+            auth_provider=user.auth_provider or "google_sso",
+            google_linked=bool(user.google_sub),
+            avatar_url=user.avatar_url or "",
+            jira_site_linked=bool(user.jira_site_linked),
+            jira_account_id=user.jira_account_id or "",
+            github_org_linked=bool(user.github_org_linked),
+            github_username=user.github_username or "",
             last_login_at=_as_utc(user.last_login_at),
             created_at=_as_utc(user.created_at) or now,
             privacy=privacy_out,
@@ -227,31 +287,150 @@ class IdentityService:
             user=self.serialize_user(refreshed_user, include_privacy=True),
         )
 
-    def login(self, db: Session, email: str, password: str, ctx: RequestContext) -> TokenResponse:
+    def get_google_auth_config(self) -> GoogleAuthConfigOut:
         settings = get_settings()
-        user = identity_repo.get_user_by_email(db, email)
-        now = _utcnow()
+        allowed = settings.google_allowed_domain_list
+        return GoogleAuthConfigOut(
+            configured=google_oauth_client.is_configured(),
+            redirect_uri=settings.google_oauth_redirect_uri,
+            allowed_domains=allowed,
+            personal_accounts_allowed=len(allowed) == 0,
+        )
 
-        if user is None:
+    def start_google_login(self) -> str:
+        state = create_oauth_state_token()
+        return google_oauth_client.build_authorization_url(state)
+
+    def handle_google_callback(
+        self,
+        db: Session,
+        *,
+        code: str | None,
+        state: str | None,
+        oauth_error: str | None,
+        ctx: RequestContext,
+    ) -> str:
+        """
+        Verifies Google OAuth callback, enforces Surge provisioning & active/lock state,
+        binds Google identity (google_sub), and issues a single-use exchange code.
+        """
+        if oauth_error:
             identity_repo.add_audit_log(
                 db,
-                event_type="auth.login_failed",
-                status="failure",
-                detail="Unknown email address",
-                actor_email=email.strip().lower(),
+                event_type="auth.google_login_denied",
+                status="denied",
+                detail=f"Google sign-in cancelled or denied: {oauth_error}",
+                ip_address=ctx.ip_address,
+                user_agent=ctx.user_agent,
+                metadata_json={"oauth_error": oauth_error},
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Google sign-in was cancelled or denied.",
+            )
+
+        if not code or not state:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Missing Google authorization code or state parameter.",
+            )
+
+        try:
+            verify_oauth_state_token(state)
+        except jwt.InvalidTokenError as exc:
+            identity_repo.add_audit_log(
+                db,
+                event_type="auth.google_state_invalid",
+                status="denied",
+                detail="Invalid or expired Google OAuth state token",
                 ip_address=ctx.ip_address,
                 user_agent=ctx.user_agent,
             )
             db.commit()
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid email or password.",
+                detail="Sign-in session expired or invalid. Please click 'Continue with Google' again.",
+            ) from exc
+
+        google_info = google_oauth_client.exchange_code_for_userinfo(code)
+        if not google_info.email_verified:
+            identity_repo.add_audit_log(
+                db,
+                event_type="auth.google_login_denied",
+                status="denied",
+                detail="Google account email is not verified",
+                actor_email=google_info.email,
+                ip_address=ctx.ip_address,
+                user_agent=ctx.user_agent,
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Your Google account email must be verified before signing in.",
+            )
+
+        settings = get_settings()
+        allowed_domains = settings.google_allowed_domain_list
+        email_domain = google_info.email.rsplit("@", 1)[-1].lower()
+        if allowed_domains and email_domain not in allowed_domains:
+            identity_repo.add_audit_log(
+                db,
+                event_type="auth.google_domain_denied",
+                status="denied",
+                detail=f"Google domain '{email_domain}' is not in allowed domains",
+                actor_email=google_info.email,
+                ip_address=ctx.ip_address,
+                user_agent=ctx.user_agent,
+                metadata_json={"allowed_domains": allowed_domains},
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Only accounts from {', '.join(allowed_domains)} are permitted to sign in.",
+            )
+
+        user = identity_repo.get_user_by_google_sub(db, google_info.sub)
+        if user is None:
+            user = identity_repo.get_user_by_email(db, google_info.email)
+
+        if user is None:
+            identity_repo.add_audit_log(
+                db,
+                event_type="auth.google_login_denied",
+                status="denied",
+                detail=f"No provisioned Surge account found for Google email {google_info.email}",
+                actor_email=google_info.email,
+                ip_address=ctx.ip_address,
+                user_agent=ctx.user_agent,
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"No Surge account is provisioned for {google_info.email}. Contact HR or IT for access.",
+            )
+
+        if user.google_sub and user.google_sub != google_info.sub:
+            identity_repo.add_audit_log(
+                db,
+                event_type="auth.google_sub_mismatch",
+                status="denied",
+                detail="Google subject identifier does not match linked Surge account",
+                actor_user_id=user.id,
+                actor_email=user.email,
+                ip_address=ctx.ip_address,
+                user_agent=ctx.user_agent,
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Google identity mismatch for this account. Contact IT Security.",
             )
 
         if not user.is_active:
             identity_repo.add_audit_log(
                 db,
-                event_type="auth.login_failed",
+                event_type="auth.google_login_denied",
                 status="denied",
                 detail="Account is deactivated",
                 actor_user_id=user.id,
@@ -262,9 +441,10 @@ class IdentityService:
             db.commit()
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="This account has been deactivated. Contact IT or HR.",
+                detail="This Surge account has been deactivated. Contact IT or HR.",
             )
 
+        now = _utcnow()
         locked_until = _as_utc(user.locked_until)
         if locked_until and locked_until > now:
             remaining_mins = max(1, int((locked_until - now).total_seconds() // 60) + 1)
@@ -272,7 +452,7 @@ class IdentityService:
                 db,
                 event_type="auth.login_blocked_locked",
                 status="denied",
-                detail="Login attempted while account is locked",
+                detail="Google SSO login attempted while account is locked",
                 actor_user_id=user.id,
                 actor_email=user.email,
                 ip_address=ctx.ip_address,
@@ -281,56 +461,85 @@ class IdentityService:
             db.commit()
             raise HTTPException(
                 status_code=status.HTTP_423_LOCKED,
-                detail=f"Account temporarily locked after failed logins. Try again in ~{remaining_mins} minute(s) or contact IT.",
+                detail=f"Account is temporarily locked. Try again in ~{remaining_mins} minute(s) or contact IT.",
             )
 
-        if not verify_password(password, user.password_hash):
-            user.failed_login_attempts += 1
-            if user.failed_login_attempts >= settings.max_failed_login_attempts:
-                user.locked_until = now + timedelta(minutes=settings.account_lockout_minutes)
-                identity_repo.add_audit_log(
-                    db,
-                    event_type="auth.account_locked",
-                    status="failure",
-                    detail=f"Account locked after {user.failed_login_attempts} failed attempts",
-                    actor_user_id=user.id,
-                    actor_email=user.email,
-                    ip_address=ctx.ip_address,
-                    user_agent=ctx.user_agent,
-                    metadata_json={"lockout_minutes": settings.account_lockout_minutes},
-                )
-            else:
-                identity_repo.add_audit_log(
-                    db,
-                    event_type="auth.login_failed",
-                    status="failure",
-                    detail="Invalid password",
-                    actor_user_id=user.id,
-                    actor_email=user.email,
-                    ip_address=ctx.ip_address,
-                    user_agent=ctx.user_agent,
-                    metadata_json={"failed_attempts": user.failed_login_attempts},
-                )
-            db.commit()
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid email or password.",
-            )
-
+        user.google_sub = google_info.sub
+        user.auth_provider = "google_sso"
+        if google_info.avatar_url:
+            user.avatar_url = google_info.avatar_url[:500]
         user.failed_login_attempts = 0
         user.locked_until = None
         user.last_login_at = now
+
+        raw_exchange_code = generate_exchange_code()
+        db.add(
+            OAuthExchangeCode(
+                user_id=user.id,
+                code_hash=hash_token(raw_exchange_code),
+                expires_at=now + timedelta(seconds=60),
+            )
+        )
         identity_repo.add_audit_log(
             db,
-            event_type="auth.login_success",
+            event_type="auth.google_login_success",
             status="success",
-            detail="User authenticated via password",
+            detail="User authenticated via Google SSO",
             actor_user_id=user.id,
             actor_email=user.email,
             ip_address=ctx.ip_address,
             user_agent=ctx.user_agent,
+            metadata_json={"hosted_domain": google_info.hosted_domain or "personal_google"},
         )
+        db.commit()
+        return raw_exchange_code
+
+    def exchange_google_code(
+        self, db: Session, raw_code: str, ctx: RequestContext
+    ) -> TokenResponse:
+        row = identity_repo.get_oauth_exchange_code_by_hash(db, hash_token(raw_code))
+        now = _utcnow()
+        if row is None or row.used_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Google sign-in code is invalid or has already been used.",
+            )
+        expires_at = _as_utc(row.expires_at)
+        if expires_at is None or expires_at <= now:
+            row.used_at = now
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Google sign-in code has expired. Please sign in again.",
+            )
+
+        user = identity_repo.get_user_by_id(db, row.user_id)
+        if user is None or not user.is_active:
+            row.used_at = now
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This Surge account is inactive or no longer exists.",
+            )
+
+        row.used_at = now
         return self._issue_session_tokens(db, user, ctx)
+
+    def login(self, db: Session, email: str, password: str, ctx: RequestContext) -> TokenResponse:
+        identity_repo.add_audit_log(
+            db,
+            event_type="auth.password_login_blocked",
+            status="denied",
+            detail="Password login attempted while Google SSO-only authentication is enforced",
+            actor_email=email.strip().lower(),
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Password login is disabled. Please sign in with your Google account.",
+        )
 
     def demo_login(self, db: Session, email: str, ctx: RequestContext) -> TokenResponse:
         settings = get_settings()
@@ -364,16 +573,21 @@ class IdentityService:
         settings = get_settings()
         if not settings.enable_demo_login:
             return []
+        it_email = (settings.bootstrap_it_email or "methulrs@gmail.com").strip().lower()
+        hr_email = (settings.bootstrap_hr_email or "hr.manager@surge.global").strip().lower()
+        intern_email = (settings.bootstrap_intern_email or "maya.fernando@surge.global").strip().lower()
+        tech_email = (settings.bootstrap_tech_manager_email or "tech.manager@surge.global").strip().lower()
+        lead_email = (settings.bootstrap_leadership_email or "elena.vance@surge.global").strip().lower()
         featured_emails = [
-            ("it.manager@surge.global", "IT Security & Access", "Approve HR onboarding/termination requests, unlocks, password resets & Audit Logs"),
-            ("hr.manager@surge.global", "HR Source of Truth", "Submit onboarding/termination requests to IT, edit profiles/contracts & Audit Logs"),
-            ("tech.manager@surge.global", "Sector Manager (Tech)", "Technology roster, create projects & assign sector PMs for Leadership approval"),
-            ("design.manager@surge.global", "Sector Manager (Design)", "Design roster, create projects & assign sector PMs for Leadership approval"),
-            ("alex.rivera@surge.global", "Project Manager (Tech)", "Standalone Technology Project Manager with assigned sector projects"),
-            ("maya.fernando@surge.global", "Intern (30h/wk)", "Technology intern with fixed-term contract & 30h contracted hours"),
-            ("liam.perera@surge.global", "Part-Time (20h/wk)", "Design employee with 20h/wk contracted hours"),
-            ("devon.silva@surge.global", "Consultant (40h/wk)", "Robotics fixed-term consultant (unpaid leave terms)"),
-            ("elena.vance@surge.global", "Leadership", "Confirm/reject Manager project creation requests, org directory & audit overview"),
+            (it_email, "IT Manager", "Approve HR requests, manage Worktools & Access, Audit Logs"),
+            (hr_email, "HR Manager", "Submit onboarding/offboarding requests, edit profiles & Audit Logs"),
+            (tech_email, "Sector Manager (Tech)", "Import Jira projects, staff sector team & manage PMs"),
+            ("design.manager@surge.global", "Sector Manager (Design)", "Design sector roster, Jira projects & staffing"),
+            ("alex.rivera@surge.global", "Project Manager (Tech)", "Assigned Jira projects & IT resource access requests"),
+            (intern_email, "Intern (30h/wk)", "Technology intern (fixed-term, 30h/wk)"),
+            ("liam.perera@surge.global", "Part-Time (20h/wk)", "Design employee (20h/wk)"),
+            ("devon.silva@surge.global", "Consultant (40h/wk)", "Robotics fixed-term consultant"),
+            (lead_email, "Leadership", "Executive directory, projects & security audit overview"),
         ]
         result: list[DemoAccountOut] = []
         for email, badge, summary in featured_emails:
@@ -530,41 +744,10 @@ class IdentityService:
     def change_my_password(
         self, db: Session, actor: User, current_password: str, new_password: str, ctx: RequestContext
     ) -> None:
-        if not verify_password(current_password, actor.password_hash):
-            identity_repo.add_audit_log(
-                db,
-                event_type="auth.password_change_failed",
-                status="failure",
-                detail="Incorrect current password supplied",
-                actor_user_id=actor.id,
-                actor_email=actor.email,
-                ip_address=ctx.ip_address,
-                user_agent=ctx.user_agent,
-            )
-            db.commit()
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Current password is incorrect.",
-            )
-
-        policy_error = validate_password_strength(new_password)
-        if policy_error:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=policy_error)
-
-        actor.password_hash = hash_password(new_password)
-        revoked = identity_repo.revoke_all_user_tokens(db, actor.id)
-        identity_repo.add_audit_log(
-            db,
-            event_type="auth.password_changed",
-            status="success",
-            detail="User changed own password and revoked active sessions",
-            actor_user_id=actor.id,
-            actor_email=actor.email,
-            ip_address=ctx.ip_address,
-            user_agent=ctx.user_agent,
-            metadata_json={"revoked_sessions": revoked},
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Password changes are disabled. Your Surge account authenticates exclusively via Google SSO.",
         )
-        db.commit()
 
     def update_my_privacy(
         self, db: Session, actor: User, payload: PrivacySettingsUpdate, ctx: RequestContext
@@ -816,6 +999,20 @@ class IdentityService:
             db, target_dept, target_role, exclude_user_id=user.id
         )
 
+        if payload.email is not None:
+            normalized_email = payload.email.strip().lower()
+            if normalized_email != user.email.lower():
+                existing_owner = identity_repo.get_user_by_email(db, normalized_email)
+                if existing_owner is not None and existing_owner.id != user.id:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Another Surge account already uses this email address.",
+                    )
+                user.email = normalized_email
+                # Reset Google subject binding so the updated Google account links cleanly on next sign-in
+                user.google_sub = None
+                identity_repo.revoke_all_user_tokens(db, user.id)
+
         if payload.full_name is not None:
             user.full_name = payload.full_name.strip()
         if payload.job_title is not None:
@@ -965,17 +1162,18 @@ class IdentityService:
                 metadata={"attempted_email": payload.email},
             )
 
-        normalized_email = payload.email.strip().lower()
-        if identity_repo.get_user_by_email(db, normalized_email):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="An account with this email address already exists.",
-            )
-        if identity_repo.find_pending_onboarding_by_email(db, normalized_email):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="A pending onboarding request already exists for this email address.",
-            )
+        normalized_email = payload.email.strip().lower() if payload.email else ""
+        if normalized_email:
+            if identity_repo.get_user_by_email(db, normalized_email):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="An account with this email address already exists.",
+                )
+            if identity_repo.find_pending_onboarding_by_email(db, normalized_email):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="A pending onboarding request already exists for this email address.",
+                )
 
         department = identity_repo.get_department_by_code(db, payload.department_code.value)
         if department is None:
@@ -1024,7 +1222,7 @@ class IdentityService:
             db,
             event_type="account_request.onboarding_submitted",
             status="success",
-            detail=f"HR requested new account for {normalized_email} ({department.name} • {payload.role.value})",
+            detail=f"HR requested onboarding for {payload.full_name.strip()} ({department.name} • {payload.role.value})",
             actor_user_id=actor.id,
             actor_email=actor.email,
             ip_address=ctx.ip_address,
@@ -1204,19 +1402,19 @@ class IdentityService:
             assert loaded is not None
             return self.serialize_account_request(loaded)
 
-        # ---- Decision == "approve": execute using HR's source-of-truth details ----
+        # ---- Decision == "approve": IT provisions Google account + Jira site + GitHub org ----
         if req.request_type == AccountRequestType.ONBOARDING.value:
-            if not payload.initial_password:
+            data = dict(req.payload_json or {})
+            email = (
+                payload.provisioned_email.strip().lower()
+                if payload.provisioned_email
+                else str(data.get("email", "")).strip().lower()
+            )
+            if not email:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="IT must set an initial temporary password to approve an onboarding request.",
+                    detail="IT must enter the created Google account email to provision this user.",
                 )
-            pw_err = validate_password_strength(payload.initial_password)
-            if pw_err:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=pw_err)
-
-            data = req.payload_json or {}
-            email = str(data.get("email", "")).strip().lower()
             if identity_repo.get_user_by_email(db, email):
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
@@ -1229,12 +1427,27 @@ class IdentityService:
             role_enum = UserRole(str(data["role"]))
             manager_id = self._validate_hierarchy_rules(db, dept, role_enum)
 
+            full_name = str(data["full_name"])
+            worktool_res = self._run_org_worktool_provisioning(
+                db,
+                email=email,
+                full_name=full_name,
+                link_jira_site=payload.link_jira_site,
+                link_github_org=payload.link_github_org,
+                github_username=payload.github_username,
+            )
+
             start_date_raw = data.get("contract_start_date")
             end_date_raw = data.get("contract_end_date")
             user = User(
                 email=email,
-                full_name=str(data["full_name"]),
-                password_hash=hash_password(payload.initial_password),
+                full_name=full_name,
+                password_hash="!google-sso-only",
+                auth_provider="google_sso",
+                jira_site_linked=worktool_res["jira_linked"],
+                jira_account_id=worktool_res["jira_account_id"],
+                github_org_linked=worktool_res["github_linked"],
+                github_username=worktool_res["github_username"],
                 role=role_enum.value,
                 department_id=dept.id,
                 job_title=str(data.get("job_title", "")),
@@ -1253,17 +1466,32 @@ class IdentityService:
             if role_enum == UserRole.MANAGER:
                 self._sync_department_employee_managers(db, dept.id)
 
+            data["email"] = email
+            data["provisioning"] = {
+                "google_email": email,
+                "jira_site_linked": worktool_res["jira_linked"],
+                "jira_status": worktool_res["jira_status"],
+                "jira_detail": worktool_res["jira_detail"],
+                "github_org_linked": worktool_res["github_linked"],
+                "github_username": worktool_res["github_username"],
+                "github_status": worktool_res["github_status"],
+                "github_detail": worktool_res["github_detail"],
+            }
+            req.payload_json = data
             req.status = AccountRequestStatus.APPROVED.value
             req.reviewed_by_user_id = actor.id
             req.target_user_id = user.id
-            req.review_note = review_note or "Approved and provisioned by IT"
+            req.review_note = review_note or "Provisioned Google account and org worktools by IT"
             req.reviewed_at = now
 
             identity_repo.add_audit_log(
                 db,
                 event_type="user.created",
                 status="success",
-                detail=f"IT approved HR onboarding request and created {user.email} ({dept.name} • {user.role})",
+                detail=(
+                    f"IT provisioned Google SSO account {user.email} ({dept.name} • {user.role}) "
+                    f"[Jira site: {worktool_res['jira_status']}, GitHub org: {worktool_res['github_status']}]"
+                ),
                 actor_user_id=actor.id,
                 actor_email=actor.email,
                 target_user_id=user.id,
@@ -1274,8 +1502,13 @@ class IdentityService:
                     "requested_by_hr": req.requested_by.email,
                     "department": dept.code,
                     "role": user.role,
+                    "auth_provider": "google_sso",
                     "employment_type": user.employment_type,
                     "weekly_capacity_hours": user.weekly_capacity_hours,
+                    "jira_site_linked": worktool_res["jira_linked"],
+                    "jira_status": worktool_res["jira_status"],
+                    "github_org_linked": worktool_res["github_linked"],
+                    "github_status": worktool_res["github_status"],
                 },
             )
             db.commit()
@@ -1381,41 +1614,77 @@ class IdentityService:
         reason: str,
         ctx: RequestContext,
     ) -> dict:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrative password resets are disabled. Authentication is managed exclusively by Google SSO.",
+        )
+
+    def provision_user_org_worktools(
+        self,
+        db: Session,
+        actor: User,
+        user_id: str,
+        payload: ProvisionWorktoolsRequest,
+        ctx: RequestContext,
+    ) -> dict[str, Any]:
         if not self.is_it(actor):
             self._deny(
                 db,
                 actor,
                 ctx,
-                "Only IT staff may perform administrative password resets.",
+                "Only IT staff may link user accounts to the company Jira site and GitHub organization.",
                 target_user_id=user_id,
             )
 
         user = identity_repo.get_user_by_id(db, user_id)
         if user is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+        if not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot link worktools for a deactivated account.",
+            )
 
-        policy_error = validate_password_strength(new_password)
-        if policy_error:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=policy_error)
+        effective_gh = payload.github_username.strip() or user.github_username
+        res = self._run_org_worktool_provisioning(
+            db,
+            email=user.email,
+            full_name=user.full_name,
+            link_jira_site=payload.link_jira_site,
+            link_github_org=payload.link_github_org,
+            github_username=effective_gh,
+        )
+        if payload.link_jira_site:
+            user.jira_site_linked = res["jira_linked"]
+            if res["jira_account_id"]:
+                user.jira_account_id = res["jira_account_id"]
+        if payload.link_github_org:
+            user.github_org_linked = res["github_linked"]
+            if res["github_username"]:
+                user.github_username = res["github_username"]
 
-        user.password_hash = hash_password(new_password)
-        user.failed_login_attempts = 0
-        user.locked_until = None
-        revoked = identity_repo.revoke_all_user_tokens(db, user.id)
         identity_repo.add_audit_log(
             db,
-            event_type="user.password_reset",
+            event_type="user.org_worktools_linked",
             status="success",
-            detail=f"IT reset password for {user.email}: {reason}",
+            detail=(
+                f"IT linked org worktools for {user.email} "
+                f"[Jira site: {res['jira_status']}, GitHub org: {res['github_status']}]"
+            ),
             actor_user_id=actor.id,
             actor_email=actor.email,
             target_user_id=user.id,
             ip_address=ctx.ip_address,
             user_agent=ctx.user_agent,
-            metadata_json={"reason": reason, "revoked_sessions": revoked},
+            metadata_json={**res, "note": payload.note.strip()},
         )
         db.commit()
-        return {"message": f"Password reset for {user.email}. {revoked} active session(s) revoked."}
+        refreshed = identity_repo.get_user_by_id(db, user.id)
+        assert refreshed is not None
+        return {
+            "user": self.serialize_user(refreshed),
+            "provisioning": res,
+        }
 
     def revoke_user_sessions_by_it(
         self, db: Session, actor: User, user_id: str, ctx: RequestContext

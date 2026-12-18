@@ -1,49 +1,69 @@
 import React, { useEffect, useState } from "react";
-import { ArrowRight, Lock, Mail, ShieldCheck, Sparkles, Users } from "lucide-react";
+import { AlertTriangle, ShieldCheck, Sparkles, Users } from "lucide-react";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import { SurgeLogo } from "../../shared/components/SurgeLogo";
-import type { DemoAccount } from "../../shared/types";
+import type { DemoAccount, GoogleAuthConfig } from "../../shared/types";
 import { useAuth } from "./AuthContext";
 
+const GoogleIcon: React.FC<{ className?: string }> = ({ className = "w-5 h-5" }) => (
+  <svg className={className} viewBox="0 0 24 24" aria-hidden="true">
+    <path
+      fill="#4285F4"
+      d="M23.745 12.27c0-.79-.07-1.54-.19-2.27h-11.3v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"
+    />
+    <path
+      fill="#34A853"
+      d="M12.255 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96h-3.98v3.09C3.515 21.3 7.565 24 12.255 24z"
+    />
+    <path
+      fill="#FBBC05"
+      d="M5.525 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62h-3.98a11.86 11.86 0 000 10.76l3.98-3.09z"
+    />
+    <path
+      fill="#EA4335"
+      d="M12.255 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C18.205 1.19 15.495 0 12.255 0c-4.69 0-8.74 2.7-10.71 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"
+    />
+  </svg>
+);
+
 export const LoginPage: React.FC = () => {
-  const { login, demoLogin } = useAuth();
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-  const [demoLoadingEmail, setDemoLoadingEmail] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const { authError, clearAuthError, demoLogin } = useAuth();
+  const [config, setConfig] = useState<GoogleAuthConfig | null>(null);
   const [demoAccounts, setDemoAccounts] = useState<DemoAccount[]>([]);
+  const [redirecting, setRedirecting] = useState(false);
+  const [demoLoadingEmail, setDemoLoadingEmail] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<string | null>(null);
 
   useEffect(() => {
+    apiRequest<GoogleAuthConfig>("/api/auth/google/config", {}, { skipAuthRetry: true })
+      .then(setConfig)
+      .catch(() => setConfig(null));
     apiRequest<DemoAccount[]>("/api/auth/demo-accounts", {}, { skipAuthRetry: true })
       .then(setDemoAccounts)
       .catch(() => setDemoAccounts([]));
   }, []);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setSubmitting(true);
-    try {
-      await login(email.trim(), password);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.detail : "Unable to sign in. Please try again.");
-    } finally {
-      setSubmitting(false);
-    }
+  const handleGoogleSignIn = () => {
+    clearAuthError();
+    setLocalError(null);
+    setRedirecting(true);
+    window.location.href = "/api/auth/google/login";
   };
 
-  const handleDemoLogin = async (demoEmail: string) => {
-    setError(null);
-    setDemoLoadingEmail(demoEmail);
+  const handleDemoLogin = async (email: string) => {
+    clearAuthError();
+    setLocalError(null);
+    setDemoLoadingEmail(email);
     try {
-      await demoLogin(demoEmail);
+      await demoLogin(email);
     } catch (err) {
-      setError(err instanceof ApiError ? err.detail : "Demo login failed.");
+      setLocalError(err instanceof ApiError ? err.detail : "Demo login failed.");
     } finally {
       setDemoLoadingEmail(null);
     }
   };
+
+  const displayError = localError || authError;
 
   return (
     <div className="min-h-screen grid grid-cols-1 lg:grid-cols-12 bg-[#F7F7F8]">
@@ -67,123 +87,93 @@ export const LoginPage: React.FC = () => {
           </div>
 
           <p className="text-sm sm:text-[15px] text-white/75 leading-relaxed mb-8">
-            Built across Surge&apos;s four client sectors — Design, Marketing, Technology, and
-            Robotics — alongside HR, IT, and Leadership with hardened role isolation.
+            Unified time tracking, projects, and leave management across Surge&apos;s sectors and
+            internal teams.
           </p>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
             <div className="rounded-xl bg-white/[0.07] border border-white/10 p-3.5 backdrop-blur-sm">
               <div className="flex items-center gap-2 font-semibold text-white mb-1">
                 <ShieldCheck className="w-4 h-4 text-[#E91D27]" />
-                Hardened Auth &amp; Audit
+                Google SSO
               </div>
               <p className="text-white/65 leading-relaxed">
-                bcrypt hashing, rotating JWT sessions with replay detection &amp; brute-force lockouts.
+                Protected by organization single sign-on and session auditing.
               </p>
             </div>
             <div className="rounded-xl bg-white/[0.07] border border-white/10 p-3.5 backdrop-blur-sm">
               <div className="flex items-center gap-2 font-semibold text-white mb-1">
                 <Users className="w-4 h-4 text-[#E91D27]" />
-                Surge Org &amp; Roles
+                Role-Scoped Access
               </div>
               <p className="text-white/65 leading-relaxed">
-                7-unit hierarchy, HR &rarr; IT onboarding/termination &amp; standalone sector PM roles.
+                Tailored workspaces for Sectors, HR, IT, and Leadership.
               </p>
             </div>
           </div>
         </div>
 
         <div className="relative z-10 flex items-center justify-between text-xs text-white/50 pt-6 border-t border-white/10">
-          <span>Surge Global &bull; Modular Monolith</span>
-          <span>Part 1 &mdash; Identity &amp; Account Portals</span>
+          <span>Surge Global</span>
+          <span>Smart Time &amp; Leave</span>
         </div>
       </div>
 
-      {/* Right Login & Demo Persona Workspace */}
+      {/* Right Google SSO + Dev Demo Workspace */}
       <div className="lg:col-span-7 flex items-center justify-center p-6 sm:p-10 lg:p-14">
-        <div className="w-full max-w-2xl space-y-8">
-          {/* Standard JWT Login Card */}
+        <div className="w-full max-w-2xl space-y-6">
           <div className="bg-white rounded-2xl border border-neutral-200/90 shadow-xs p-7 sm:p-9">
             <div className="mb-6">
-              <h2 className="font-display text-2xl font-bold text-[#171717]">
+              <h2 className="font-display text-2xl sm:text-3xl font-extrabold text-[#171717]">
                 Sign in to Surge
               </h2>
               <p className="text-sm text-neutral-500 mt-1">
-                Use your Surge Global work email and password to access your portal.
+                Use your Surge Google account to continue.
               </p>
             </div>
 
-            {error && (
-              <div className="mb-5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-                {error}
+            {displayError && (
+              <div className="mb-5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div>{displayError}</div>
               </div>
             )}
 
-            <form onSubmit={handleSubmit} className="space-y-4">
-              <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-neutral-500 mb-1.5">
-                  Work Email
-                </label>
-                <div className="relative">
-                  <Mail className="w-4 h-4 text-neutral-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="email"
-                    required
-                    autoComplete="email"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="name@surge.global"
-                    className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-neutral-200 bg-[#FAFAFB] text-sm text-[#171717] focus:outline-none focus:bg-white focus:border-[#171717] transition"
-                  />
-                </div>
-              </div>
+            <button
+              type="button"
+              disabled={redirecting || (config !== null && !config.configured)}
+              onClick={handleGoogleSignIn}
+              className="w-full inline-flex items-center justify-center gap-3 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-sm font-semibold px-6 py-3.5 transition-colors disabled:opacity-50 cursor-pointer shadow-xs"
+            >
+              <span className="bg-white rounded-full p-1 flex items-center justify-center">
+                <GoogleIcon className="w-4 h-4" />
+              </span>
+              {redirecting ? "Redirecting to Google..." : "Continue with Google"}
+            </button>
 
-              <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-neutral-500 mb-1.5">
-                  Password
-                </label>
-                <div className="relative">
-                  <Lock className="w-4 h-4 text-neutral-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="password"
-                    required
-                    autoComplete="current-password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="••••••••"
-                    className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-neutral-200 bg-[#FAFAFB] text-sm text-[#171717] focus:outline-none focus:bg-white focus:border-[#171717] transition"
-                  />
-                </div>
-              </div>
+            <p className="mt-4 text-center text-xs text-neutral-400">
+              Need access? Contact HR or IT to provision your account.
+            </p>
 
-              <div className="pt-1 flex items-center justify-between gap-4">
-                <span className="text-xs text-neutral-400">
-                  Demo password for manual testing: <code className="text-neutral-600 font-medium">SurgeGlobal2026!</code>
-                </span>
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="inline-flex items-center gap-2 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-sm font-semibold px-6 py-2.5 transition-colors disabled:opacity-50 cursor-pointer"
-                >
-                  {submitting ? "Signing in..." : "Sign in"}
-                  <ArrowRight className="w-4 h-4" />
-                </button>
+            {config && !config.configured && (
+              <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900">
+                Google SSO is not configured on this server yet. Contact IT.
               </div>
-            </form>
+            )}
           </div>
 
-          {/* Environment-Gated One-Click Demo Personas */}
+          {/* Environment-Gated One-Click Demo Role Access */}
           {demoAccounts.length > 0 && (
             <div className="bg-white rounded-2xl border border-neutral-200/90 shadow-xs p-6 sm:p-7">
               <div className="flex items-center justify-between gap-3 mb-4">
                 <div className="flex items-center gap-2">
                   <Sparkles className="w-4 h-4 text-[#E91D27]" />
                   <h3 className="font-display text-sm font-bold text-[#171717]">
-                    One-Click Demo Role Access
+                    Demo Role Access
                   </h3>
                 </div>
                 <span className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-neutral-100 text-neutral-600">
-                  Dev / Demo Mode
+                  Dev Mode
                 </span>
               </div>
 
@@ -195,7 +185,7 @@ export const LoginPage: React.FC = () => {
                       key={acc.email}
                       type="button"
                       disabled={demoLoadingEmail !== null}
-                      onClick={() => handleDemoLogin(acc.email)}
+                      onClick={() => void handleDemoLogin(acc.email)}
                       className="text-left p-3 rounded-xl border border-neutral-200 hover:border-[#E91D27] hover:bg-[#E91D27]/[0.03] transition group cursor-pointer disabled:opacity-60"
                     >
                       <div className="flex items-center justify-between gap-1.5 mb-1">

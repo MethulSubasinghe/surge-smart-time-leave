@@ -2,7 +2,7 @@ from datetime import date
 
 from sqlalchemy.orm import Session
 
-from app.core.security import hash_password
+from app.core.config import get_settings
 from app.modules.identity.models import (
     AccountRequest,
     AccountRequestStatus,
@@ -74,7 +74,8 @@ SURGE_DEPARTMENTS = [
 
 
 def seed_surge_organization(db: Session) -> None:
-    """Idempotently seeds Surge's 7 organizational units, managers, employees, and sample PM elevation."""
+    """Idempotently seeds Surge's 7 organizational units and Google SSO accounts."""
+    settings = get_settings()
     dept_map: dict[str, Department] = {}
     for code, name, kind, has_manager, description in SURGE_DEPARTMENTS:
         dept = identity_repo.get_department_by_code(db, code.value)
@@ -90,8 +91,6 @@ def seed_surge_organization(db: Session) -> None:
             db.flush()
         dept_map[code.value] = dept
 
-    demo_pw_hash = hash_password(DEFAULT_DEMO_PASSWORD)
-
     def ensure_user(
         *,
         email: str,
@@ -105,14 +104,16 @@ def seed_surge_organization(db: Session) -> None:
         contract_end: date | None = None,
         manager: User | None = None,
     ) -> User:
-        existing = identity_repo.get_user_by_email(db, email)
+        normalized_email = email.strip().lower()
+        existing = identity_repo.get_user_by_email(db, normalized_email)
         if existing is not None:
             return existing
         defaults = EMPLOYMENT_CONTRACT_DEFAULTS[employment_type]
         user = User(
-            email=email.lower(),
+            email=normalized_email,
             full_name=full_name,
-            password_hash=demo_pw_hash,
+            password_hash="!google-sso-only",
+            auth_provider="google_sso",
             role=role.value,
             department_id=dept_map[dept_code.value].id,
             job_title=job_title,
@@ -129,9 +130,53 @@ def seed_surge_organization(db: Session) -> None:
         db.add(UserPrivacySetting(user_id=user.id))
         return user
 
+    # Resolve optional bootstrap Google emails (temporary personal Google accounts as business accounts)
+    it_mgr_email = (settings.bootstrap_it_email or "methulrs@gmail.com").strip().lower()
+    hr_mgr_email = (settings.bootstrap_hr_email or "hr.manager@surge.global").strip().lower()
+    hr_mgr_name = (settings.bootstrap_hr_name or "Nadia Perera").strip()
+    intern_email = (settings.bootstrap_intern_email or "maya.fernando@surge.global").strip().lower()
+    intern_name = (settings.bootstrap_intern_name or "Maya Fernando").strip()
+    lead_email = (settings.bootstrap_leadership_email or "elena.vance@surge.global").strip().lower()
+    tech_mgr_email = (settings.bootstrap_tech_manager_email or "tech.manager@surge.global").strip().lower()
+
+    # Migrate legacy seeded emails if bootstrap env overrides are configured on an existing dev DB
+    legacy_it = identity_repo.get_user_by_email(db, "it.manager@surge.global")
+    if (
+        legacy_it is not None
+        and it_mgr_email != "it.manager@surge.global"
+        and identity_repo.get_user_by_email(db, it_mgr_email) is None
+    ):
+        legacy_it.email = it_mgr_email
+        legacy_it.google_sub = None
+        if it_mgr_email == "methulrs@gmail.com":
+            legacy_it.full_name = "Methul Subasinghe"
+        db.flush()
+
+    legacy_hr = identity_repo.get_user_by_email(db, "hr.manager@surge.global")
+    if (
+        legacy_hr is not None
+        and hr_mgr_email != "hr.manager@surge.global"
+        and identity_repo.get_user_by_email(db, hr_mgr_email) is None
+    ):
+        legacy_hr.email = hr_mgr_email
+        legacy_hr.full_name = hr_mgr_name
+        legacy_hr.google_sub = None
+        db.flush()
+
+    legacy_intern = identity_repo.get_user_by_email(db, "maya.fernando@surge.global")
+    if (
+        legacy_intern is not None
+        and intern_email != "maya.fernando@surge.global"
+        and identity_repo.get_user_by_email(db, intern_email) is None
+    ):
+        legacy_intern.email = intern_email
+        legacy_intern.full_name = intern_name
+        legacy_intern.google_sub = None
+        db.flush()
+
     # 1. Leadership (executive only — no department manager, no standard employees)
     leadership_user = ensure_user(
-        email="elena.vance@surge.global",
+        email=lead_email,
         full_name="Elena Vance",
         role=UserRole.LEADERSHIP,
         dept_code=DepartmentCode.LEADERSHIP,
@@ -141,16 +186,16 @@ def seed_surge_organization(db: Session) -> None:
 
     # 2. Internal Department Managers (IT & HR)
     it_manager = ensure_user(
-        email="it.manager@surge.global",
-        full_name="Marcus Patel",
+        email=it_mgr_email,
+        full_name="Methul Subasinghe" if it_mgr_email == "methulrs@gmail.com" else "Marcus Patel",
         role=UserRole.MANAGER,
         dept_code=DepartmentCode.IT,
         job_title="Head of IT & Security",
         contract_start=date(2023, 3, 1),
     )
     hr_manager = ensure_user(
-        email="hr.manager@surge.global",
-        full_name="Nadia Perera",
+        email=hr_mgr_email,
+        full_name=hr_mgr_name,
         role=UserRole.MANAGER,
         dept_code=DepartmentCode.HR,
         job_title="People Operations Manager",
@@ -195,7 +240,7 @@ def seed_surge_organization(db: Session) -> None:
         contract_start=date(2023, 6, 1),
     )
     tech_manager = ensure_user(
-        email="tech.manager@surge.global",
+        email=tech_mgr_email,
         full_name="Sarah Chen",
         role=UserRole.MANAGER,
         dept_code=DepartmentCode.TECHNOLOGY,
@@ -212,19 +257,20 @@ def seed_surge_organization(db: Session) -> None:
     )
 
     # 4. Sector Project Managers & Employees across all 4 employment types
-    alex_pm = ensure_user(
-        email="alex.rivera@surge.global",
-        full_name="Alex Rivera",
-        role=UserRole.PROJECT_MANAGER,
-        dept_code=DepartmentCode.TECHNOLOGY,
-        job_title="Technical Project Manager",
-        employment_type=EmploymentType.FULL_TIME,
-        contract_start=date(2024, 1, 8),
-        manager=tech_manager,
-    )
-    maya_emp = ensure_user(
-        email="maya.fernando@surge.global",
-        full_name="Maya Fernando",
+    if settings.seed_alex_rivera:
+        ensure_user(
+            email="alex.rivera@surge.global",
+            full_name="Alex Rivera",
+            role=UserRole.PROJECT_MANAGER,
+            dept_code=DepartmentCode.TECHNOLOGY,
+            job_title="Technical Project Manager",
+            employment_type=EmploymentType.FULL_TIME,
+            contract_start=date(2024, 1, 8),
+            manager=tech_manager,
+        )
+    ensure_user(
+        email=intern_email,
+        full_name=intern_name,
         role=UserRole.EMPLOYEE,
         dept_code=DepartmentCode.TECHNOLOGY,
         job_title="Software Engineering Intern",

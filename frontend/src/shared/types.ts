@@ -66,10 +66,24 @@ export interface User {
   is_locked: boolean;
   locked_until?: string | null;
   failed_login_attempts: number;
+  auth_provider?: string;
+  google_linked?: boolean;
+  avatar_url?: string;
+  jira_site_linked?: boolean;
+  jira_account_id?: string;
+  github_org_linked?: boolean;
+  github_username?: string;
   last_login_at?: string | null;
   created_at: string;
   privacy?: PrivacySettings | null;
   capabilities: UserCapabilities;
+}
+
+export interface GoogleAuthConfig {
+  configured: boolean;
+  redirect_uri: string;
+  allowed_domains: string[];
+  personal_accounts_allowed: boolean;
 }
 
 export interface TokenResponse {

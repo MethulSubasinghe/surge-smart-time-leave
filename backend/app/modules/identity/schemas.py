@@ -67,10 +67,28 @@ class UserOut(BaseModel):
     is_locked: bool
     locked_until: datetime | None = None
     failed_login_attempts: int
+    auth_provider: str = "google_sso"
+    google_linked: bool = False
+    avatar_url: str = ""
+    jira_site_linked: bool = False
+    jira_account_id: str = ""
+    github_org_linked: bool = False
+    github_username: str = ""
     last_login_at: datetime | None = None
     created_at: datetime
     privacy: PrivacySettingsOut | None = None
     capabilities: UserCapabilities | None = None
+
+
+class GoogleAuthConfigOut(BaseModel):
+    configured: bool
+    redirect_uri: str
+    allowed_domains: list[str] = Field(default_factory=list)
+    personal_accounts_allowed: bool = True
+
+
+class GoogleExchangeRequest(BaseModel):
+    code: str = Field(..., min_length=10, max_length=256)
 
 
 class LoginRequest(BaseModel):
@@ -136,6 +154,7 @@ class UserCreateRequest(BaseModel):
 
 
 class UserUpdateRequest(BaseModel):
+    email: EmailStr | None = None
     full_name: str | None = Field(default=None, min_length=2, max_length=160)
     job_title: str | None = Field(default=None, max_length=120)
     role: UserRole | None = None
@@ -183,7 +202,7 @@ class DepartmentHierarchyOut(BaseModel):
 
 
 class OnboardingRequestCreate(BaseModel):
-    email: EmailStr
+    email: EmailStr | None = None
     full_name: str = Field(..., min_length=2, max_length=160)
     role: UserRole
     department_code: DepartmentCode
@@ -204,8 +223,19 @@ class LifecycleRequestCreate(BaseModel):
 
 class AccountRequestReview(BaseModel):
     decision: str = Field(..., pattern="^(approve|reject)$")
-    initial_password: str | None = Field(default=None, min_length=12, max_length=128)
+    provisioned_email: EmailStr | None = None
+    link_jira_site: bool = True
+    link_github_org: bool = True
+    github_username: str = Field(default="", max_length=120)
+    initial_password: str | None = Field(default=None, max_length=128)
     review_note: str = Field(default="", max_length=255)
+
+
+class ProvisionWorktoolsRequest(BaseModel):
+    link_jira_site: bool = True
+    link_github_org: bool = True
+    github_username: str = Field(default="", max_length=120)
+    note: str = Field(default="", max_length=255)
 
 
 class AccountRequestOut(BaseModel):

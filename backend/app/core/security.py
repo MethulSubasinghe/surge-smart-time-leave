@@ -92,6 +92,38 @@ def decode_access_token(token: str) -> dict[str, Any]:
     return payload
 
 
+def create_oauth_state_token(expires_minutes: int = 10) -> str:
+    """Signed short-lived CSRF state token for Google OAuth 2.0 redirects."""
+    settings = get_settings()
+    now = datetime.now(timezone.utc)
+    exp = now + timedelta(minutes=expires_minutes)
+    payload: dict[str, Any] = {
+        "iss": "surge-time-leave",
+        "type": "google_oauth_state",
+        "nonce": secrets.token_urlsafe(24),
+        "iat": int(now.timestamp()),
+        "exp": int(exp.timestamp()),
+    }
+    return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+
+
+def verify_oauth_state_token(state: str) -> dict[str, Any]:
+    settings = get_settings()
+    payload = jwt.decode(
+        state,
+        settings.jwt_secret_key,
+        algorithms=[settings.jwt_algorithm],
+        issuer="surge-time-leave",
+    )
+    if payload.get("type") != "google_oauth_state":
+        raise jwt.InvalidTokenError("Invalid OAuth state token.")
+    return payload
+
+
+def generate_exchange_code() -> str:
+    return secrets.token_urlsafe(36)
+
+
 def _get_fernet() -> Fernet:
     """Derives a valid 32-byte urlsafe base64 Fernet key from settings."""
     settings = get_settings()

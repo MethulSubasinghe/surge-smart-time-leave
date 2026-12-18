@@ -4,11 +4,13 @@ from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import get_settings
-from app.core.database import Base, SessionLocal, engine
+from app.core.database import Base, SessionLocal, engine, ensure_schema_columns
 from app.modules.identity import models as _identity_models  # noqa: F401
 from app.modules.identity.router import router as identity_router
+from app.modules.identity.service import identity_service
 from app.modules.integrations import models as _integrations_models  # noqa: F401
 from app.modules.integrations.router import router as integrations_router
+from app.modules.integrations.service import integrations_service
 from app.modules.projects import models as _projects_models  # noqa: F401
 from app.modules.projects.router import router as projects_router
 from app.seed import seed_surge_organization
@@ -18,12 +20,14 @@ from app.seed import seed_surge_organization
 async def lifespan(_app: FastAPI):
     settings = get_settings()
     Base.metadata.create_all(bind=engine)
-    if settings.seed_demo_data:
-        db = SessionLocal()
-        try:
+    ensure_schema_columns(engine)
+    db = SessionLocal()
+    try:
+        if settings.seed_demo_data:
             seed_surge_organization(db)
-        finally:
-            db.close()
+        integrations_service.bootstrap_connections_from_env(db)
+    finally:
+        db.close()
     yield
 
 
@@ -62,7 +66,8 @@ def create_app() -> FastAPI:
             "environment": settings.environment,
         }
 
-    # Wire vertical domain modules
+    # Wire vertical domain modules & org-level worktool provisioning callback
+    identity_service.register_org_worktool_provisioner(integrations_service.provision_org_memberships)
     app.include_router(identity_router)
     app.include_router(integrations_router)
     app.include_router(projects_router)

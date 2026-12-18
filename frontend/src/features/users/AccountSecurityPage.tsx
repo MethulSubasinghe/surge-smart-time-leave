@@ -2,18 +2,14 @@ import React, { useCallback, useEffect, useState } from "react";
 import {
   CheckCircle2,
   EyeOff,
-  KeyRound,
   Laptop,
   LogOut,
   ShieldAlert,
+  ShieldCheck,
   SlidersHorizontal,
   Trash2,
 } from "lucide-react";
 import { ApiError, apiRequest } from "../../shared/api/client";
-import {
-  evaluatePasswordPolicy,
-  PasswordPolicyChecklist,
-} from "../../shared/components/PasswordPolicyChecklist";
 import {
   EMPLOYMENT_DEFAULTS,
   ROLE_LABELS,
@@ -23,15 +19,10 @@ import {
 import { useAuth } from "../auth/AuthContext";
 
 export const AccountSecurityPage: React.FC = () => {
-  const { user, refreshUser, logout, logoutAll } = useAuth();
+  const { user, refreshUser, logoutAll } = useAuth();
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [privacy, setPrivacy] = useState<PrivacySettings | null>(user?.privacy ?? null);
   const [savingPrivacy, setSavingPrivacy] = useState(false);
-
-  const [currentPassword, setCurrentPassword] = useState("");
-  const [newPassword, setNewPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
-  const [pwSaving, setPwSaving] = useState(false);
 
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -74,34 +65,6 @@ export const AccountSecurityPage: React.FC = () => {
     }
   };
 
-  const handleChangePassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setMessage(null);
-    if (newPassword !== confirmPassword) {
-      setError("New password and confirmation do not match.");
-      return;
-    }
-    setPwSaving(true);
-    try {
-      await apiRequest<{ message: string }>("/api/auth/me/password", {
-        method: "PUT",
-        body: JSON.stringify({
-          current_password: currentPassword,
-          new_password: newPassword,
-        }),
-      });
-      setCurrentPassword("");
-      setNewPassword("");
-      setConfirmPassword("");
-      await logout();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.detail : "Failed to change password.");
-    } finally {
-      setPwSaving(false);
-    }
-  };
-
   const handleRevokeSession = async (sessionId: string) => {
     setError(null);
     setMessage(null);
@@ -128,7 +91,7 @@ export const AccountSecurityPage: React.FC = () => {
             Account, Privacy &amp; Active Sessions
           </h1>
           <p className="text-sm text-neutral-500 mt-1">
-            Control what work tools may suggest timesheet entries, rotate your password, and manage signed-in devices.
+            Control what work tools may suggest timesheet entries, review your Google SSO identity, and manage signed-in devices.
           </p>
         </div>
       </div>
@@ -276,55 +239,40 @@ export const AccountSecurityPage: React.FC = () => {
           )}
         </div>
 
-        {/* Right Column: Password Change + Active Sessions */}
+        {/* Right Column: Google SSO Status + Active Sessions */}
         <div className="lg:col-span-5 space-y-6">
-          {/* Change Password */}
+          {/* Google SSO Authentication Card */}
           <div className="bg-white rounded-2xl border border-neutral-200/90 p-6">
-            <div className="flex items-center gap-2 mb-1">
-              <KeyRound className="w-4 h-4 text-[#E91D27]" />
-              <h2 className="font-display text-base font-bold text-[#171717]">
-                Change Password
-              </h2>
-            </div>
-            <p className="text-xs text-neutral-500 mb-4">
-              Must be at least 12 characters with uppercase, lowercase, a number, and a symbol.
-              Changing your password revokes all active sessions.
-            </p>
-
-            <form onSubmit={handleChangePassword} className="space-y-3">
-              <input
-                type="password"
-                required
-                placeholder="Current password"
-                value={currentPassword}
-                onChange={(e) => setCurrentPassword(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-neutral-200 bg-[#FAFAFB] text-sm focus:outline-none focus:border-[#171717]"
-              />
-              <input
-                type="password"
-                required
-                placeholder="New password (e.g. SurgeNew#2026!)"
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-neutral-200 bg-[#FAFAFB] text-sm focus:outline-none focus:border-[#171717]"
-              />
-              <PasswordPolicyChecklist password={newPassword} />
-              <input
-                type="password"
-                required
-                placeholder="Confirm new password"
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-neutral-200 bg-[#FAFAFB] text-sm focus:outline-none focus:border-[#171717]"
-              />
-              <button
-                type="submit"
-                disabled={pwSaving || !evaluatePasswordPolicy(newPassword).isValid}
-                className="w-full rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-sm font-semibold py-2.5 transition-colors disabled:opacity-50 cursor-pointer"
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-[#E91D27]" />
+                <h2 className="font-display text-base font-bold text-[#171717]">
+                  Google Single Sign-On
+                </h2>
+              </div>
+              <span
+                className={`text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full ${
+                  user.google_linked
+                    ? "bg-emerald-50 text-emerald-700"
+                    : "bg-amber-50 text-amber-700"
+                }`}
               >
-                {pwSaving ? "Updating password..." : "Update Password & Sign Out"}
-              </button>
-            </form>
+                {user.google_linked ? "Verified & Linked" : "Pending Link"}
+              </span>
+            </div>
+            <p className="text-xs text-neutral-500 leading-relaxed mb-4">
+              Your account authenticates via Google SSO.
+            </p>
+            <div className="rounded-xl bg-[#F7F7F8] border border-neutral-200/80 p-3.5 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-neutral-500">Provider</span>
+                <span className="font-semibold text-[#171717]">Google OAuth 2.0 / OIDC</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-neutral-500">Linked Email</span>
+                <span className="font-semibold text-[#171717] truncate">{user.email}</span>
+              </div>
+            </div>
           </div>
 
           {/* Active Sessions */}

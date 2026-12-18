@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
 import {
+  ApiError,
   apiRequest,
   clearSessionTokens,
   getStoredAccessToken,
@@ -11,7 +12,8 @@ import type { TokenResponse, User } from "../../shared/types";
 interface AuthContextValue {
   user: User | null;
   loading: boolean;
-  login: (email: string, password: string) => Promise<void>;
+  authError: string | null;
+  clearAuthError: () => void;
   demoLogin: (email: string) => Promise<void>;
   logout: () => Promise<void>;
   logoutAll: () => Promise<void>;
@@ -23,6 +25,11 @@ const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const clearAuthError = useCallback(() => {
+    setAuthError(null);
+  }, []);
 
   const handleForceLogout = useCallback(() => {
     clearSessionTokens();
@@ -40,6 +47,53 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   useEffect(() => {
     const bootstrap = async () => {
+      const params = new URLSearchParams(window.location.search);
+      const googleCode = params.get("google_code");
+      const callbackError = params.get("auth_error");
+
+      if (googleCode || callbackError) {
+        params.delete("google_code");
+        params.delete("auth_error");
+        const cleanQuery = params.toString();
+        const cleanUrl = `${window.location.pathname}${cleanQuery ? `?${cleanQuery}` : ""}${window.location.hash}`;
+        window.history.replaceState({}, document.title, cleanUrl);
+      }
+
+      if (callbackError) {
+        clearSessionTokens();
+        setUser(null);
+        setAuthError(callbackError);
+        setLoading(false);
+        return;
+      }
+
+      if (googleCode) {
+        try {
+          const data = await apiRequest<TokenResponse>(
+            "/api/auth/google/exchange",
+            {
+              method: "POST",
+              body: JSON.stringify({ code: googleCode }),
+            },
+            { skipAuthRetry: true }
+          );
+          setSessionTokens(data.access_token, data.refresh_token);
+          setUser(data.user);
+          setAuthError(null);
+        } catch (err) {
+          clearSessionTokens();
+          setUser(null);
+          setAuthError(
+            err instanceof ApiError
+              ? err.detail
+              : "Google sign-in could not be completed. Please try again."
+          );
+        } finally {
+          setLoading(false);
+        }
+        return;
+      }
+
       const token = getStoredAccessToken();
       if (!token) {
         setLoading(false);
@@ -57,19 +111,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     void bootstrap();
   }, [refreshUser]);
 
-  const login = useCallback(async (email: string, password: string) => {
-    const data = await apiRequest<TokenResponse>(
-      "/api/auth/login",
-      {
-        method: "POST",
-        body: JSON.stringify({ email, password }),
-      },
-      { skipAuthRetry: true }
-    );
-    setSessionTokens(data.access_token, data.refresh_token);
-    setUser(data.user);
-  }, []);
-
   const demoLogin = useCallback(async (email: string) => {
     const data = await apiRequest<TokenResponse>(
       "/api/auth/demo-login",
@@ -81,6 +122,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     );
     setSessionTokens(data.access_token, data.refresh_token);
     setUser(data.user);
+    setAuthError(null);
   }, []);
 
   const logout = useCallback(async () => {
@@ -113,7 +155,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   return (
     <AuthContext.Provider
-      value={{ user, loading, login, demoLogin, logout, logoutAll, refreshUser }}
+      value={{ user, loading, authError, clearAuthError, demoLogin, logout, logoutAll, refreshUser }}
     >
       {children}
     </AuthContext.Provider>

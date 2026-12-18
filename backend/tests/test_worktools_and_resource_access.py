@@ -8,11 +8,17 @@ from app.core.database import Base, get_db
 from app.main import create_app
 from app.modules.integrations.models import OrgWorktoolConnection
 from app.modules.integrations.service import JiraProjectDTO, integrations_service
-from app.seed import DEFAULT_DEMO_PASSWORD, seed_surge_organization
+from app.seed import seed_surge_organization
+from tests.google_auth_helpers import (
+    IT_MANAGER_EMAIL,
+    configure_test_google_oauth,
+    google_sso_login,
+)
 
 
 @pytest.fixture()
 def test_env():
+    configure_test_google_oauth()
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -42,9 +48,7 @@ def test_env():
 
 
 def _login(client: TestClient, email: str) -> dict:
-    resp = client.post("/api/auth/login", json={"email": email, "password": DEFAULT_DEMO_PASSWORD})
-    assert resp.status_code == 200, resp.text
-    return resp.json()
+    return google_sso_login(client, email)
 
 
 def _auth(token: str) -> dict[str, str]:
@@ -53,7 +57,7 @@ def _auth(token: str) -> dict[str, str]:
 
 def test_it_only_worktool_connections_encryption_and_public_status(test_env):
     client, SessionFactory = test_env
-    it = _login(client, "it.manager@surge.global")
+    it = _login(client, IT_MANAGER_EMAIL)
     hr = _login(client, "hr.manager@surge.global")
     tech_mgr = _login(client, "tech.manager@surge.global")
     alex_pm = _login(client, "alex.rivera@surge.global")
@@ -143,7 +147,7 @@ def test_manager_assign_employees_and_pm_to_it_resource_access_workflow(test_env
     tech_mgr = _login(client, "tech.manager@surge.global")
     alex_pm = _login(client, "alex.rivera@surge.global")
     nina_pm = _login(client, "nina.kaur@surge.global")
-    it_mgr = _login(client, "it.manager@surge.global")
+    it_mgr = _login(client, IT_MANAGER_EMAIL)
     hr_mgr = _login(client, "hr.manager@surge.global")
     daniel = _login(client, "daniel.okafor@surge.global")
     liam = _login(client, "liam.perera@surge.global")

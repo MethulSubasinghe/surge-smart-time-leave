@@ -1,5 +1,8 @@
+from urllib.parse import urlencode
+
 import jwt
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Request, Response, status
+from fastapi.responses import RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
@@ -17,12 +20,15 @@ from app.modules.identity.schemas import (
     DemoLoginRequest,
     DepartmentHierarchyOut,
     DepartmentSummaryOut,
+    GoogleAuthConfigOut,
+    GoogleExchangeRequest,
     LifecycleRequestCreate,
     LoginRequest,
     LogoutRequest,
     OnboardingRequestCreate,
     PrivacySettingsOut,
     PrivacySettingsUpdate,
+    ProvisionWorktoolsRequest,
     RefreshRequest,
     ResetPasswordRequest,
     SessionOut,
@@ -111,7 +117,56 @@ def get_optional_user(
         return None
 
 
-# ---------- Authentication Endpoints ----------
+# ---------- Authentication Endpoints (Pure Google SSO) ----------
+
+
+@router.get("/api/auth/google/config", response_model=GoogleAuthConfigOut)
+def get_google_auth_config():
+    return identity_service.get_google_auth_config()
+
+
+@router.get("/api/auth/google/login")
+def start_google_login():
+    auth_url = identity_service.start_google_login()
+    return RedirectResponse(url=auth_url, status_code=status.HTTP_302_FOUND)
+
+
+@router.get("/api/auth/google/callback")
+def google_oauth_callback(
+    code: str | None = Query(default=None),
+    state: str | None = Query(default=None),
+    error: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    frontend_base = get_settings().frontend_url.rstrip("/")
+    try:
+        exchange_code = identity_service.handle_google_callback(
+            db, code=code, state=state, oauth_error=error, ctx=ctx
+        )
+    except HTTPException as exc:
+        err_query = urlencode({"auth_error": str(exc.detail)})
+        return RedirectResponse(
+            url=f"{frontend_base}/?{err_query}",
+            status_code=status.HTTP_302_FOUND,
+        )
+    ok_query = urlencode({"google_code": exchange_code})
+    return RedirectResponse(
+        url=f"{frontend_base}/?{ok_query}",
+        status_code=status.HTTP_302_FOUND,
+    )
+
+
+@router.post("/api/auth/google/exchange", response_model=TokenResponse)
+def exchange_google_code(
+    payload: GoogleExchangeRequest,
+    response: Response,
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    token_response = identity_service.exchange_google_code(db, payload.code, ctx)
+    _set_refresh_cookie(response, token_response.refresh_token)
+    return token_response
 
 
 @router.get("/api/auth/demo-accounts", response_model=list[DemoAccountOut])
@@ -326,6 +381,17 @@ def reset_user_password(
     ctx: RequestContext = Depends(get_request_context),
 ):
     return identity_service.reset_user_password(db, actor, user_id, payload.new_password, payload.reason, ctx)
+
+
+@router.post("/api/users/{user_id}/provision-worktools")
+def provision_user_org_worktools(
+    user_id: str,
+    payload: ProvisionWorktoolsRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return identity_service.provision_user_org_worktools(db, actor, user_id, payload, ctx)
 
 
 @router.post("/api/users/{user_id}/revoke-sessions")

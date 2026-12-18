@@ -95,7 +95,14 @@ class User(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
     full_name: Mapped[str] = mapped_column(String(160), nullable=False)
-    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(255), default="!google-sso-only", nullable=False)
+    auth_provider: Mapped[str] = mapped_column(String(32), default="google_sso", nullable=False)
+    google_sub: Mapped[str | None] = mapped_column(String(128), unique=True, index=True, nullable=True)
+    avatar_url: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    jira_site_linked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    jira_account_id: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    github_org_linked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    github_username: Mapped[str] = mapped_column(String(120), default="", nullable=False)
 
     # Organizational hierarchy role: leadership | manager | project_manager | employee
     role: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
@@ -155,6 +162,21 @@ class RefreshToken(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
     user: Mapped[User] = relationship("User", back_populates="refresh_tokens")
+
+
+class OAuthExchangeCode(Base):
+    """Single-use short-lived exchange code issued after verified Google SSO callback."""
+
+    __tablename__ = "identity_oauth_exchange_codes"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("identity_users.id"), index=True, nullable=False
+    )
+    code_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
 
 class UserPrivacySetting(Base):

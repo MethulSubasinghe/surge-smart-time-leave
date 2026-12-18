@@ -119,6 +119,14 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
 
           {/* Right: User Identity + Pill Logout CTA */}
           <div className="flex items-center gap-3">
+            {user.avatar_url && (
+              <img
+                src={user.avatar_url}
+                alt={user.full_name}
+                referrerPolicy="no-referrer"
+                className="w-8 h-8 rounded-full border border-neutral-200 object-cover hidden sm:block"
+              />
+            )}
             <div className="hidden sm:block text-right leading-tight">
               <div className="text-sm font-semibold text-[#171717]">{user.full_name}</div>
               <div className="text-[11px] text-neutral-500 font-medium">{roleDisplay}</div>
