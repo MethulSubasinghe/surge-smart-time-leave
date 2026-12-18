@@ -94,7 +94,8 @@ export const MyTimesheetPage: React.FC = () => {
   const [evidence, setEvidence] = useState<Evidence[]>([]);
   const [myProjects, setMyProjects] = useState<ProjectBrief[] | null>(null);
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
+  const [saving, setBusy] = useState(false);
+  const busy = saving || loading; // block actions on a sheet that is being replaced
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [dayProblems, setDayProblems] = useState<Record<string, string[]>>({});
@@ -104,7 +105,8 @@ export const MyTimesheetPage: React.FC = () => {
   const [form, setForm] = useState(EMPTY_FORM);
   const [assignChoice, setAssignChoice] = useState<Record<string, string>>({});
 
-  const loadData = useCallback(async () => {
+  // isLive lets the week effect drop a response that arrives after the user moved to another week.
+  const loadData = useCallback(async (isLive: () => boolean = () => true) => {
     setLoading(true);
     setError(null);
     try {
@@ -116,19 +118,26 @@ export const MyTimesheetPage: React.FC = () => {
         // null falls back to the projects already on the sheet
         apiRequest<ProjectBrief[]>(`/api/projects/mine?on_date=${onDate}`).catch(() => null),
       ]);
+      if (!isLive()) return;
       setSheet(ts);
       setEvidence(ev);
       setMyProjects(mine);
     } catch (err) {
-      setError(err instanceof ApiError ? err.detail : "Unable to load your timesheet.");
+      if (isLive()) setError(err instanceof ApiError ? err.detail : "Unable to load your timesheet.");
     } finally {
-      setLoading(false);
+      if (isLive()) setLoading(false);
     }
   }, [weekStart, today]);
 
   useEffect(() => {
-    void loadData();
+    let live = true;
+    void loadData(() => live);
+    return () => {
+      live = false;
+    };
   }, [loadData]);
+
+  useEffect(() => setAcknowledge(false), [weekStart]);
 
   const run = async (action: () => Promise<void>, failMessage: string) => {
     setBusy(true);
@@ -246,9 +255,13 @@ export const MyTimesheetPage: React.FC = () => {
   const days = sheet?.days ?? [];
   const weekTotal = days.reduce((sum, d) => sum + d.total_hours, 0);
 
+  // Weekends (cap 0) and future days cannot take hours.
+  const canLog = (d: { day: string; cap_hours: number }) => d.day <= today && d.cap_hours > 0;
+
   const openAddForm = () => {
-    const openDays = days.filter((d) => d.day <= today).map((d) => d.day);
+    const openDays = days.filter(canLog).map((d) => d.day);
     setForm({ ...EMPTY_FORM, day: openDays[openDays.length - 1] ?? "" });
+    setError(null);
     setShowAdd(true);
   };
 
@@ -301,7 +314,7 @@ export const MyTimesheetPage: React.FC = () => {
       </div>
 
       {/* Feedback Alerts */}
-      {error && (
+      {error && !showAdd && (
         <div role="alert" className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-[#E91D27] flex items-center justify-between gap-3">
           <span>{error}</span>
           <button type="button" aria-label="Dismiss error" onClick={() => setError(null)} className="cursor-pointer">
@@ -318,12 +331,13 @@ export const MyTimesheetPage: React.FC = () => {
         </div>
       )}
 
-      {loading || !sheet ? (
+      {/* A failed load for another week must not leave the old week's sheet on screen. */}
+      {!sheet || (!loading && sheet.week_start !== weekStart) ? (
         <div className="bg-white rounded-2xl border border-neutral-200/90 p-10 text-center text-sm text-neutral-500">
           {loading ? "Loading timesheet..." : "No timesheet to show."}
         </div>
       ) : (
-        <>
+        <div aria-busy={loading} className={`space-y-6 transition-opacity ${loading ? "opacity-60" : ""}`}>
           {/* Status strip */}
           <div className="bg-white rounded-2xl border border-neutral-200/90 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
             <div className="flex flex-wrap items-center gap-3 text-xs">
@@ -334,6 +348,11 @@ export const MyTimesheetPage: React.FC = () => {
                 Week total <span className="font-semibold text-[#171717] tabular-nums">{weekTotal}h</span>
               </span>
               {!editable && <span className="text-neutral-500">This timesheet is read-only.</span>}
+              {loading && (
+                <span role="status" className="text-neutral-500">
+                  Refreshing...
+                </span>
+              )}
             </div>
             {editable && (
               <button
@@ -383,7 +402,6 @@ export const MyTimesheetPage: React.FC = () => {
               </thead>
 
               {sheet.groups.map((g) => {
-                const lines = g.lines.filter((ln) => ln.status !== "removed");
                 return (
                   <tbody key={g.project_id ?? "internal"} className="border-t border-neutral-200">
                     <tr className="bg-neutral-50">
@@ -391,28 +409,35 @@ export const MyTimesheetPage: React.FC = () => {
                         {g.name}
                       </th>
                     </tr>
-                    {lines.length === 0 && (
+                    {g.lines.length === 0 && (
                       <tr>
                         <td colSpan={days.length + 2} className="px-4 py-2 text-neutral-400">
                           No lines.
                         </td>
                       </tr>
                     )}
-                    {lines.map((ln) => {
+                    {g.lines.map((ln) => {
                       const isEditing = editing?.id === ln.id;
                       const askAttend = ln.status === "suggested" && ln.flags.includes("did_you_attend");
+                      const removed = ln.status === "removed";
                       return (
                         <tr key={ln.id} className="border-t border-neutral-100">
-                          <td className="px-4 py-2 align-top">
+                          <td className={`px-4 py-2 align-top ${removed ? "opacity-50" : ""}`}>
                             <div className="font-semibold text-[#171717]">{ln.type}</div>
                             <div className="flex flex-wrap gap-1 mt-1">
                               <span className="text-[10px] px-1.5 py-0.5 rounded bg-neutral-100 text-neutral-600">
                                 {sourceLabel(ln)}
                               </span>
-                              {ln.status !== "suggested" && ln.source !== "manual" && (
-                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700">
-                                  confirmed
+                              {removed ? (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-neutral-100 text-neutral-600">
+                                  removed
                                 </span>
+                              ) : (
+                                ln.status !== "suggested" && ln.source !== "manual" && (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700">
+                                    confirmed
+                                  </span>
+                                )
                               )}
                               {ln.flags.map((f) => (
                                 <span key={f} className="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
@@ -423,7 +448,7 @@ export const MyTimesheetPage: React.FC = () => {
                             {ln.note && <div className="text-neutral-500 mt-1">{ln.note}</div>}
                           </td>
                           {days.map((d) => (
-                            <td key={d.day} className="px-2 py-2 text-center tabular-nums align-top">
+                            <td key={d.day} className={`px-2 py-2 text-center tabular-nums align-top ${removed ? "opacity-50" : ""}`}>
                               {d.day !== ln.day ? null : isEditing ? (
                                 <form id={`edit-${ln.id}`} onSubmit={saveHours}>
                                   <input
@@ -441,7 +466,7 @@ export const MyTimesheetPage: React.FC = () => {
                                   />
                                 </form>
                               ) : (
-                                <span className="font-semibold text-[#171717]">{ln.hours}</span>
+                                <span className={`font-semibold text-[#171717] ${removed ? "line-through" : ""}`}>{ln.hours}</span>
                               )}
                             </td>
                           ))}
@@ -457,6 +482,10 @@ export const MyTimesheetPage: React.FC = () => {
                                       Cancel
                                     </button>
                                   </>
+                                ) : removed ? (
+                                  <button type="button" disabled={busy} onClick={() => void patchLine(ln.id, { status: "confirmed" })} className={smallButton}>
+                                    Restore
+                                  </button>
                                 ) : askAttend ? (
                                   <>
                                     <button type="button" disabled={busy} onClick={() => void patchLine(ln.id, { status: "confirmed" })} className={smallButton}>
@@ -665,7 +694,7 @@ export const MyTimesheetPage: React.FC = () => {
               </div>
             )}
           </div>
-        </>
+        </div>
       )}
 
       {/* Manual line modal */}
@@ -675,6 +704,7 @@ export const MyTimesheetPage: React.FC = () => {
             role="dialog"
             aria-modal="true"
             aria-labelledby="add-line-title"
+            onKeyDown={(e) => e.key === "Escape" && setShowAdd(false)}
             className="bg-white rounded-2xl border border-neutral-200 max-w-xl w-full p-6 max-h-[90vh] overflow-y-auto shadow-xl"
           >
             <div className="flex items-center justify-between mb-4">
@@ -696,6 +726,12 @@ export const MyTimesheetPage: React.FC = () => {
               </button>
             </div>
 
+            {error && (
+              <div role="alert" className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-[#E91D27] mb-4">
+                {error}
+              </div>
+            )}
+
             <form onSubmit={addLine} className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -704,6 +740,7 @@ export const MyTimesheetPage: React.FC = () => {
                   </label>
                   <select
                     id="line-project"
+                    autoFocus
                     value={form.project_id}
                     onChange={(e) => setForm({ ...form, project_id: e.target.value })}
                     className={`${inputClass} bg-white`}
@@ -753,7 +790,7 @@ export const MyTimesheetPage: React.FC = () => {
                       Choose a day
                     </option>
                     {days.map((d) => (
-                      <option key={d.day} value={d.day} disabled={d.day > today}>
+                      <option key={d.day} value={d.day} disabled={!canLog(d)}>
                         {dayLabel(d.day)}
                       </option>
                     ))}

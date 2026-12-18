@@ -174,9 +174,15 @@ export const AccessRequestsPage: React.FC = () => {
 
       {modal && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-neutral-200 max-w-md w-full p-6 shadow-xl">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="review-access-title"
+            onKeyDown={(e) => e.key === "Escape" && setModal(null)}
+            className="bg-white rounded-2xl border border-neutral-200 max-w-md w-full p-6 shadow-xl"
+          >
             <div className="flex items-center justify-between mb-3">
-              <h2 className="font-display text-lg font-bold text-[#171717]">
+              <h2 id="review-access-title" className="font-display text-lg font-bold text-[#171717]">
                 {modal.decision === "approve" ? "Approve access" : "Reject access"}
               </h2>
               <button
@@ -201,7 +207,7 @@ export const AccessRequestsPage: React.FC = () => {
             </div>
 
             {error && (
-              <div className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-[#E91D27] mb-4">
+              <div role="alert" className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-[#E91D27] mb-4">
                 {error}
               </div>
             )}
@@ -213,6 +219,7 @@ export const AccessRequestsPage: React.FC = () => {
                     {handleLabel}
                     <input
                       type="text"
+                      autoFocus
                       maxLength={255}
                       value={handle}
                       onChange={(e) => setHandle(e.target.value)}
@@ -237,6 +244,7 @@ export const AccessRequestsPage: React.FC = () => {
                 Note {modal.decision === "reject" ? "(required)" : "(optional)"}
                 <textarea
                   rows={3}
+                  autoFocus={!(modal.decision === "approve" && handleLabel)}
                   required={modal.decision === "reject"}
                   maxLength={500}
                   value={note}

@@ -638,10 +638,16 @@ export const ProjectsPage: React.FC = () => {
       {/* Modal: Create Project Request (Sector Manager) */}
       {showCreateModal && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-neutral-200 max-w-xl w-full p-6 max-h-[90vh] overflow-y-auto shadow-xl">
+<div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="create-project-title"
+            onKeyDown={(e) => e.key === "Escape" && setShowCreateModal(false)}
+            className="bg-white rounded-2xl border border-neutral-200 max-w-xl w-full p-6 max-h-[90vh] overflow-y-auto shadow-xl"
+          >
             <div className="flex items-center justify-between mb-4">
               <div>
-                <h2 className="font-display text-lg font-bold text-[#171717]">
+                <h2 id="create-project-title" className="font-display text-lg font-bold text-[#171717]">
                   Create Project Request ({currentUser.department_name})
                 </h2>
                 <p className="text-xs text-neutral-500 mt-0.5">
@@ -650,6 +656,8 @@ export const ProjectsPage: React.FC = () => {
               </div>
               <button
                 type="button"
+                aria-label="Close"
+                autoFocus={sectorPms.length === 0}
                 onClick={() => setShowCreateModal(false)}
                 className="p-1.5 rounded-full hover:bg-neutral-100 cursor-pointer"
               >
@@ -672,6 +680,7 @@ export const ProjectsPage: React.FC = () => {
                     <input
                       type="text"
                       required
+                      autoFocus
                       minLength={2}
                       maxLength={32}
                       placeholder="e.g. TECH-NOVA"
@@ -821,15 +830,22 @@ export const ProjectsPage: React.FC = () => {
       {/* Modal: Leadership Review (Confirm / Reject) */}
       {reviewModal && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-neutral-200 max-w-md w-full p-6 shadow-xl">
+<div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="review-project-title"
+            onKeyDown={(e) => e.key === "Escape" && setReviewModal(null)}
+            className="bg-white rounded-2xl border border-neutral-200 max-w-md w-full p-6 shadow-xl"
+          >
             <div className="flex items-center justify-between mb-3">
-              <h2 className="font-display text-lg font-bold text-[#171717]">
+              <h2 id="review-project-title" className="font-display text-lg font-bold text-[#171717]">
                 {reviewModal.decision === "approve"
                   ? "Confirm Project Creation"
                   : "Reject Project Request"}
               </h2>
               <button
                 type="button"
+                aria-label="Close"
                 onClick={() => setReviewModal(null)}
                 className="p-1.5 rounded-full hover:bg-neutral-100 cursor-pointer"
               >
@@ -854,6 +870,7 @@ export const ProjectsPage: React.FC = () => {
                 </label>
                 <textarea
                   rows={3}
+                  autoFocus
                   required={reviewModal.decision === "reject"}
                   minLength={reviewModal.decision === "reject" ? 3 : 0}
                   maxLength={500}
@@ -900,13 +917,20 @@ export const ProjectsPage: React.FC = () => {
       {/* Modal: Reassign Sector PM */}
       {reassignTarget && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-neutral-200 max-w-md w-full p-6 shadow-xl">
+<div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="reassign-pm-title"
+            onKeyDown={(e) => e.key === "Escape" && setReassignTarget(null)}
+            className="bg-white rounded-2xl border border-neutral-200 max-w-md w-full p-6 shadow-xl"
+          >
             <div className="flex items-center justify-between mb-3">
-              <h2 className="font-display text-lg font-bold text-[#171717]">
+              <h2 id="reassign-pm-title" className="font-display text-lg font-bold text-[#171717]">
                 Reassign Project Manager
               </h2>
               <button
                 type="button"
+                aria-label="Close"
                 onClick={() => setReassignTarget(null)}
                 className="p-1.5 rounded-full hover:bg-neutral-100 cursor-pointer"
               >
@@ -924,6 +948,7 @@ export const ProjectsPage: React.FC = () => {
                 </label>
                 <select
                   required
+                  autoFocus
                   value={reassignPmId}
                   onChange={(e) => setReassignPmId(e.target.value)}
                   className="w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs bg-white focus:outline-none focus:border-[#171717]"
@@ -1091,10 +1116,16 @@ const ProjectTeamModal: React.FC<{
 
   return (
     <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-white rounded-2xl border border-neutral-200 max-w-xl w-full p-6 max-h-[90vh] overflow-y-auto shadow-xl">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="project-team-title"
+        onKeyDown={(e) => e.key === "Escape" && onClose()}
+        className="bg-white rounded-2xl border border-neutral-200 max-w-xl w-full p-6 max-h-[90vh] overflow-y-auto shadow-xl"
+      >
         <div className="flex items-center justify-between mb-4">
           <div>
-            <h2 className="font-display text-lg font-bold text-[#171717]">Members &amp; Resources</h2>
+            <h2 id="project-team-title" className="font-display text-lg font-bold text-[#171717]">Members &amp; Resources</h2>
             <p className="text-xs text-neutral-500 mt-0.5">
               {project.code} &mdash; {project.name}
             </p>
@@ -1103,6 +1134,7 @@ const ProjectTeamModal: React.FC<{
             type="button"
             onClick={onClose}
             aria-label="Close"
+            autoFocus
             className="p-1.5 rounded-full hover:bg-neutral-100 cursor-pointer"
           >
             <X className="w-4 h-4" />
