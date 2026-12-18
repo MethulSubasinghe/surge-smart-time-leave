@@ -14,6 +14,9 @@ from app.modules.integrations.service import integrations_service
 from app.modules.projects import models as _projects_models  # noqa: F401
 from app.modules.projects.router import router as projects_router
 from app.modules.projects.service import project_service
+from app.modules.timesheets import models as _timesheets_models  # noqa: F401
+from app.modules.timesheets.router import router as timesheets_router
+from app.modules.timesheets.service import timesheet_service
 from app.seed import seed_surge_organization
 
 
@@ -63,7 +66,7 @@ def create_app() -> FastAPI:
         return {
             "status": "ok",
             "architecture": "modular_monolith",
-            "modules_loaded": ["identity", "integrations", "projects"],
+            "modules_loaded": ["identity", "integrations", "projects", "timesheets"],
             "environment": settings.environment,
         }
 
@@ -74,9 +77,11 @@ def create_app() -> FastAPI:
     )
     identity_service.register_user_deactivated_cleanup(project_service.revoke_all_for_terminated_user)
     identity_service.register_user_deactivated_cleanup(integrations_service.cleanup_user_integrations)
+    identity_service.register_user_deactivated_cleanup(timesheet_service.cleanup_user_timesheets)
     app.include_router(identity_router)
     app.include_router(integrations_router)
     app.include_router(projects_router)
+    app.include_router(timesheets_router)
 
     return app
 

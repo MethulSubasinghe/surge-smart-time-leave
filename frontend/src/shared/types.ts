@@ -44,6 +44,7 @@ export interface UserCapabilities {
   is_project_manager: boolean;
   can_import_jira_projects: boolean;
   can_view_projects: boolean;
+  can_approve_timesheets?: boolean;
 }
 
 export interface User {
@@ -344,4 +345,125 @@ export interface ResourceAccessRequest {
   review_note: string;
   created_at: string;
   reviewed_at?: string | null;
+}
+
+export type TimesheetStatus =
+  | "draft"
+  | "submitted"
+  | "partially_approved"
+  | "approved"
+  | "changes_requested";
+
+export type SliceStatus = "pending" | "approved" | "rejected";
+
+export type EntrySource = "manual" | "jira" | "github" | "jira_github" | "google_calendar";
+
+export interface TimesheetProjectOption {
+  id: string;
+  code: string;
+  name: string;
+  github_repo: string;
+  project_manager_name: string;
+  pm_detected: boolean;
+}
+
+export interface ActivityEvidenceItem {
+  external_id?: string;
+  provider: string;
+  title: string;
+  project_hint?: string;
+  started_at: string;
+  ended_at?: string | null;
+  duration_minutes?: number | null;
+  url?: string;
+  kind?: string;
+  detail?: string;
+  metadata?: Record<string, unknown>;
+  session_index?: number;
+  session_count?: number;
+  session_started_at?: string | null;
+  session_ended_at?: string | null;
+  session_duration_seconds?: number | null;
+}
+
+export interface TimesheetEntry {
+  id: string;
+  timesheet_id: string;
+  entry_date: string;
+  project_id?: string | null;
+  project_code: string;
+  project_name: string;
+  task_key: string;
+  title: string;
+  notes: string;
+  hours: number;
+  source: EntrySource;
+  is_suggested: boolean;
+  user_edited: boolean;
+  evidence_json: ActivityEvidenceItem[];
+  approval_slice_id?: string | null;
+  slice_status?: SliceStatus | null;
+  locked: boolean;
+}
+
+export interface ApprovalSliceSummary {
+  id: string;
+  scope_type: string;
+  project_id?: string | null;
+  project_code: string;
+  project_name: string;
+  approver_user_id?: string | null;
+  approver_name: string;
+  approver_role: string;
+  status: SliceStatus;
+  total_hours: number;
+  decision_note: string;
+  decided_by_name?: string | null;
+  decided_at?: string | null;
+}
+
+export interface Timesheet {
+  id: string;
+  user_id: string;
+  employee_name: string;
+  employee_email: string;
+  department_name: string;
+  weekly_capacity_hours: number;
+  week_start_date: string;
+  week_end_date: string;
+  status: TimesheetStatus;
+  total_hours: number;
+  suggestions_enabled: boolean;
+  warnings: string[];
+  available_projects: TimesheetProjectOption[];
+  entries: TimesheetEntry[];
+  slices: ApprovalSliceSummary[];
+  submitted_at?: string | null;
+  updated_at: string;
+}
+
+export interface ApprovalSliceDetail {
+  id: string;
+  timesheet_id: string;
+  employee_id: string;
+  employee_name: string;
+  employee_email: string;
+  employee_department: string;
+  employee_role: string;
+  weekly_capacity_hours: number;
+  week_start_date: string;
+  week_end_date: string;
+  scope_type: string;
+  project_id?: string | null;
+  project_code: string;
+  project_name: string;
+  approver_role: string;
+  approver_name: string;
+  status: SliceStatus;
+  total_hours: number;
+  decision_note: string;
+  decided_by_name?: string | null;
+  decided_at?: string | null;
+  titles_hidden_by_privacy: boolean;
+  entries: TimesheetEntry[];
 }

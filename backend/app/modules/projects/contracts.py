@@ -1,15 +1,16 @@
 """
 Public contract facade for modules/projects.
 
-Downstream modules (timesheets, integrations, analytics) MUST import only from this
-module instead of touching projects repositories/tables directly.
+Downstream modules (timesheets, leave, analytics) MUST import only from this module
+instead of touching projects repositories/tables directly.
 """
 
 from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
-from app.modules.projects.models import ProjectStatus
+from app.modules.identity.contracts import identity_contract
+from app.modules.projects.models import Project, ProjectStatus
 from app.modules.projects.repository import project_repo
 
 
@@ -17,50 +18,53 @@ from app.modules.projects.repository import project_repo
 class ProjectSummaryDTO:
     id: str
     code: str
-    jira_project_id: str
     name: str
     department_code: str
-    status: str
+    department_name: str
+    github_repo: str
     project_manager_id: str
-    github_repo: str = ""
+    project_manager_name: str
+    project_manager_email: str
+    pm_detected: bool
+    status: str
+
+
+def _to_summary(db: Session, project: Project) -> ProjectSummaryDTO:
+    pm = identity_contract.get_user_summary(db, project.project_manager_id)
+    pm_detected = bool(pm and pm.is_project_manager and pm.is_active)
+    return ProjectSummaryDTO(
+        id=project.id,
+        code=project.code,
+        name=project.name,
+        department_code=project.department_code,
+        department_name=project.department_name,
+        github_repo=project.github_repo or "",
+        project_manager_id=project.project_manager_id,
+        project_manager_name=pm.full_name if pm_detected and pm else "No PM in Jira team",
+        project_manager_email=pm.email if pm_detected and pm else "",
+        pm_detected=pm_detected,
+        status=project.status,
+    )
 
 
 class ProjectsContract:
-    def _to_dto(self, p) -> ProjectSummaryDTO:
-        return ProjectSummaryDTO(
-            id=p.id,
-            code=p.code,
-            jira_project_id=p.jira_project_id,
-            name=p.name,
-            department_code=p.department_code,
-            status=p.status,
-            project_manager_id=p.project_manager_id,
-            github_repo=p.github_repo or "",
-        )
-
     def get_project_summary(self, db: Session, project_id: str) -> ProjectSummaryDTO | None:
-        project = project_repo.get_by_id(db, project_id)
-        if project is None:
+        proj = project_repo.get_by_id(db, project_id)
+        if proj is None:
             return None
-        return self._to_dto(project)
+        return _to_summary(db, proj)
 
-    def list_active_projects(
-        self, db: Session, *, department_code: str | None = None
-    ) -> list[ProjectSummaryDTO]:
-        rows = project_repo.list_projects(
-            db, department_code=department_code, status=ProjectStatus.ACTIVE.value
-        )
-        return [self._to_dto(p) for p in rows]
-
-    def list_user_active_projects(self, db: Session, user_id: str) -> list[ProjectSummaryDTO]:
-        """Returns active projects where user is an assigned member or the assigned Project Manager."""
+    def list_user_projects(self, db: Session, user_id: str) -> list[ProjectSummaryDTO]:
         member_proj_ids = set(project_repo.list_user_active_project_ids(db, user_id))
-        active_projects = project_repo.list_projects(db, status=ProjectStatus.ACTIVE.value)
-        return [
-            self._to_dto(p)
-            for p in active_projects
-            if p.id in member_proj_ids or p.project_manager_id == user_id
+        active = project_repo.list_projects(db, status=ProjectStatus.ACTIVE.value)
+        visible = [
+            p for p in active if p.id in member_proj_ids or p.project_manager_id == user_id
         ]
+        return [_to_summary(db, p) for p in visible]
+
+    def list_active_projects(self, db: Session) -> list[ProjectSummaryDTO]:
+        active = project_repo.list_projects(db, status=ProjectStatus.ACTIVE.value)
+        return [_to_summary(db, p) for p in active]
 
 
 projects_contract = ProjectsContract()

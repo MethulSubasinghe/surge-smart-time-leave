@@ -222,6 +222,7 @@ class IdentityService:
             is_project_manager=is_pm,
             can_import_jira_projects=sector_mgr,
             can_view_projects=leadership or sector_mgr or is_pm,
+            can_approve_timesheets=is_pm or self.is_department_manager(user) or leadership,
         )
 
     def serialize_user(self, user: User, *, include_privacy: bool = False) -> UserOut:

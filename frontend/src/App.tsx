@@ -5,6 +5,7 @@ import { WorktoolsPage } from "./features/integrations/WorktoolsPage";
 import { OverviewPage } from "./features/overview/OverviewPage";
 import { ProjectsPage } from "./features/projects/ProjectsPage";
 import { AuditLogPage } from "./features/security/AuditLogPage";
+import { TimesheetsPage } from "./features/timesheets/TimesheetsPage";
 import { AccountSecurityPage } from "./features/users/AccountSecurityPage";
 import { UserManagementPage } from "./features/users/UserManagementPage";
 import { Layout, type NavTab } from "./shared/components/Layout";
@@ -40,6 +41,7 @@ const AuthenticatedShell: React.FC = () => {
   return (
     <Layout activeTab={activeTab} onSelectTab={setActiveTab}>
       {activeTab === "overview" && <OverviewPage onNavigate={setActiveTab} />}
+      {activeTab === "timesheets" && <TimesheetsPage />}
       {activeTab === "users" && <UserManagementPage />}
       {activeTab === "projects" && <ProjectsPage />}
       {activeTab === "worktools" && <WorktoolsPage />}

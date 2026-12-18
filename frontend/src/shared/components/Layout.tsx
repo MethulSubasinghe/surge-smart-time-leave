@@ -1,5 +1,6 @@
 import React from "react";
 import {
+  Clock,
   FolderKanban,
   LayoutDashboard,
   Link2,
@@ -11,7 +12,14 @@ import {
 import { useAuth } from "../../features/auth/AuthContext";
 import { SurgeLogo } from "./SurgeLogo";
 
-export type NavTab = "overview" | "users" | "projects" | "worktools" | "audit_logs" | "account";
+export type NavTab =
+  | "overview"
+  | "timesheets"
+  | "users"
+  | "projects"
+  | "worktools"
+  | "audit_logs"
+  | "account";
 
 interface LayoutProps {
   activeTab: NavTab;
@@ -31,6 +39,12 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
       id: "overview",
       label: "Overview",
       icon: <LayoutDashboard className="w-4 h-4" />,
+      visible: true,
+    },
+    {
+      id: "timesheets",
+      label: "Timesheets",
+      icon: <Clock className="w-4 h-4" />,
       visible: true,
     },
     {

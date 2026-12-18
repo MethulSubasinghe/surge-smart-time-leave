@@ -65,6 +65,23 @@ def _as_utc(dt: datetime | None) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def _extract_adf_text(node: Any) -> str:
+    """Flattens Atlassian Document Format (ADF) or plain strings into clean text."""
+    if node is None:
+        return ""
+    if isinstance(node, str):
+        return node.strip()
+    if isinstance(node, dict):
+        if node.get("type") == "text":
+            return str(node.get("text") or "")
+        parts = [_extract_adf_text(child) for child in (node.get("content") or [])]
+        sep = "\n" if node.get("type") in ("doc", "paragraph", "bulletList", "orderedList", "listItem") else ""
+        return sep.join(p for p in parts if p).strip()
+    if isinstance(node, list):
+        return " ".join(_extract_adf_text(item) for item in node if item).strip()
+    return ""
+
+
 def _parse_iso_dt(raw: str | None) -> datetime | None:
     if not raw:
         return None
@@ -179,7 +196,18 @@ def _fetch_jira_logs(
                 json={
                     "jql": jql,
                     "maxResults": 50,
-                    "fields": ["summary", "project", "status", "updated", "created", "assignee", "worklog"],
+                    "expand": "changelog",
+                    "fields": [
+                        "summary",
+                        "project",
+                        "status",
+                        "issuetype",
+                        "priority",
+                        "updated",
+                        "created",
+                        "assignee",
+                        "worklog",
+                    ],
                 },
             )
             if search_resp.status_code in (404, 405, 410):
@@ -188,7 +216,8 @@ def _fetch_jira_logs(
                     params={
                         "jql": jql,
                         "maxResults": 50,
-                        "fields": "summary,project,status,updated,created,assignee,worklog",
+                        "expand": "changelog",
+                        "fields": "summary,project,status,issuetype,priority,updated,created,assignee,worklog",
                     },
                     headers=headers,
                 )
@@ -204,6 +233,11 @@ def _fetch_jira_logs(
                 summary = str(fields.get("summary") or issue_key).strip()
                 proj_obj = fields.get("project") or {}
                 proj_key = str(proj_obj.get("key") or (issue_key.split("-")[0] if "-" in issue_key else "")).upper()
+                proj_name = str(proj_obj.get("name") or proj_key).strip()
+                issue_status = str((fields.get("status") or {}).get("name") or "").strip()
+                issue_type = str((fields.get("issuetype") or {}).get("name") or "").strip()
+                issue_priority = str((fields.get("priority") or {}).get("name") or "").strip()
+                assignee_name = str((fields.get("assignee") or {}).get("displayName") or "").strip()
                 issue_url = f"{base_url}/browse/{issue_key}" if issue_key else base_url
 
                 # 1. Explicit Jira worklogs authored by this user inside date window
@@ -214,13 +248,19 @@ def _fetch_jira_logs(
                     author = wl.get("author") or {}
                     author_id = str(author.get("accountId") or "").strip()
                     author_email = str(author.get("emailAddress") or "").strip().lower()
+                    author_name = str(author.get("displayName") or "").strip()
                     if resolved_account_id and author_id and author_id != resolved_account_id:
                         if not (author_email and author_email == user_email.lower()):
                             continue
                     started = _parse_iso_dt(wl.get("started"))
                     seconds = int(wl.get("timeSpentSeconds") or 0)
                     if started and start_dt <= started <= end_dt and seconds > 0:
-                        mins = max(15, round(seconds / 60))
+                        mins = max(1, round(seconds / 60))
+                        time_spent_label = str(wl.get("timeSpent") or f"{mins}m").strip()
+                        wl_comment = _extract_adf_text(wl.get("comment"))[:500]
+                        detail_text = f"Logged {time_spent_label} on {issue_key}"
+                        if wl_comment:
+                            detail_text = f"{detail_text}: {wl_comment}"
                         logs.append(
                             RawActivityLogDTO(
                                 provider="jira",
@@ -234,15 +274,84 @@ def _fetch_jira_logs(
                                 ),
                                 duration_minutes=mins,
                                 url=issue_url,
-                                metadata={"issue_key": issue_key, "kind": "worklog"},
+                                metadata={
+                                    "issue_key": issue_key,
+                                    "kind": "worklog",
+                                    "author": author_name,
+                                    "project_name": proj_name,
+                                    "status": issue_status,
+                                    "issue_type": issue_type,
+                                    "priority": issue_priority,
+                                    "time_spent": time_spent_label,
+                                    "comment": wl_comment,
+                                    "detail": detail_text,
+                                },
                             )
                         )
                         added_worklog = True
 
-                # 2. Issue update timestamp when no explicit worklog was recorded
-                if not added_worklog:
+                # 2. User-authored Jira changelog events (status transitions, edits) inside window
+                changelog = issue.get("changelog") or {}
+                histories = changelog.get("histories") or []
+                added_history = False
+                for hist in histories:
+                    h_author = hist.get("author") or {}
+                    h_author_id = str(h_author.get("accountId") or "").strip()
+                    h_author_email = str(h_author.get("emailAddress") or "").strip().lower()
+                    h_author_name = str(h_author.get("displayName") or "").strip()
+                    if resolved_account_id and h_author_id and h_author_id != resolved_account_id:
+                        if not (h_author_email and h_author_email == user_email.lower()):
+                            continue
+                    h_dt = _parse_iso_dt(hist.get("created"))
+                    if h_dt and start_dt <= h_dt <= end_dt:
+                        items = hist.get("items") or []
+                        changes_list = [
+                            {
+                                "field": str(it.get("field") or "field"),
+                                "from": str(it.get("fromString") or "None"),
+                                "to": str(it.get("toString") or "None"),
+                            }
+                            for it in items[:8]
+                        ]
+                        change_desc = "; ".join(
+                            f"{c['field']}: {c['from']} -> {c['to']}" for c in changes_list
+                        )
+                        logs.append(
+                            RawActivityLogDTO(
+                                provider="jira",
+                                external_id=f"jira:hist:{issue_key}:{hist.get('id', h_dt.isoformat())}",
+                                title=f"[{issue_key}] {summary}",
+                                project_hint=proj_key,
+                                activity_date=h_dt.date(),
+                                started_at=h_dt,
+                                ended_at=None,
+                                duration_minutes=None,
+                                url=issue_url,
+                                metadata={
+                                    "issue_key": issue_key,
+                                    "kind": "changelog",
+                                    "author": h_author_name,
+                                    "project_name": proj_name,
+                                    "status": issue_status,
+                                    "issue_type": issue_type,
+                                    "priority": issue_priority,
+                                    "change": change_desc,
+                                    "changes": changes_list,
+                                    "detail": change_desc or f"Updated issue {issue_key}",
+                                },
+                            )
+                        )
+                        added_history = True
+
+                # 3. Issue update timestamp fallback when no explicit worklog or changelog matched
+                if not added_worklog and not added_history:
                     updated_dt = _parse_iso_dt(fields.get("updated"))
                     if updated_dt and start_dt <= updated_dt <= end_dt:
+                        detail_text = (
+                            f"Issue {issue_key} updated (Status: {issue_status})"
+                            if issue_status
+                            else f"Issue {issue_key} updated"
+                        )
                         logs.append(
                             RawActivityLogDTO(
                                 provider="jira",
@@ -254,7 +363,16 @@ def _fetch_jira_logs(
                                 ended_at=None,
                                 duration_minutes=None,
                                 url=issue_url,
-                                metadata={"issue_key": issue_key, "kind": "issue_update"},
+                                metadata={
+                                    "issue_key": issue_key,
+                                    "kind": "issue_update",
+                                    "author": assignee_name,
+                                    "project_name": proj_name,
+                                    "status": issue_status,
+                                    "issue_type": issue_type,
+                                    "priority": issue_priority,
+                                    "detail": detail_text,
+                                },
                             )
                         )
     except httpx.HTTPError as exc:
@@ -311,48 +429,82 @@ def _fetch_github_logs(
             for full_name in target_repos:
                 repo_path = full_name if "/" in full_name else f"{row.organization_name}/{full_name}"
 
-                # 1. Commits in date window
-                params: dict[str, Any] = {"since": start_iso, "until": end_iso, "per_page": 50}
-                if gh_user:
-                    params["author"] = gh_user
-                c_resp = client.get(
-                    f"https://api.github.com/repos/{repo_path}/commits",
-                    params=params,
+                # 1. Commits in date window across active branches (deduped by SHA)
+                branch_names: list[str | None] = []
+                b_resp = client.get(
+                    f"https://api.github.com/repos/{repo_path}/branches",
+                    params={"per_page": 10},
                     headers=headers,
                 )
-                if c_resp.status_code == 200 and isinstance(c_resp.json(), list):
-                    for item in c_resp.json():
-                        commit_obj = item.get("commit") or {}
-                        author_obj = commit_obj.get("author") or {}
-                        gh_author = (item.get("author") or {}).get("login") or ""
-                        c_email = str(author_obj.get("email") or "").strip().lower()
-                        if gh_user and gh_author.lower() != gh_user and c_email != norm_email:
-                            continue
-                        if not gh_user and c_email != norm_email:
-                            continue
-                        c_dt = _parse_iso_dt(author_obj.get("date"))
-                        if not c_dt or not (start_dt <= c_dt <= end_dt):
-                            continue
-                        sha = str(item.get("sha") or "")[:10]
-                        msg = str(commit_obj.get("message") or "Commit").splitlines()[0][:140]
-                        logs.append(
-                            RawActivityLogDTO(
-                                provider="github",
-                                external_id=f"gh:commit:{repo_path}:{sha}",
-                                title=f"{repo_path.split('/')[-1]}: {msg}",
-                                project_hint=repo_path,
-                                activity_date=c_dt.date(),
-                                started_at=c_dt,
-                                ended_at=None,
-                                duration_minutes=None,
-                                url=str(item.get("html_url") or ""),
-                                metadata={"repo": repo_path, "sha": sha, "kind": "commit"},
-                            )
-                        )
-                elif c_resp.status_code == 403:
-                    warnings.append(
-                        f"GitHub token lacks Contents:Read permission on {repo_path}."
+                if b_resp.status_code == 200 and isinstance(b_resp.json(), list):
+                    branch_names = [
+                        str(b.get("name") or "").strip()
+                        for b in b_resp.json()
+                        if str(b.get("name") or "").strip()
+                    ]
+                if not branch_names:
+                    branch_names = [None]
+
+                seen_shas: set[str] = set()
+                permission_warned = False
+                for branch_name in branch_names:
+                    params: dict[str, Any] = {"since": start_iso, "until": end_iso, "per_page": 100}
+                    if branch_name:
+                        params["sha"] = branch_name
+                    c_resp = client.get(
+                        f"https://api.github.com/repos/{repo_path}/commits",
+                        params=params,
+                        headers=headers,
                     )
+                    if c_resp.status_code == 200 and isinstance(c_resp.json(), list):
+                        for item in c_resp.json():
+                            full_sha = str(item.get("sha") or "")
+                            if not full_sha or full_sha in seen_shas:
+                                continue
+                            commit_obj = item.get("commit") or {}
+                            author_obj = commit_obj.get("author") or {}
+                            gh_author = str((item.get("author") or {}).get("login") or "").strip()
+                            c_email = str(author_obj.get("email") or "").strip().lower()
+                            matches_handle = bool(gh_user and gh_author.lower() == gh_user)
+                            matches_email = bool(norm_email and c_email == norm_email)
+                            if not (matches_handle or matches_email):
+                                continue
+                            c_dt = _parse_iso_dt(author_obj.get("date"))
+                            if not c_dt or not (start_dt <= c_dt <= end_dt):
+                                continue
+                            seen_shas.add(full_sha)
+                            sha = full_sha[:10]
+                            full_msg = str(commit_obj.get("message") or "Commit").strip()
+                            msg = full_msg.splitlines()[0][:140]
+                            author_name = str(author_obj.get("name") or gh_author or "").strip()
+                            logs.append(
+                                RawActivityLogDTO(
+                                    provider="github",
+                                    external_id=f"gh:commit:{repo_path}:{sha}",
+                                    title=f"{repo_path.split('/')[-1]}: {msg}",
+                                    project_hint=repo_path,
+                                    activity_date=c_dt.date(),
+                                    started_at=c_dt,
+                                    ended_at=None,
+                                    duration_minutes=None,
+                                    url=str(item.get("html_url") or ""),
+                                    metadata={
+                                        "repo": repo_path,
+                                        "sha": sha,
+                                        "branch": branch_name or "",
+                                        "kind": "commit",
+                                        "author": author_name,
+                                        "author_login": gh_author,
+                                        "commit_message": full_msg[:1000],
+                                        "detail": full_msg[:1000],
+                                    },
+                                )
+                            )
+                    elif c_resp.status_code == 403 and not permission_warned:
+                        permission_warned = True
+                        warnings.append(
+                            f"GitHub token lacks Contents:Read permission on {repo_path}."
+                        )
 
                 # 2. Pull requests updated in date window
                 pr_resp = client.get(
@@ -370,6 +522,11 @@ def _fetch_github_logs(
                             continue
                         pr_num = pr.get("number")
                         title = str(pr.get("title") or f"PR #{pr_num}")[:140]
+                        pr_state = "merged" if pr.get("merged_at") else str(pr.get("state") or "open")
+                        head_ref = str((pr.get("head") or {}).get("ref") or "")
+                        base_ref = str((pr.get("base") or {}).get("ref") or "")
+                        branch_summary = f"{head_ref} -> {base_ref}" if head_ref and base_ref else head_ref
+                        pr_body = str(pr.get("body") or "").strip()[:800]
                         logs.append(
                             RawActivityLogDTO(
                                 provider="github",
@@ -381,7 +538,16 @@ def _fetch_github_logs(
                                 ended_at=None,
                                 duration_minutes=None,
                                 url=str(pr.get("html_url") or ""),
-                                metadata={"repo": repo_path, "pr_number": pr_num, "kind": "pull_request"},
+                                metadata={
+                                    "repo": repo_path,
+                                    "pr_number": pr_num,
+                                    "kind": "pull_request",
+                                    "author": pr_author,
+                                    "state": pr_state,
+                                    "branch": branch_summary,
+                                    "description": pr_body,
+                                    "detail": pr_body or f"Pull Request #{pr_num} ({pr_state})",
+                                },
                             )
                         )
     except httpx.HTTPError as exc:
@@ -424,6 +590,7 @@ def _fetch_google_surge_calendar_logs(
 
     time_min = datetime.combine(start_date, time.min, tzinfo=timezone.utc).isoformat()
     time_max = datetime.combine(end_date, time.max, tzinfo=timezone.utc).isoformat()
+    now_utc = _utcnow()
 
     try:
         with httpx.Client(timeout=10.0) as client:
@@ -454,13 +621,22 @@ def _fetch_google_surge_calendar_logs(
                     e_dt = _parse_iso_dt(end_raw)
                     if not s_dt or not e_dt or e_dt <= s_dt:
                         continue
+                    # Only include Surge calendar events AFTER they have completed
+                    if e_dt > now_utc:
+                        continue
                     # Skip if employee explicitly declined the invite
                     attendees = ev.get("attendees") or []
                     self_att = next((a for a in attendees if a.get("self")), None)
                     if self_att and self_att.get("responseStatus") == "declined":
                         continue
-                    mins = max(15, round((e_dt - s_dt).total_seconds() / 60))
+                    mins = max(1, round((e_dt - s_dt).total_seconds() / 60))
                     title = str(ev.get("summary") or "Surge Calendar Event").strip()
+                    ev_desc = str(ev.get("description") or "").strip()[:800]
+                    ev_location = str(ev.get("location") or "").strip()
+                    organizer_obj = ev.get("organizer") or {}
+                    organizer_label = str(
+                        organizer_obj.get("displayName") or organizer_obj.get("email") or ""
+                    ).strip()
                     logs.append(
                         RawActivityLogDTO(
                             provider="google_calendar",
@@ -472,7 +648,15 @@ def _fetch_google_surge_calendar_logs(
                             ended_at=e_dt,
                             duration_minutes=mins,
                             url=str(ev.get("htmlLink") or ""),
-                            metadata={"calendar_name": conn.surge_calendar_name},
+                            metadata={
+                                "kind": "calendar_event",
+                                "calendar_name": conn.surge_calendar_name,
+                                "location": ev_location,
+                                "organizer": organizer_label,
+                                "attendees_count": len(attendees),
+                                "description": ev_desc,
+                                "detail": ev_desc or f"Completed {mins}m event in {conn.surge_calendar_name or 'Surge'} calendar",
+                            },
                         )
                     )
     except httpx.HTTPError as exc:

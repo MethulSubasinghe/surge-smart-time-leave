@@ -245,25 +245,29 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
             </p>
           </button>
 
-          {/* Upcoming Module: Prefilled Timesheets (Part 2) */}
-          {user.role !== "leadership" && (
-            <div className="bg-white/70 rounded-2xl border border-dashed border-neutral-300 p-6">
-              <div className="flex items-center justify-between mb-4">
-                <div className="w-10 h-10 rounded-xl bg-neutral-100 text-neutral-500 flex items-center justify-center">
-                  <Clock className="w-5 h-5" />
-                </div>
-                <span className="text-[11px] font-semibold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-neutral-100 text-neutral-500">
-                  Next • Part 2
-                </span>
+          {/* Active Module: Pre-filled Timesheets */}
+          <button
+            type="button"
+            onClick={() => onNavigate("timesheets")}
+            className="text-left bg-white rounded-2xl border border-neutral-200/90 hover:border-[#171717] p-6 transition group cursor-pointer"
+          >
+            <div className="flex items-center justify-between mb-4">
+              <div className="w-10 h-10 rounded-xl bg-[#171717] text-white flex items-center justify-center group-hover:bg-[#E91D27] transition-colors">
+                <Clock className="w-5 h-5" />
               </div>
-              <h3 className="font-display text-base font-bold text-neutral-700">
-                Pre-filled Timesheets
-              </h3>
-              <p className="text-xs text-neutral-500 mt-1.5 leading-relaxed">
-                Live Google Calendar, GitHub &amp; Jira activity grouping, review/edit, validation loop &amp; submission.
-              </p>
+              <span className="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700">
+                Live
+              </span>
             </div>
-          )}
+            <h3 className="font-display text-base font-bold text-[#171717]">
+              {caps.can_approve_timesheets ? "Timesheets & Approvals" : "Pre-filled Timesheets"}
+            </h3>
+            <p className="text-xs text-neutral-500 mt-1.5 leading-relaxed">
+              {caps.can_approve_timesheets
+                ? "Review grouped weekly entries, submit your timesheet, and approve incoming team slices."
+                : "Review suggested entries from Jira, GitHub & Surge Calendar, edit hours, and submit for approval."}
+            </p>
+          </button>
 
           {/* Upcoming Module: HR Payroll CSV (Part 2 — HR Only) */}
           {caps.can_export_payroll && (

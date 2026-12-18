@@ -45,6 +45,7 @@ class UserCapabilities(BaseModel):
     is_project_manager: bool
     can_import_jira_projects: bool
     can_view_projects: bool
+    can_approve_timesheets: bool = False
 
 
 class UserOut(BaseModel):

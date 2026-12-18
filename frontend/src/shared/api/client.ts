@@ -6,11 +6,13 @@ const REFRESH_TOKEN_KEY = "surge_refresh_fallback";
 export class ApiError extends Error {
   status: number;
   detail: string;
+  payload?: Record<string, unknown>;
 
-  constructor(status: number, detail: string) {
+  constructor(status: number, detail: string, payload?: Record<string, unknown>) {
     super(detail);
     this.status = status;
     this.detail = detail;
+    this.payload = payload;
   }
 }
 
@@ -106,7 +108,7 @@ export async function apiRequest<T>(
       if (retry.status === 401 && unauthorizedHandler) {
         unauthorizedHandler();
       }
-      throw new ApiError(retry.status, retryErr);
+      throw new ApiError(retry.status, retryErr.message, retryErr.payload);
     }
     if (unauthorizedHandler) {
       unauthorizedHandler();
@@ -114,8 +116,8 @@ export async function apiRequest<T>(
   }
 
   if (!response.ok) {
-    const detail = await parseError(response);
-    throw new ApiError(response.status, detail);
+    const parsed = await parseError(response);
+    throw new ApiError(response.status, parsed.message, parsed.payload);
   }
 
   if (response.status === 204) {
@@ -125,17 +127,26 @@ export async function apiRequest<T>(
   return (await response.json()) as T;
 }
 
-async function parseError(response: Response): Promise<string> {
+async function parseError(
+  response: Response
+): Promise<{ message: string; payload?: Record<string, unknown> }> {
   try {
     const body = await response.json();
     if (typeof body?.detail === "string") {
-      return body.detail;
+      return { message: body.detail };
+    }
+    if (body?.detail && typeof body.detail === "object" && !Array.isArray(body.detail)) {
+      const obj = body.detail as Record<string, unknown>;
+      return {
+        message: typeof obj.message === "string" ? obj.message : `Request failed (${response.status})`,
+        payload: obj,
+      };
     }
     if (Array.isArray(body?.detail) && body.detail[0]?.msg) {
-      return String(body.detail[0].msg);
+      return { message: String(body.detail[0].msg) };
     }
-    return `Request failed (${response.status})`;
+    return { message: `Request failed (${response.status})` };
   } catch {
-    return `Request failed (${response.status})`;
+    return { message: `Request failed (${response.status})` };
   }
 }
