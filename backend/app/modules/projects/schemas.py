@@ -18,8 +18,18 @@ class JiraCatalogProjectOut(BaseModel):
     project_type: str
     lead_name: str
     jira_url: str
+    atlassian_team_name: str = ""
+    inferred_sector_code: str = ""
+    matched_github_repo: str = ""
     already_imported: bool = False
     imported_department_name: str | None = None
+
+
+class JiraAutoSyncResultOut(BaseModel):
+    imported_count: int
+    updated_count: int
+    unmatched_keys: list[str] = Field(default_factory=list)
+    projects: list["ProjectOut"] = Field(default_factory=list)
 
 
 class ProjectImportJiraRequest(BaseModel):
@@ -55,6 +65,7 @@ class ProjectOut(BaseModel):
     jira_project_type: str
     jira_lead_name: str
     jira_url: str
+    atlassian_team_name: str = ""
     github_repo: str
     department_code: str
     department_name: str
@@ -65,6 +76,7 @@ class ProjectOut(BaseModel):
     project_manager_id: str
     project_manager_name: str
     project_manager_email: str
+    pm_detected: bool = True
     last_synced_at: datetime
     created_at: datetime
     updated_at: datetime

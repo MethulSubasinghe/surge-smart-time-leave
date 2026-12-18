@@ -54,3 +54,42 @@ class ConnectionTestResult(BaseModel):
     message: str
     discovered_resources: list[str] = Field(default_factory=list)
     tested_at: datetime
+
+
+class UserCalendarConnectionOut(BaseModel):
+    provider: WorktoolProvider
+    display_name: str
+    oauth_configured: bool
+    status: ConnectionStatus
+    account_email: str = ""
+    filter_keyword: str = "surge"
+    surge_calendar_found: bool = False
+    surge_calendar_name: str = ""
+    last_synced_at: datetime | None = None
+    last_sync_message: str = ""
+
+
+class CalendarConnectUrlOut(BaseModel):
+    provider: WorktoolProvider
+    authorization_url: str
+
+
+class RawActivityLogOut(BaseModel):
+    provider: str
+    external_id: str
+    title: str
+    project_hint: str = ""
+    activity_date: str
+    started_at: datetime
+    ended_at: datetime | None = None
+    duration_minutes: int | None = None
+    url: str = ""
+
+
+class ActivityPreviewOut(BaseModel):
+    start_date: str
+    end_date: str
+    suggestions_enabled: bool
+    enabled_sources: list[str] = Field(default_factory=list)
+    logs: list[RawActivityLogOut] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)

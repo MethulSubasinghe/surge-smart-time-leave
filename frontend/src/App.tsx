@@ -14,6 +14,11 @@ const AuthenticatedShell: React.FC = () => {
   const [activeTab, setActiveTab] = useState<NavTab>("overview");
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.has("calendar_connected") || params.has("calendar_error")) {
+      setActiveTab("account");
+      return;
+    }
     setActiveTab("overview");
   }, [user?.id]);
 

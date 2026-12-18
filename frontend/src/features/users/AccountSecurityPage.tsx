@@ -1,13 +1,17 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
+  Calendar,
   CheckCircle2,
   EyeOff,
   Laptop,
+  Link2,
   LogOut,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
+  Unlink,
 } from "lucide-react";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import {
@@ -15,12 +19,16 @@ import {
   ROLE_LABELS,
   type PrivacySettings,
   type SessionInfo,
+  type UserCalendarConnection,
+  type WorktoolProvider,
 } from "../../shared/types";
 import { useAuth } from "../auth/AuthContext";
 
 export const AccountSecurityPage: React.FC = () => {
   const { user, refreshUser, logoutAll } = useAuth();
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [calendars, setCalendars] = useState<UserCalendarConnection[]>([]);
+  const [calendarBusy, setCalendarBusy] = useState<string | null>(null);
   const [privacy, setPrivacy] = useState<PrivacySettings | null>(user?.privacy ?? null);
   const [savingPrivacy, setSavingPrivacy] = useState(false);
 
@@ -36,12 +44,83 @@ export const AccountSecurityPage: React.FC = () => {
     }
   }, []);
 
+  const loadCalendars = useCallback(async () => {
+    try {
+      const list = await apiRequest<UserCalendarConnection[]>("/api/integrations/calendars/me");
+      setCalendars(list);
+    } catch {
+      setCalendars([]);
+    }
+  }, []);
+
   useEffect(() => {
     void loadSessions();
+    void loadCalendars();
     if (user?.privacy) {
       setPrivacy(user.privacy);
     }
-  }, [loadSessions, user?.privacy]);
+    const params = new URLSearchParams(window.location.search);
+    const calErr = params.get("calendar_error");
+    const calConn = params.get("calendar_connected");
+    const calMsg = params.get("calendar_msg");
+    if (calErr) {
+      setError(calErr);
+      window.history.replaceState({}, document.title, window.location.pathname);
+    } else if (calConn) {
+      setMessage(calMsg || "Work calendar connected.");
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
+  }, [loadSessions, loadCalendars, user?.privacy]);
+
+  const handleConnectCalendar = async (provider: WorktoolProvider) => {
+    setCalendarBusy(provider);
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await apiRequest<{ authorization_url: string }>(
+        `/api/integrations/calendars/${provider}/connect`
+      );
+      window.location.href = res.authorization_url;
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : "Unable to start calendar connection.");
+      setCalendarBusy(null);
+    }
+  };
+
+  const handleVerifyCalendar = async (provider: WorktoolProvider) => {
+    setCalendarBusy(provider);
+    setError(null);
+    setMessage(null);
+    try {
+      const updated = await apiRequest<UserCalendarConnection>(
+        `/api/integrations/calendars/${provider}/verify`,
+        { method: "POST" }
+      );
+      setMessage(updated.last_sync_message || "Calendar verified.");
+      await loadCalendars();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : "Unable to verify calendar.");
+    } finally {
+      setCalendarBusy(null);
+    }
+  };
+
+  const handleDisconnectCalendar = async (provider: WorktoolProvider) => {
+    setCalendarBusy(provider);
+    setError(null);
+    setMessage(null);
+    try {
+      await apiRequest<UserCalendarConnection>(`/api/integrations/calendars/${provider}`, {
+        method: "DELETE",
+      });
+      setMessage("Calendar disconnected.");
+      await loadCalendars();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : "Unable to disconnect calendar.");
+    } finally {
+      setCalendarBusy(null);
+    }
+  };
 
   if (!user) return null;
 
@@ -189,7 +268,7 @@ export const AccountSecurityPage: React.FC = () => {
                     [
                       "calendar_enabled",
                       "Google Calendar Activity",
-                      "Allow permitted work calendar meetings to suggest time blocks.",
+                      "Read events only from your calendar named 'Surge'.",
                     ],
                     [
                       "github_enabled",
@@ -272,6 +351,105 @@ export const AccountSecurityPage: React.FC = () => {
                 <span className="text-neutral-500">Linked Email</span>
                 <span className="font-semibold text-[#171717] truncate">{user.email}</span>
               </div>
+            </div>
+          </div>
+
+          {/* Work Calendars ('Surge' group only) */}
+          <div className="bg-white rounded-2xl border border-neutral-200/90 p-6">
+            <div className="flex items-center gap-2 mb-1">
+              <Calendar className="w-4 h-4 text-[#E91D27]" />
+              <h2 className="font-display text-base font-bold text-[#171717]">
+                Google Calendar (Surge)
+              </h2>
+            </div>
+            <p className="text-xs text-neutral-500 leading-relaxed mb-4">
+              Only events inside your Google Calendar named <strong>Surge</strong> are read for timesheet suggestions.
+            </p>
+            <div className="space-y-3">
+              {calendars.map((cal) => {
+                const isConnected = cal.status === "connected";
+                const isBusy = calendarBusy === cal.provider;
+                return (
+                  <div
+                    key={cal.provider}
+                    className="rounded-xl border border-neutral-200/80 bg-[#FAFAFB] p-3.5 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-sm font-semibold text-[#171717]">
+                          Google Calendar
+                        </div>
+                        {cal.account_email && (
+                          <div className="text-[11px] text-neutral-500">{cal.account_email}</div>
+                        )}
+                      </div>
+                      <span
+                        className={`text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full ${
+                          isConnected && cal.surge_calendar_found
+                            ? "bg-emerald-50 text-emerald-700"
+                            : isConnected
+                            ? "bg-amber-50 text-amber-800"
+                            : "bg-neutral-200/80 text-neutral-600"
+                        }`}
+                      >
+                        {isConnected && cal.surge_calendar_found
+                          ? "Surge Linked"
+                          : isConnected
+                          ? "No 'Surge' Group"
+                          : "Not Connected"}
+                      </span>
+                    </div>
+
+                    {cal.surge_calendar_name && (
+                      <div className="text-xs text-emerald-700 font-medium">
+                        Matched: {cal.surge_calendar_name}
+                      </div>
+                    )}
+                    {cal.last_sync_message && (
+                      <div className="text-[11px] text-neutral-500">{cal.last_sync_message}</div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      {!isConnected ? (
+                        <button
+                          type="button"
+                          disabled={isBusy || !cal.oauth_configured}
+                          onClick={() => void handleConnectCalendar(cal.provider)}
+                          className="inline-flex items-center gap-1.5 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-3.5 py-1.5 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          <Link2 className="w-3.5 h-3.5" />
+                          {isBusy
+                            ? "Connecting..."
+                            : cal.oauth_configured
+                            ? "Connect"
+                            : "Awaiting IT Setup"}
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleVerifyCalendar(cal.provider)}
+                            className="inline-flex items-center gap-1.5 rounded-full border border-neutral-200 bg-white hover:border-[#171717] text-neutral-700 text-xs font-semibold px-3 py-1.5 transition cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${isBusy ? "animate-spin" : ""}`} />
+                            Re-check Surge Group
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleDisconnectCalendar(cal.provider)}
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-red-600 hover:text-red-800 px-2 py-1 cursor-pointer"
+                          >
+                            <Unlink className="w-3.5 h-3.5" />
+                            Disconnect
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
 

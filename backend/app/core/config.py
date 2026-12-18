@@ -47,8 +47,14 @@ class Settings(BaseSettings):
     jira_site_url: str = ""
     jira_admin_email: str = ""
     jira_api_token: str = ""
+    atlassian_org_id: str = ""
     github_org_name: str = ""
     github_api_token: str = ""
+
+    # Per-employee Google Calendar OAuth
+    google_calendar_redirect_uri: str = (
+        "http://localhost:8000/api/integrations/calendars/google/callback"
+    )
 
     enable_demo_login: bool = True
     seed_demo_data: bool = True

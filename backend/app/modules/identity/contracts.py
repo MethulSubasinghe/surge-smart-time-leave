@@ -27,6 +27,8 @@ class UserSummaryDTO:
     paid_leave_eligible: bool
     manager_id: str | None
     is_active: bool
+    jira_account_id: str = ""
+    github_username: str = ""
 
     @property
     def is_project_manager(self) -> bool:
@@ -78,6 +80,8 @@ class IdentityContract:
             paid_leave_eligible=user.paid_leave_eligible,
             manager_id=user.manager_id,
             is_active=user.is_active,
+            jira_account_id=user.jira_account_id or "",
+            github_username=user.github_username or "",
         )
 
     def get_privacy_flags(self, db: Session, user_id: str) -> PrivacyFlagsDTO:
@@ -99,6 +103,15 @@ class IdentityContract:
                 result.append(summary)
         return result
 
+    def list_all_active_users(self, db: Session) -> list[UserSummaryDTO]:
+        users = identity_repo.list_users(db, is_active=True)
+        result: list[UserSummaryDTO] = []
+        for user in users:
+            summary = self.get_user_summary(db, user.id)
+            if summary:
+                result.append(summary)
+        return result
+
     def list_sector_project_managers(self, db: Session, department_code: str) -> list[UserSummaryDTO]:
         users = identity_repo.list_users(
             db,
@@ -112,6 +125,17 @@ class IdentityContract:
             if summary:
                 result.append(summary)
         return result
+
+    def get_department_manager(self, db: Session, department_code: str) -> UserSummaryDTO | None:
+        users = identity_repo.list_users(
+            db,
+            department_code=department_code,
+            role=UserRole.MANAGER.value,
+            is_active=True,
+        )
+        if not users:
+            return None
+        return self.get_user_summary(db, users[0].id)
 
     def record_audit_log(
         self,

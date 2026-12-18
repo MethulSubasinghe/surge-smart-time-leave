@@ -84,7 +84,7 @@ class IdentityService:
     def __init__(self) -> None:
         self._org_worktool_provisioner: Callable[..., Any] | None = None
         self._org_worktool_deprovisioner: Callable[..., Any] | None = None
-        self._user_deactivated_cleanup: Callable[[Session, str, str], int] | None = None
+        self._user_deactivated_cleanups: list[Callable[[Session, str, str], int]] = []
 
     def register_org_worktool_provisioner(self, provisioner: Callable[..., Any]) -> None:
         """Registered by main.py from modules/integrations to keep strict module boundaries."""
@@ -97,8 +97,9 @@ class IdentityService:
     def register_user_deactivated_cleanup(
         self, cleanup_fn: Callable[[Session, str, str], int]
     ) -> None:
-        """Registered by main.py from modules/projects to revoke project grants on termination."""
-        self._user_deactivated_cleanup = cleanup_fn
+        """Registered by main.py from downstream modules to clean up records on termination."""
+        if cleanup_fn not in self._user_deactivated_cleanups:
+            self._user_deactivated_cleanups.append(cleanup_fn)
 
     def _run_org_worktool_provisioning(
         self,
@@ -1158,6 +1159,7 @@ class IdentityService:
     # ---------- HR -> IT Dual-Control Account Requests ----------
 
     def serialize_account_request(self, req: AccountRequest) -> AccountRequestOut:
+        payload = req.payload_json or {}
         return AccountRequestOut(
             id=req.id,
             request_type=AccountRequestType(req.request_type),
@@ -1168,9 +1170,17 @@ class IdentityService:
             reviewed_by_user_id=req.reviewed_by_user_id,
             reviewed_by_name=req.reviewed_by.full_name if req.reviewed_by else None,
             target_user_id=req.target_user_id,
-            target_user_name=req.target_user.full_name if req.target_user else None,
-            target_user_email=req.target_user.email if req.target_user else None,
-            payload_json=req.payload_json or {},
+            target_user_name=(
+                req.target_user.full_name
+                if req.target_user
+                else (str(payload.get("full_name")) if payload.get("full_name") else None)
+            ),
+            target_user_email=(
+                req.target_user.email
+                if req.target_user
+                else (str(payload.get("email")) if payload.get("email") else None)
+            ),
+            payload_json=payload,
             reason=req.reason,
             review_note=req.review_note or "",
             created_at=_as_utc(req.created_at) or _utcnow(),
@@ -1571,36 +1581,30 @@ class IdentityService:
             if target.id == actor.id:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="An IT reviewer cannot approve deactivation of their own active account.",
+                    detail="An IT reviewer cannot approve termination of their own active account.",
                 )
+
+            target_id = target.id
+            target_email = target.email
+            target_role = target.role
+            target_dept_id = target.department_id
+            target_dept_code = target.department.code
+            requested_by_hr_email = req.requested_by.email
 
             effective_gh = payload.github_username.strip().lstrip("@") or (target.github_username or "")
             deprov_res = self._run_org_worktool_deprovisioning(
                 db,
-                email=target.email,
+                email=target_email,
                 jira_account_id=target.jira_account_id or "",
                 github_username=effective_gh,
                 unlink_jira_site=payload.unlink_jira_site,
                 unlink_github_org=payload.unlink_github_org,
             )
 
-            target.is_active = False
-            if payload.unlink_jira_site:
-                target.jira_site_linked = False
-                target.jira_account_id = ""
-            if payload.unlink_github_org:
-                target.github_org_linked = False
-
-            revoked_sessions = identity_repo.revoke_all_user_tokens(db, target.id)
+            revoked_sessions = identity_repo.revoke_all_user_tokens(db, target_id)
             revoked_project_grants = 0
-            if self._user_deactivated_cleanup is not None:
-                revoked_project_grants = int(
-                    self._user_deactivated_cleanup(db, target.id, actor.id) or 0
-                )
-
-            if target.role == UserRole.MANAGER.value:
-                db.flush()
-                self._sync_department_employee_managers(db, target.department_id)
+            for cleanup_fn in self._user_deactivated_cleanups:
+                revoked_project_grants += int(cleanup_fn(db, target_id, actor.id) or 0)
 
             data = dict(req.payload_json or {})
             data["deprovisioning"] = {
@@ -1612,29 +1616,37 @@ class IdentityService:
                 "github_status": deprov_res["github_status"],
                 "github_detail": deprov_res["github_detail"],
                 "revoked_project_grants": revoked_project_grants,
+                "account_deleted": True,
             }
             req.payload_json = data
             req.status = AccountRequestStatus.APPROVED.value
             req.reviewed_by_user_id = actor.id
-            req.review_note = review_note or "Approved, deactivated, and removed org worktool access by IT"
+            req.review_note = review_note or "Approved, account deleted, and org worktool access removed by IT"
             req.reviewed_at = now
+
+            # Permanently delete the terminated user row so the email can be reused immediately
+            identity_repo.delete_user_cleanly(db, target, fallback_actor_id=actor.id)
+
+            if target_role == UserRole.MANAGER.value:
+                self._sync_department_employee_managers(db, target_dept_id)
 
             identity_repo.add_audit_log(
                 db,
                 event_type="user.deactivated",
                 status="success",
                 detail=(
-                    f"IT approved HR deactivation request for {target.email}: {req.reason} "
+                    f"IT approved HR termination request and deleted {target_email}: {req.reason} "
                     f"[Jira site: {deprov_res['jira_status']}, GitHub org: {deprov_res['github_status']}]"
                 ),
                 actor_user_id=actor.id,
                 actor_email=actor.email,
-                target_user_id=target.id,
+                target_user_id=target_id,
                 ip_address=ctx.ip_address,
                 user_agent=ctx.user_agent,
                 metadata_json={
                     "request_id": req.id,
-                    "requested_by_hr": req.requested_by.email,
+                    "requested_by_hr": requested_by_hr_email,
+                    "deleted_email": target_email,
                     "reason": req.reason,
                     "revoked_sessions": revoked_sessions,
                     "revoked_project_grants": revoked_project_grants,
@@ -1648,7 +1660,7 @@ class IdentityService:
             event_bus.publish(
                 DomainEvent(
                     name="identity.user_deactivated",
-                    payload={"user_id": target.id, "department_code": target.department.code},
+                    payload={"user_id": target_id, "department_code": target_dept_code},
                 )
             )
 

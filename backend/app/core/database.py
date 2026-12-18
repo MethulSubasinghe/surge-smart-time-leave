@@ -65,41 +65,51 @@ SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False, clas
 
 
 def ensure_schema_columns(target_engine=None) -> None:
-    """Safely adds Google SSO columns to existing identity_users tables without data loss."""
+    """Safely adds newer columns to existing SQLite/Postgres tables without data loss."""
     eng = target_engine or engine
     inspector = inspect(eng)
-    if "identity_users" not in set(inspector.get_table_names()):
-        return
-    cols = {col["name"] for col in inspector.get_columns("identity_users")}
+    table_names = set(inspector.get_table_names())
+
     with eng.begin() as conn:
-        if "google_sub" not in cols:
-            conn.execute(text("ALTER TABLE identity_users ADD COLUMN google_sub VARCHAR(128)"))
-        if "avatar_url" not in cols:
-            conn.execute(
-                text("ALTER TABLE identity_users ADD COLUMN avatar_url VARCHAR(500) NOT NULL DEFAULT ''")
-            )
-        if "auth_provider" not in cols:
-            conn.execute(
-                text(
-                    "ALTER TABLE identity_users ADD COLUMN auth_provider VARCHAR(32) NOT NULL DEFAULT 'google_sso'"
+        if "identity_users" in table_names:
+            cols = {col["name"] for col in inspector.get_columns("identity_users")}
+            if "google_sub" not in cols:
+                conn.execute(text("ALTER TABLE identity_users ADD COLUMN google_sub VARCHAR(128)"))
+            if "avatar_url" not in cols:
+                conn.execute(
+                    text("ALTER TABLE identity_users ADD COLUMN avatar_url VARCHAR(500) NOT NULL DEFAULT ''")
                 )
-            )
-        if "jira_site_linked" not in cols:
-            conn.execute(
-                text("ALTER TABLE identity_users ADD COLUMN jira_site_linked BOOLEAN NOT NULL DEFAULT 0")
-            )
-        if "jira_account_id" not in cols:
-            conn.execute(
-                text("ALTER TABLE identity_users ADD COLUMN jira_account_id VARCHAR(128) NOT NULL DEFAULT ''")
-            )
-        if "github_org_linked" not in cols:
-            conn.execute(
-                text("ALTER TABLE identity_users ADD COLUMN github_org_linked BOOLEAN NOT NULL DEFAULT 0")
-            )
-        if "github_username" not in cols:
-            conn.execute(
-                text("ALTER TABLE identity_users ADD COLUMN github_username VARCHAR(120) NOT NULL DEFAULT ''")
-            )
+            if "auth_provider" not in cols:
+                conn.execute(
+                    text(
+                        "ALTER TABLE identity_users ADD COLUMN auth_provider VARCHAR(32) NOT NULL DEFAULT 'google_sso'"
+                    )
+                )
+            if "jira_site_linked" not in cols:
+                conn.execute(
+                    text("ALTER TABLE identity_users ADD COLUMN jira_site_linked BOOLEAN NOT NULL DEFAULT 0")
+                )
+            if "jira_account_id" not in cols:
+                conn.execute(
+                    text("ALTER TABLE identity_users ADD COLUMN jira_account_id VARCHAR(128) NOT NULL DEFAULT ''")
+                )
+            if "github_org_linked" not in cols:
+                conn.execute(
+                    text("ALTER TABLE identity_users ADD COLUMN github_org_linked BOOLEAN NOT NULL DEFAULT 0")
+                )
+            if "github_username" not in cols:
+                conn.execute(
+                    text("ALTER TABLE identity_users ADD COLUMN github_username VARCHAR(120) NOT NULL DEFAULT ''")
+                )
+
+        if "projects_projects" in table_names:
+            pcols = {col["name"] for col in inspector.get_columns("projects_projects")}
+            if "atlassian_team_name" not in pcols:
+                conn.execute(
+                    text(
+                        "ALTER TABLE projects_projects ADD COLUMN atlassian_team_name VARCHAR(160) NOT NULL DEFAULT ''"
+                    )
+                )
 
 
 def get_db() -> Generator[Session, None, None]:

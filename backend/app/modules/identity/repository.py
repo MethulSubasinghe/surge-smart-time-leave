@@ -280,5 +280,47 @@ class IdentityRepository:
         )
         return db.scalar(stmt)
 
+    def delete_user_cleanly(self, db: Session, user: User, *, fallback_actor_id: str) -> None:
+        """
+        Permanently removes a terminated user row while preserving audit logs & request history
+        so the email address can be reused immediately.
+        """
+        uid = user.id
+
+        # Clear manager_id on any direct reports
+        subordinates = list(db.scalars(select(User).where(User.manager_id == uid)).all())
+        for sub in subordinates:
+            sub.manager_id = None
+
+        # Delete single-use OAuth exchange codes
+        codes = list(
+            db.scalars(select(OAuthExchangeCode).where(OAuthExchangeCode.user_id == uid)).all()
+        )
+        for code_row in codes:
+            db.delete(code_row)
+
+        # Detach account request FKs while keeping payload_json (name/email/reason) intact
+        reqs_as_target = list(
+            db.scalars(select(AccountRequest).where(AccountRequest.target_user_id == uid)).all()
+        )
+        for r in reqs_as_target:
+            r.target_user_id = None
+
+        reqs_as_reviewer = list(
+            db.scalars(select(AccountRequest).where(AccountRequest.reviewed_by_user_id == uid)).all()
+        )
+        for r in reqs_as_reviewer:
+            r.reviewed_by_user_id = None
+
+        reqs_as_requester = list(
+            db.scalars(select(AccountRequest).where(AccountRequest.requested_by_user_id == uid)).all()
+        )
+        for r in reqs_as_requester:
+            r.requested_by_user_id = fallback_actor_id
+
+        db.flush()
+        db.delete(user)
+        db.flush()
+
 
 identity_repo = IdentityRepository()

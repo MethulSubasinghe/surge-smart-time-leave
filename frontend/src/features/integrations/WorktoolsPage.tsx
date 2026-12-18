@@ -80,20 +80,6 @@ const PROVIDER_META: Record<
     docsUrl: "https://console.cloud.google.com/apis/credentials",
     docsLabel: "Open Google Cloud Credentials",
   },
-  outlook_calendar: {
-    title: "Microsoft Outlook / 365 Calendar",
-    subtitle: "Connect Surge's Microsoft 365 / Entra tenant for Outlook calendar sharing & sync.",
-    icon: <Calendar className="w-5 h-5" />,
-    badge: "Microsoft Graph v1.0",
-    authHeading: "Required Microsoft Entra / Graph Authorizations",
-    authChecklist: [
-      "Microsoft Entra Tenant ID (or 'common') & admin/mailbox email",
-      "Azure App Registration Client ID + Client Secret (or Graph Bearer token)",
-      "Graph API permissions: Calendars.ReadWrite + User.Read (admin consented)",
-    ],
-    docsUrl: "https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
-    docsLabel: "Open Microsoft Entra App Registrations",
-  },
 };
 
 export const WorktoolsPage: React.FC = () => {
@@ -420,8 +406,6 @@ export const WorktoolsPage: React.FC = () => {
                             ? "Site URL"
                             : conn.provider === "github"
                             ? "Organization"
-                            : conn.provider === "outlook_calendar"
-                            ? "Entra Tenant"
                             : "Workspace / Cal"}
                         </span>
                         <span className="font-semibold text-[#171717] truncate">
@@ -429,8 +413,6 @@ export const WorktoolsPage: React.FC = () => {
                             ? conn.base_url || "Not configured"
                             : conn.provider === "github"
                             ? conn.organization_name || "Not configured"
-                            : conn.provider === "outlook_calendar"
-                            ? conn.organization_name || conn.base_url || "Not configured"
                             : conn.base_url || conn.organization_name || "Not configured"}
                         </span>
                       </div>
@@ -789,65 +771,12 @@ export const WorktoolsPage: React.FC = () => {
                 </div>
               )}
 
-              {editingConn.provider === "outlook_calendar" && (
-                <>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-semibold text-neutral-500 mb-1">
-                        Microsoft Entra Tenant ID
-                      </label>
-                      <input
-                        required
-                        placeholder="e.g. common or tenant GUID"
-                        value={form.organization_name}
-                        onChange={(e) => setForm({ ...form, organization_name: e.target.value })}
-                        className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-neutral-500 mb-1">
-                        Microsoft 365 Admin / Mailbox Email
-                      </label>
-                      <input
-                        type="email"
-                        placeholder="it-calendar@surge.global"
-                        value={form.account_email}
-                        onChange={(e) => setForm({ ...form, account_email: e.target.value })}
-                        className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-neutral-500 mb-1">
-                      Authorization Mode
-                    </label>
-                    <select
-                      value={form.auth_mode}
-                      onChange={(e) =>
-                        setForm({
-                          ...form,
-                          auth_mode: e.target.value as "api_token" | "oauth2" | "service_account",
-                        })
-                      }
-                      className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
-                    >
-                      <option value="oauth2">Azure App OAuth (Client ID + Client Secret)</option>
-                      <option value="api_token">Microsoft Graph Bearer Access Token</option>
-                    </select>
-                  </div>
-                </>
-              )}
-
               <div>
                 <label className="block text-xs font-semibold text-neutral-500 mb-1">
                   {editingConn.provider === "jira"
                     ? "Atlassian API Token"
                     : editingConn.provider === "github"
                     ? "GitHub Organization Token (PAT)"
-                    : editingConn.provider === "outlook_calendar"
-                    ? form.auth_mode === "api_token"
-                      ? "Microsoft Graph Bearer Access Token"
-                      : "Azure App Client ID"
                     : "OAuth Client ID or Google Bearer Access Token"}{" "}
                   {editingConn.has_secret && (
                     <span className="font-normal text-neutral-400">
@@ -865,13 +794,10 @@ export const WorktoolsPage: React.FC = () => {
                 />
               </div>
 
-              {(editingConn.provider === "google_calendar" ||
-                editingConn.provider === "outlook_calendar") && (
+              {editingConn.provider === "google_calendar" && (
                 <div>
                   <label className="block text-xs font-semibold text-neutral-500 mb-1">
-                    {editingConn.provider === "outlook_calendar"
-                      ? "Azure App Client Secret (Optional if using Bearer token)"
-                      : "Google OAuth Client Secret (Optional if using Bearer token)"}
+                    Google OAuth Client Secret (Optional if using Bearer token)
                   </label>
                   <input
                     type="password"

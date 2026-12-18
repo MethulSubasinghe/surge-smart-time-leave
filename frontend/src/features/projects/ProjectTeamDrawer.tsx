@@ -4,8 +4,6 @@ import {
   KeyRound,
   Send,
   ShieldAlert,
-  Trash2,
-  UserPlus,
   Users,
   X,
 } from "lucide-react";
@@ -17,7 +15,6 @@ import {
   type ProjectMember,
   type ResourceAccessLevel,
   type ResourceAccessRequest,
-  type SectorEmployeeOption,
   type WorktoolProvider,
 } from "../../shared/types";
 import { useAuth } from "../auth/AuthContext";
@@ -35,17 +32,12 @@ export const ProjectTeamDrawer: React.FC<ProjectTeamDrawerProps> = ({
 }) => {
   const { user } = useAuth();
   const [members, setMembers] = useState<ProjectMember[]>([]);
-  const [sectorEmployees, setSectorEmployees] = useState<SectorEmployeeOption[]>([]);
   const [accessRequests, setAccessRequests] = useState<ResourceAccessRequest[]>([]);
   const [worktoolStatuses, setWorktoolStatuses] = useState<OrgConnectionPublicStatus[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-
-  // Manager assign employee form
-  const [assignUserId, setAssignUserId] = useState("");
-  const [assignRole, setAssignRole] = useState("Contributor");
 
   // PM request resource access form
   const [reqTargetId, setReqTargetId] = useState("");
@@ -55,9 +47,6 @@ export const ProjectTeamDrawer: React.FC<ProjectTeamDrawerProps> = ({
   const [reqExtUser, setReqExtUser] = useState("");
   const [reqJustification, setReqJustification] = useState("");
 
-  const isSectorManager = Boolean(
-    user?.capabilities.can_import_jira_projects && user.department_code === project.department_code
-  );
   const isAssignedPm = Boolean(
     user?.capabilities.is_project_manager && user.id === project.project_manager_id
   );
@@ -66,86 +55,32 @@ export const ProjectTeamDrawer: React.FC<ProjectTeamDrawerProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const [memberList, reqList, toolList, staffList] = await Promise.all([
+      const [memberList, reqList, toolList] = await Promise.all([
         apiRequest<ProjectMember[]>(`/api/projects/${project.id}/members`),
         apiRequest<ResourceAccessRequest[]>(
           `/api/projects/resource-requests?project_id=${project.id}`
         ),
         apiRequest<OrgConnectionPublicStatus[]>("/api/integrations/org/status"),
-        isSectorManager
-          ? apiRequest<SectorEmployeeOption[]>("/api/projects/sector-employees")
-          : Promise.resolve([]),
       ]);
       setMembers(memberList);
       setAccessRequests(reqList);
       setWorktoolStatuses(toolList);
-      setSectorEmployees(staffList);
 
-      const assignedIds = new Set(memberList.map((m) => m.user_id));
-      const availableStaff = staffList.filter((s) => !assignedIds.has(s.id));
-      setAssignUserId((prev) =>
-        availableStaff.some((s) => s.id === prev) ? prev : availableStaff[0]?.id || ""
-      );
       setReqTargetId((prev) =>
         memberList.some((m) => m.user_id === prev) ? prev : memberList[0]?.user_id || ""
       );
     } catch (err) {
-      setError(err instanceof ApiError ? err.detail : "Failed to load project staffing.");
+      setError(err instanceof ApiError ? err.detail : "Failed to load Jira project team.");
     } finally {
       setLoading(false);
     }
-  }, [project.id, isSectorManager]);
+  }, [project.id]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
 
-  const assignedIds = new Set(members.map((m) => m.user_id));
-  const unassignedSectorStaff = sectorEmployees.filter((s) => !assignedIds.has(s.id));
   const selectedToolStatus = worktoolStatuses.find((w) => w.provider === reqProvider);
-
-  const handleAssignMember = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!assignUserId) return;
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      await apiRequest<ProjectMember>(`/api/projects/${project.id}/members`, {
-        method: "POST",
-        body: JSON.stringify({
-          user_id: assignUserId,
-          role_on_project: assignRole.trim() || "Contributor",
-        }),
-      });
-      setAssignRole("Contributor");
-      setNotice("Assigned employee to project team.");
-      await loadAll();
-      onChanged();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.detail : "Unable to assign employee.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleRemoveMember = async (member: ProjectMember) => {
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      await apiRequest(`/api/projects/${project.id}/members/${member.id}`, {
-        method: "DELETE",
-      });
-      setNotice(`Removed ${member.user_name} from ${project.code}.`);
-      await loadAll();
-      onChanged();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.detail : "Unable to remove member.");
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const handleRequestAccess = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -234,13 +169,13 @@ export const ProjectTeamDrawer: React.FC<ProjectTeamDrawerProps> = ({
             </div>
           )}
 
-          {/* ==================== SECTION 1: ASSIGNED PROJECT TEAM ==================== */}
+          {/* ==================== SECTION 1: JIRA TEAM MEMBERS (SYNCED) ==================== */}
           <div className="bg-white rounded-2xl border border-neutral-200/90 p-5 space-y-4">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Users className="w-4 h-4 text-[#E91D27]" />
                 <h3 className="font-display text-sm font-bold text-[#171717]">
-                  Assigned Project Team ({members.length})
+                  Jira Team Members ({members.length})
                 </h3>
               </div>
               <span className="text-[11px] text-neutral-500">
@@ -248,79 +183,30 @@ export const ProjectTeamDrawer: React.FC<ProjectTeamDrawerProps> = ({
               </span>
             </div>
 
-            {isSectorManager && (
-              <form
-                onSubmit={handleAssignMember}
-                className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 bg-[#FAFAFB] border border-neutral-200/80 rounded-xl p-3"
-              >
-                <div className="sm:col-span-5">
-                  <select
-                    required
-                    value={assignUserId}
-                    onChange={(e) => setAssignUserId(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-xs"
-                  >
-                    {unassignedSectorStaff.length === 0 ? (
-                      <option value="">All {project.department_name} staff assigned</option>
-                    ) : (
-                      unassignedSectorStaff.map((emp) => (
-                        <option key={emp.id} value={emp.id}>
-                          {emp.full_name} ({EMPLOYMENT_DEFAULTS[emp.employment_type].label})
-                        </option>
-                      ))
-                    )}
-                  </select>
-                </div>
-                <div className="sm:col-span-4">
-                  <input
-                    required
-                    value={assignRole}
-                    onChange={(e) => setAssignRole(e.target.value)}
-                    placeholder="Role on project"
-                    className="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-xs"
-                  />
-                </div>
-                <div className="sm:col-span-3">
-                  <button
-                    type="submit"
-                    disabled={busy || !assignUserId}
-                    className="w-full inline-flex items-center justify-center gap-1 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold py-2 px-3 transition cursor-pointer disabled:opacity-50"
-                  >
-                    <UserPlus className="w-3.5 h-3.5" />
-                    Assign
-                  </button>
-                </div>
-              </form>
-            )}
-
             {loading ? (
-              <p className="text-xs text-neutral-400">Loading project members...</p>
+              <p className="text-xs text-neutral-400">Loading Jira team members...</p>
             ) : members.length === 0 ? (
               <p className="text-xs text-neutral-400">
-                No employees assigned yet. The {project.department_name} Manager can assign team members here.
+                No Surge members matched from this Jira space yet. Sync from Jira after adding members to the space.
               </p>
             ) : (
               <div className="divide-y divide-neutral-100">
                 {members.map((m) => (
                   <div key={m.id} className="py-2.5 flex items-center justify-between gap-3">
                     <div>
-                      <div className="text-sm font-semibold text-[#171717]">{m.user_name}</div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-semibold text-[#171717]">{m.user_name}</span>
+                        {m.user_role === "project_manager" && (
+                          <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-[#E91D27]/10 text-[#E91D27]">
+                            PM
+                          </span>
+                        )}
+                      </div>
                       <div className="text-xs text-neutral-500">
                         {m.role_on_project} &bull; {m.user_email} &bull;{" "}
                         {EMPLOYMENT_DEFAULTS[m.employment_type].label} ({m.weekly_capacity_hours}h)
                       </div>
                     </div>
-                    {isSectorManager && (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void handleRemoveMember(m)}
-                        className="p-1.5 rounded-lg text-neutral-400 hover:text-red-600 hover:bg-red-50 transition cursor-pointer"
-                        title="Remove from project"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    )}
                   </div>
                 ))}
               </div>
@@ -401,8 +287,7 @@ export const ProjectTeamDrawer: React.FC<ProjectTeamDrawerProps> = ({
                     >
                       <option value="github">GitHub Organization</option>
                       <option value="jira">Jira Cloud Site</option>
-                      <option value="google_calendar">Google Calendar (Workspace)</option>
-                      <option value="outlook_calendar">Microsoft Outlook / 365 Calendar</option>
+                      <option value="google_calendar">Google Calendar</option>
                     </select>
                   </div>
                 </div>
@@ -421,8 +306,6 @@ export const ProjectTeamDrawer: React.FC<ProjectTeamDrawerProps> = ({
                         ? "Repository (e.g. surge-global/atlas-api)"
                         : reqProvider === "jira"
                         ? "Jira Project Key (e.g. ATLAS)"
-                        : reqProvider === "outlook_calendar"
-                        ? "Outlook Calendar Name / Shared Mailbox"
                         : "Google Calendar ID / Name"}
                     </label>
                     <input

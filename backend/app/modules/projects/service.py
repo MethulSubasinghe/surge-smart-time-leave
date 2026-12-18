@@ -1,3 +1,4 @@
+from collections import Counter
 from datetime import datetime, timezone
 
 from fastapi import HTTPException, status
@@ -6,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.core.events import DomainEvent, event_bus
 from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
-from app.modules.integrations.contracts import integrations_contract
+from app.modules.integrations.contracts import JiraProjectDTO, integrations_contract
 from app.modules.integrations.models import WorktoolProvider
 from app.modules.projects.models import (
     Project,
@@ -18,6 +19,7 @@ from app.modules.projects.models import (
 )
 from app.modules.projects.repository import project_repo
 from app.modules.projects.schemas import (
+    JiraAutoSyncResultOut,
     JiraCatalogProjectOut,
     ProjectAssignPMRequest,
     ProjectImportJiraRequest,
@@ -93,6 +95,7 @@ class ProjectService:
     def _serialize(self, db: Session, project: Project) -> ProjectOut:
         importer = identity_contract.get_user_summary(db, project.created_by_user_id)
         pm = identity_contract.get_user_summary(db, project.project_manager_id)
+        pm_is_valid = bool(pm and pm.is_project_manager)
         now = _utcnow()
         active_members = project_repo.list_members(db, project.id, active_only=True)
         pending_reqs = project_repo.list_resource_requests(
@@ -107,22 +110,131 @@ class ProjectService:
             jira_project_type=project.jira_project_type,
             jira_lead_name=project.jira_lead_name,
             jira_url=project.jira_url,
+            atlassian_team_name=project.atlassian_team_name or "",
             github_repo=project.github_repo or "",
             department_code=project.department_code,
             department_name=project.department_name,
             status=ProjectStatus(project.status),
             imported_by_user_id=project.created_by_user_id,
-            imported_by_name=importer.full_name if importer else "Unknown Manager",
+            imported_by_name=importer.full_name if importer else "Jira Auto-Sync",
             imported_by_email=importer.email if importer else "",
             project_manager_id=project.project_manager_id,
-            project_manager_name=pm.full_name if pm else "Unassigned PM",
-            project_manager_email=pm.email if pm else "",
+            project_manager_name=pm.full_name if pm_is_valid and pm else "No PM in Jira team",
+            project_manager_email=pm.email if pm_is_valid and pm else "",
+            pm_detected=pm_is_valid,
             last_synced_at=_as_utc(project.last_synced_at) or now,
             created_at=_as_utc(project.created_at) or now,
             updated_at=_as_utc(project.updated_at) or now,
             member_count=len(active_members),
             pending_access_request_count=len(pending_reqs),
         )
+
+    # ---------- Jira Team Member Matching & Automatic PM Detection ----------
+
+    def _match_jira_members_to_surge(
+        self,
+        db: Session,
+        jira_dto: JiraProjectDTO,
+    ) -> tuple[list[tuple[UserSummaryDTO, str]], UserSummaryDTO | None]:
+        """
+        Matches Jira space members against active Surge accounts and automatically
+        identifies the Project Manager from amongst those members.
+        """
+        active_users = identity_contract.list_all_active_users(db)
+        by_jira_id = {
+            u.jira_account_id.strip(): u for u in active_users if u.jira_account_id.strip()
+        }
+        by_email = {u.email.strip().lower(): u for u in active_users}
+        by_name = {u.full_name.strip().lower(): u for u in active_users}
+
+        matched_by_uid: dict[str, tuple[UserSummaryDTO, str]] = {}
+        for jm in jira_dto.members:
+            u = (
+                by_jira_id.get(jm.account_id.strip())
+                or by_email.get(jm.email.strip().lower())
+                or by_name.get(jm.display_name.strip().lower())
+            )
+            if u is not None and u.id not in matched_by_uid:
+                matched_by_uid[u.id] = (u, jm.jira_role or "Jira Team Member")
+
+        # Also check Jira project lead directly even if members list was empty
+        lead_user = (
+            by_jira_id.get(jira_dto.lead_account_id.strip())
+            or by_email.get(jira_dto.lead_email.strip().lower())
+            or by_name.get(jira_dto.lead_name.strip().lower())
+        )
+        if lead_user is not None and lead_user.id not in matched_by_uid:
+            matched_by_uid[lead_user.id] = (lead_user, "Project Lead")
+
+        matched_list = list(matched_by_uid.values())
+
+        # Detect the PM from amongst the matched Jira team members (preferring lead if they are a PM)
+        pm_candidates = [u for u, _role in matched_list if u.is_project_manager]
+        detected_pm: UserSummaryDTO | None = None
+        if lead_user is not None and lead_user.is_project_manager:
+            detected_pm = lead_user
+        elif pm_candidates:
+            detected_pm = pm_candidates[0]
+
+        return matched_list, detected_pm
+
+    def _infer_sector_from_jira_or_members(
+        self,
+        jira_dto: JiraProjectDTO,
+        matched_members: list[tuple[UserSummaryDTO, str]],
+        detected_pm: UserSummaryDTO | None,
+    ) -> str:
+        sector_codes = {"design", "marketing", "technology", "robotics"}
+        if jira_dto.inferred_sector_code in sector_codes:
+            return jira_dto.inferred_sector_code
+        if detected_pm is not None and detected_pm.department_code in sector_codes:
+            return detected_pm.department_code
+        member_sectors = [
+            u.department_code for u, _ in matched_members if u.department_code in sector_codes
+        ]
+        if member_sectors:
+            return Counter(member_sectors).most_common(1)[0][0]
+        return ""
+
+    def _sync_project_members_from_jira(
+        self,
+        db: Session,
+        project: Project,
+        matched_members: list[tuple[UserSummaryDTO, str]],
+        actor_id: str,
+    ) -> None:
+        """Replaces/updates ProjectMember rows to mirror the connected Jira space's members."""
+        now = _utcnow()
+        existing_rows = project_repo.list_members(db, project.id, active_only=False)
+        existing_by_uid = {row.user_id: row for row in existing_rows}
+        target_uids = {u.id for u, _ in matched_members}
+
+        for u, jira_role in matched_members:
+            row = existing_by_uid.get(u.id)
+            role_label = "Project Manager" if u.is_project_manager else (jira_role or "Jira Team Member")
+            if row is None:
+                db.add(
+                    ProjectMember(
+                        project_id=project.id,
+                        user_id=u.id,
+                        role_on_project=role_label[:120],
+                        assigned_by_user_id=actor_id,
+                        is_active=True,
+                        assigned_at=now,
+                    )
+                )
+            else:
+                row.is_active = True
+                row.role_on_project = role_label[:120]
+                row.removed_at = None
+                row.removed_by_user_id = None
+
+        for row in existing_rows:
+            if row.is_active and row.user_id not in target_uids:
+                row.is_active = False
+                row.removed_at = now
+                row.removed_by_user_id = actor_id
+        db.flush()
 
     def _validate_sector_pm(
         self,
@@ -290,6 +402,9 @@ class ProjectService:
                 project_type=jp.project_type,
                 lead_name=jp.lead_name,
                 jira_url=jp.jira_url,
+                atlassian_team_name=jp.atlassian_team_name,
+                inferred_sector_code=jp.inferred_sector_code,
+                matched_github_repo=jp.matched_github_repo,
                 already_imported=jp.key.upper() in existing_active,
                 imported_department_name=(
                     existing_active[jp.key.upper()].department_name
@@ -304,12 +419,12 @@ class ProjectService:
         self, db: Session, actor_user_id: str, ctx: RequestContext
     ) -> list[str]:
         actor = self._get_actor_summary(db, actor_user_id)
-        if not actor.is_sector_manager:
+        if not (actor.is_sector_manager or actor.is_leadership or actor.is_project_manager):
             self._deny(
                 db,
                 actor,
                 ctx,
-                "Only client-sector Managers may list organization GitHub repositories for project mapping.",
+                "Only Leadership, Sector Managers, and Project Managers may list organization GitHub repositories.",
             )
         repos = integrations_contract.list_github_repos(db)
         db.commit()
@@ -363,7 +478,8 @@ class ProjectService:
             existing.jira_project_type = jira_match.project_type
             existing.jira_lead_name = jira_match.lead_name
             existing.jira_url = jira_match.jira_url
-            existing.github_repo = payload.github_repo.strip()
+            existing.atlassian_team_name = jira_match.atlassian_team_name
+            existing.github_repo = payload.github_repo.strip() or jira_match.matched_github_repo
             existing.department_code = actor.department_code
             existing.department_name = actor.department_name
             existing.status = ProjectStatus.ACTIVE.value
@@ -380,7 +496,8 @@ class ProjectService:
                 jira_project_type=jira_match.project_type,
                 jira_lead_name=jira_match.lead_name,
                 jira_url=jira_match.jira_url,
-                github_repo=payload.github_repo.strip(),
+                atlassian_team_name=jira_match.atlassian_team_name,
+                github_repo=payload.github_repo.strip() or jira_match.matched_github_repo,
                 department_code=actor.department_code,
                 department_name=actor.department_name,
                 status=ProjectStatus.ACTIVE.value,
@@ -390,6 +507,11 @@ class ProjectService:
             )
             db.add(project)
         db.flush()
+
+        matched_members, detected_pm = self._match_jira_members_to_surge(db, jira_match)
+        if detected_pm is not None:
+            project.project_manager_id = detected_pm.id
+        self._sync_project_members_from_jira(db, project, matched_members, actor.id)
 
         identity_contract.record_audit_log(
             db,
@@ -443,15 +565,17 @@ class ProjectService:
         if project is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
 
-        can_sync = actor.is_leadership or (
-            actor.is_sector_manager and project.department_code == actor.department_code
+        can_sync = (
+            actor.is_leadership
+            or (actor.is_sector_manager and project.department_code == actor.department_code)
+            or (actor.is_project_manager and project.project_manager_id == actor.id)
         )
         if not can_sync:
             self._deny(
                 db,
                 actor,
                 ctx,
-                "Only Leadership or the owning Sector Manager may refresh project details from Jira.",
+                "Only Leadership, the owning Sector Manager, or the project's PM may sync project details from Jira.",
                 metadata={"project_id": project_id},
             )
 
@@ -471,6 +595,8 @@ class ProjectService:
                 detail=f"Jira project '{project.code}' is no longer visible on the connected Jira Cloud site.",
             )
 
+        matched_members, detected_pm = self._match_jira_members_to_surge(db, jira_match)
+
         project.code = jira_match.key
         project.jira_project_id = jira_match.jira_project_id
         project.name = jira_match.name
@@ -478,22 +604,166 @@ class ProjectService:
         project.jira_project_type = jira_match.project_type
         project.jira_lead_name = jira_match.lead_name
         project.jira_url = jira_match.jira_url
+        if jira_match.atlassian_team_name:
+            project.atlassian_team_name = jira_match.atlassian_team_name
+        if not project.github_repo and jira_match.matched_github_repo:
+            project.github_repo = jira_match.matched_github_repo
+        if detected_pm is not None:
+            project.project_manager_id = detected_pm.id
+        else:
+            dept_mgr = identity_contract.get_department_manager(db, project.department_code)
+            project.project_manager_id = dept_mgr.id if dept_mgr else project.created_by_user_id
         project.last_synced_at = _utcnow()
+
+        self._sync_project_members_from_jira(db, project, matched_members, actor.id)
 
         identity_contract.record_audit_log(
             db,
             event_type="project.synced_from_jira",
             status="success",
-            detail=f"Refreshed {project.code} ({project.name}) details from Jira Cloud",
+            detail=f"Synced {project.code} ({project.name}), team members, and PM from Jira Cloud",
             actor_user_id=actor.id,
             actor_email=actor.email,
             ip_address=ctx.ip_address,
             user_agent=ctx.user_agent,
-            metadata_json={"project_id": project.id, "project_code": project.code},
+            metadata_json={
+                "project_id": project.id,
+                "project_code": project.code,
+                "synced_members": len(matched_members),
+                "detected_pm": detected_pm.email if detected_pm else "",
+            },
         )
         db.commit()
         db.refresh(project)
         return self._serialize(db, project)
+
+    def auto_sync_from_jira(
+        self, db: Session, actor_user_id: str, ctx: RequestContext
+    ) -> JiraAutoSyncResultOut:
+        """
+        Syncs projects, Jira space team members, and auto-detected PMs (from amongst members)
+        directly from Jira Cloud, plus auto-matches GitHub repositories.
+        """
+        actor = self._get_actor_summary(db, actor_user_id)
+        if not (actor.is_sector_manager or actor.is_leadership or actor.is_project_manager):
+            self._deny(
+                db,
+                actor,
+                ctx,
+                "Only Leadership, Sector Managers, and Project Managers may sync projects from Jira.",
+            )
+
+        sector_names = {
+            "design": "Design",
+            "marketing": "Marketing",
+            "technology": "Technology",
+            "robotics": "Robotics",
+        }
+        jira_projects = integrations_contract.fetch_jira_projects(db)
+        now = _utcnow()
+        imported_count = 0
+        updated_count = 0
+        unmatched_keys: list[str] = []
+        touched: list[Project] = []
+
+        for jp in jira_projects:
+            matched_members, detected_pm = self._match_jira_members_to_surge(db, jp)
+            existing = project_repo.get_by_code(db, jp.key)
+
+            if existing is not None:
+                if actor.is_sector_manager and existing.department_code != actor.department_code:
+                    continue
+                if actor.is_project_manager and (
+                    existing.project_manager_id != actor.id
+                    and (detected_pm is None or detected_pm.id != actor.id)
+                ):
+                    continue
+                existing.jira_project_id = jp.jira_project_id
+                existing.name = jp.name
+                existing.description = jp.description
+                existing.jira_project_type = jp.project_type
+                existing.jira_lead_name = jp.lead_name
+                existing.jira_url = jp.jira_url
+                if jp.atlassian_team_name:
+                    existing.atlassian_team_name = jp.atlassian_team_name
+                if not existing.github_repo and jp.matched_github_repo:
+                    existing.github_repo = jp.matched_github_repo
+                if detected_pm is not None:
+                    existing.project_manager_id = detected_pm.id
+                else:
+                    dept_mgr = identity_contract.get_department_manager(db, existing.department_code)
+                    existing.project_manager_id = (
+                        dept_mgr.id if dept_mgr else existing.created_by_user_id
+                    )
+                existing.last_synced_at = now
+                self._sync_project_members_from_jira(db, existing, matched_members, actor.id)
+                updated_count += 1
+                touched.append(existing)
+                continue
+
+            sector_code = self._infer_sector_from_jira_or_members(
+                jp, matched_members, detected_pm
+            )
+            if not sector_code:
+                unmatched_keys.append(jp.key)
+                continue
+            if actor.is_sector_manager and sector_code != actor.department_code:
+                continue
+            if actor.is_project_manager and (detected_pm is None or detected_pm.id != actor.id):
+                continue
+
+            dept_mgr = identity_contract.get_department_manager(db, sector_code)
+            owner_id = dept_mgr.id if dept_mgr else actor.id
+            pm_id = detected_pm.id if detected_pm is not None else owner_id
+
+            proj = Project(
+                code=jp.key,
+                jira_project_id=jp.jira_project_id,
+                name=jp.name,
+                description=jp.description,
+                jira_project_type=jp.project_type,
+                jira_lead_name=jp.lead_name,
+                jira_url=jp.jira_url,
+                atlassian_team_name=jp.atlassian_team_name,
+                github_repo=jp.matched_github_repo,
+                department_code=sector_code,
+                department_name=sector_names.get(sector_code, sector_code.title()),
+                status=ProjectStatus.ACTIVE.value,
+                created_by_user_id=owner_id,
+                project_manager_id=pm_id,
+                last_synced_at=now,
+            )
+            db.add(proj)
+            db.flush()
+            self._sync_project_members_from_jira(db, proj, matched_members, actor.id)
+            imported_count += 1
+            touched.append(proj)
+
+        identity_contract.record_audit_log(
+            db,
+            event_type="project.auto_synced_from_jira",
+            status="success",
+            detail=(
+                f"Synced Jira projects & teams: {imported_count} imported, "
+                f"{updated_count} updated, {len(unmatched_keys)} unmatched"
+            ),
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={
+                "imported_count": imported_count,
+                "updated_count": updated_count,
+                "unmatched_keys": unmatched_keys,
+            },
+        )
+        db.commit()
+        return JiraAutoSyncResultOut(
+            imported_count=imported_count,
+            updated_count=updated_count,
+            unmatched_keys=unmatched_keys,
+            projects=[self._serialize(db, p) for p in touched],
+        )
 
     # ---------- Link Optional GitHub Repository (Sector Manager Only) ----------
 
@@ -506,25 +776,22 @@ class ProjectService:
         ctx: RequestContext,
     ) -> ProjectOut:
         actor = self._get_actor_summary(db, actor_user_id)
-        if not actor.is_sector_manager:
-            self._deny(
-                db,
-                actor,
-                ctx,
-                "Only client-sector Managers may link or update a project's GitHub repository.",
-                metadata={"project_id": project_id},
-            )
-
         project = project_repo.get_by_id(db, project_id)
         if project is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
-        if project.department_code != actor.department_code:
+
+        can_link = (
+            actor.is_leadership
+            or (actor.is_sector_manager and project.department_code == actor.department_code)
+            or (actor.is_project_manager and project.project_manager_id == actor.id)
+        )
+        if not can_link:
             self._deny(
                 db,
                 actor,
                 ctx,
-                "Sector Managers can only manage projects in their own sector.",
-                metadata={"project_id": project_id, "project_sector": project.department_code},
+                "Only Leadership, the owning Sector Manager, or the project's PM may link a GitHub repository.",
+                metadata={"project_id": project_id},
             )
 
         project.github_repo = payload.github_repo.strip()
@@ -543,7 +810,7 @@ class ProjectService:
         db.refresh(project)
         return self._serialize(db, project)
 
-    # ---------- Reassign PM (Sector Manager Only, Same Sector) ----------
+    # ---------- Reassign PM (Managed in Jira — Disabled in Surge) ----------
 
     def reassign_project_manager(
         self,
@@ -554,59 +821,14 @@ class ProjectService:
         ctx: RequestContext,
     ) -> ProjectOut:
         actor = self._get_actor_summary(db, actor_user_id)
-        if not actor.is_sector_manager:
-            self._deny(
-                db,
-                actor,
-                ctx,
-                "Only client-sector Managers may assign or reassign a Project Manager.",
-                metadata={"project_id": project_id},
-            )
-
-        project = project_repo.get_by_id(db, project_id)
-        if project is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
-
-        if project.department_code != actor.department_code:
-            self._deny(
-                db,
-                actor,
-                ctx,
-                "Sector Managers can only manage projects in their own sector.",
-                metadata={"project_id": project_id, "project_sector": project.department_code},
-            )
-
-        if project.status != ProjectStatus.ACTIVE.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Cannot reassign PM on an '{project.status}' project.",
-            )
-
-        new_pm = self._validate_sector_pm(db, actor, payload.project_manager_id, ctx)
-        previous_pm_id = project.project_manager_id
-        project.project_manager_id = new_pm.id
-
-        identity_contract.record_audit_log(
+        self._deny(
             db,
-            event_type="project.pm_reassigned",
-            status="success",
-            detail=f"Reassigned PM on {project.code} to {new_pm.full_name}: {payload.reason.strip()}",
-            actor_user_id=actor.id,
-            actor_email=actor.email,
-            target_user_id=new_pm.id,
-            ip_address=ctx.ip_address,
-            user_agent=ctx.user_agent,
-            metadata_json={
-                "project_id": project.id,
-                "project_code": project.code,
-                "previous_pm_id": previous_pm_id,
-                "new_pm_id": new_pm.id,
-                "reason": payload.reason.strip(),
-            },
+            actor,
+            ctx,
+            "Project Managers are detected automatically from the connected Jira space's team members.",
+            metadata={"project_id": project_id},
         )
-        db.commit()
-        db.refresh(project)
-        return self._serialize(db, project)
+        raise AssertionError("Unreachable")
 
     # ---------- Archive / Untrack Jira Project (Sector Manager Only) ----------
 
@@ -756,87 +978,14 @@ class ProjectService:
         ctx: RequestContext,
     ) -> ProjectMemberOut:
         actor = self._get_actor_summary(db, actor_user_id)
-        if not actor.is_sector_manager:
-            self._deny(
-                db,
-                actor,
-                ctx,
-                "Only client-sector Managers may assign employees to a project.",
-                metadata={"project_id": project_id, "target_user_id": payload.user_id},
-            )
-
-        project = project_repo.get_by_id(db, project_id)
-        if project is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
-        if project.department_code != actor.department_code:
-            self._deny(
-                db,
-                actor,
-                ctx,
-                f"Managers can only assign employees to projects in their own sector ({actor.department_name}).",
-                metadata={"project_id": project_id, "project_sector": project.department_code},
-            )
-        if project.status != ProjectStatus.ACTIVE.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Employees can only be assigned to active (Leadership-confirmed) projects.",
-            )
-
-        target = identity_contract.get_user_summary(db, payload.user_id)
-        if target is None or not target.is_active:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Active employee not found."
-            )
-        if target.department_code != actor.department_code:
-            self._deny(
-                db,
-                actor,
-                ctx,
-                f"Managers can only assign employees from their own sector ({actor.department_name}).",
-                target_user_id=target.id,
-                metadata={"target_sector": target.department_code},
-            )
-        if target.role not in ("employee", "project_manager"):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Only sector employees or project managers can be assigned to a project team.",
-            )
-
-        if project_repo.get_active_member(db, project.id, target.id) is not None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"{target.full_name} is already assigned to project {project.code}.",
-            )
-
-        member = ProjectMember(
-            project_id=project.id,
-            user_id=target.id,
-            role_on_project=payload.role_on_project.strip(),
-            assigned_by_user_id=actor.id,
-            is_active=True,
-        )
-        db.add(member)
-        db.flush()
-
-        identity_contract.record_audit_log(
+        self._deny(
             db,
-            event_type="project.member_assigned",
-            status="success",
-            detail=f"{actor.department_name} Manager assigned {target.full_name} to {project.code} ({member.role_on_project})",
-            actor_user_id=actor.id,
-            actor_email=actor.email,
-            target_user_id=target.id,
-            ip_address=ctx.ip_address,
-            user_agent=ctx.user_agent,
-            metadata_json={
-                "project_id": project.id,
-                "project_code": project.code,
-                "role_on_project": member.role_on_project,
-            },
+            actor,
+            ctx,
+            "Team assignment is managed in Jira and synced automatically.",
+            metadata={"project_id": project_id, "target_user_id": payload.user_id},
         )
-        db.commit()
-        db.refresh(member)
-        return self._serialize_member(db, member)
+        raise AssertionError("Unreachable")
 
     def remove_employee_from_project(
         self,
@@ -847,62 +996,14 @@ class ProjectService:
         ctx: RequestContext,
     ) -> dict:
         actor = self._get_actor_summary(db, actor_user_id)
-        if not actor.is_sector_manager:
-            self._deny(
-                db,
-                actor,
-                ctx,
-                "Only client-sector Managers may remove employees from a project.",
-                metadata={"project_id": project_id, "member_id": member_id},
-            )
-
-        project = project_repo.get_by_id(db, project_id)
-        if project is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
-        if project.department_code != actor.department_code:
-            self._deny(
-                db,
-                actor,
-                ctx,
-                "Managers can only remove members from projects in their own sector.",
-                metadata={"project_id": project_id},
-            )
-
-        member = project_repo.get_member_by_id(db, member_id)
-        if member is None or member.project_id != project.id or not member.is_active:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Active project member not found.")
-
-        now = _utcnow()
-        member.is_active = False
-        member.removed_at = now
-        member.removed_by_user_id = actor.id
-
-        # Cancel any still-pending resource access requests for this user on this project
-        pending_reqs = project_repo.list_resource_requests(
+        self._deny(
             db,
-            project_id=project.id,
-            target_user_id=member.user_id,
-            status=ResourceAccessStatus.PENDING.value,
+            actor,
+            ctx,
+            "Team assignment is managed in Jira and synced automatically.",
+            metadata={"project_id": project_id, "member_id": member_id},
         )
-        for req in pending_reqs:
-            req.status = ResourceAccessStatus.CANCELLED.value
-            req.review_note = "Cancelled automatically when employee was removed from project"
-            req.reviewed_at = now
-
-        identity_contract.record_audit_log(
-            db,
-            event_type="project.member_removed",
-            status="success",
-            detail=f"{actor.department_name} Manager removed member from project {project.code}",
-            actor_user_id=actor.id,
-            actor_email=actor.email,
-            target_user_id=member.user_id,
-            ip_address=ctx.ip_address,
-            user_agent=ctx.user_agent,
-            metadata_json={"project_id": project.id, "project_code": project.code},
-        )
-        db.commit()
-        return {"message": "Member removed from project."}
+        raise AssertionError("Unreachable")
 
     # ---------- PM -> IT: Project Resource Access Requests ----------
 
@@ -1307,29 +1408,50 @@ class ProjectService:
         self, db: Session, user_id: str, actor_user_id: str
     ) -> int:
         """
-        Called by identity_service when IT approves an HR termination request.
-        Deactivates project memberships and revokes/cancels project resource access grants.
+        Called by identity_service before deleting a terminated user row.
+        Removes project memberships & resource access records referencing the user,
+        and reassigns project ownership/PM FKs to the owning Sector Manager or IT reviewer.
         """
-        now = _utcnow()
-        for membership in project_repo.list_user_active_memberships(db, user_id):
-            membership.is_active = False
-            membership.removed_at = now
-            membership.removed_by_user_id = actor_user_id
+        from sqlalchemy import select
 
+        # Reassign any projects owned or managed by this user
+        for project in project_repo.list_projects(db):
+            if project.project_manager_id == user_id or project.created_by_user_id == user_id:
+                sector_mgr = identity_contract.get_department_manager(db, project.department_code)
+                fallback_id = (
+                    sector_mgr.id
+                    if (sector_mgr and sector_mgr.id != user_id)
+                    else actor_user_id
+                )
+                if project.project_manager_id == user_id:
+                    project.project_manager_id = fallback_id
+                if project.created_by_user_id == user_id:
+                    project.created_by_user_id = fallback_id
+
+        # Remove project memberships for this user & update assigned_by/removed_by FKs
+        all_members = list(db.scalars(select(ProjectMember)).all())
+        for m in all_members:
+            if m.user_id == user_id:
+                db.delete(m)
+            else:
+                if m.assigned_by_user_id == user_id:
+                    m.assigned_by_user_id = actor_user_id
+                if m.removed_by_user_id == user_id:
+                    m.removed_by_user_id = None
+
+        # Remove resource access requests targeting or requested by this user
         revoked_count = 0
-        for req in project_repo.list_resource_requests(db, target_user_id=user_id):
-            if req.status == ResourceAccessStatus.GRANTED.value:
-                req.status = ResourceAccessStatus.REVOKED.value
-                req.reviewed_by_it_id = actor_user_id
-                req.review_note = "Automatically revoked upon account termination"
-                req.reviewed_at = now
-                revoked_count += 1
-            elif req.status == ResourceAccessStatus.PENDING.value:
-                req.status = ResourceAccessStatus.CANCELLED.value
-                req.reviewed_by_it_id = actor_user_id
-                req.review_note = "Cancelled upon account termination"
-                req.reviewed_at = now
-                revoked_count += 1
+        all_reqs = list(db.scalars(select(ProjectResourceAccessRequest)).all())
+        for req in all_reqs:
+            if req.target_user_id == user_id or req.requested_by_pm_id == user_id:
+                if req.status in (
+                    ResourceAccessStatus.GRANTED.value,
+                    ResourceAccessStatus.PENDING.value,
+                ):
+                    revoked_count += 1
+                db.delete(req)
+            elif req.reviewed_by_it_id == user_id:
+                req.reviewed_by_it_id = None
 
         db.flush()
         return revoked_count

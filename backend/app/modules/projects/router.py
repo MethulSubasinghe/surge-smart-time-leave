@@ -6,6 +6,7 @@ from app.modules.identity.models import User
 from app.modules.identity.router import get_current_user, get_request_context
 from app.modules.identity.service import RequestContext
 from app.modules.projects.schemas import (
+    JiraAutoSyncResultOut,
     JiraCatalogProjectOut,
     ProjectAssignPMRequest,
     ProjectImportJiraRequest,
@@ -44,6 +45,15 @@ def list_github_repos(
     ctx: RequestContext = Depends(get_request_context),
 ):
     return project_service.list_github_repos(db, actor.id, ctx)
+
+
+@router.post("/api/projects/auto-sync-jira", response_model=JiraAutoSyncResultOut)
+def auto_sync_projects_from_jira(
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.auto_sync_from_jira(db, actor.id, ctx)
 
 
 @router.post(

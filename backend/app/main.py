@@ -73,6 +73,7 @@ def create_app() -> FastAPI:
         integrations_service.deprovision_org_memberships
     )
     identity_service.register_user_deactivated_cleanup(project_service.revoke_all_for_terminated_user)
+    identity_service.register_user_deactivated_cleanup(integrations_service.cleanup_user_integrations)
     app.include_router(identity_router)
     app.include_router(integrations_router)
     app.include_router(projects_router)

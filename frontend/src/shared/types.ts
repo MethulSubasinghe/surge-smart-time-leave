@@ -184,8 +184,18 @@ export interface JiraCatalogProject {
   project_type: string;
   lead_name: string;
   jira_url: string;
+  atlassian_team_name?: string;
+  inferred_sector_code?: string;
+  matched_github_repo?: string;
   already_imported: boolean;
   imported_department_name?: string | null;
+}
+
+export interface JiraAutoSyncResult {
+  imported_count: number;
+  updated_count: number;
+  unmatched_keys: string[];
+  projects: Project[];
 }
 
 export interface ProjectManagerOption {
@@ -206,6 +216,7 @@ export interface Project {
   jira_project_type: string;
   jira_lead_name: string;
   jira_url: string;
+  atlassian_team_name?: string;
   github_repo: string;
   department_code: DepartmentCode;
   department_name: string;
@@ -216,6 +227,7 @@ export interface Project {
   project_manager_id: string;
   project_manager_name: string;
   project_manager_email: string;
+  pm_detected?: boolean;
   last_synced_at: string;
   created_at: string;
   updated_at: string;
@@ -223,7 +235,7 @@ export interface Project {
   pending_access_request_count: number;
 }
 
-export type WorktoolProvider = "jira" | "github" | "google_calendar" | "outlook_calendar";
+export type WorktoolProvider = "jira" | "github" | "google_calendar";
 export type ConnectionStatus = "disconnected" | "connected" | "error";
 
 export interface OrgConnection {
@@ -262,6 +274,19 @@ export interface ConnectionTestResult {
   message: string;
   discovered_resources: string[];
   tested_at: string;
+}
+
+export interface UserCalendarConnection {
+  provider: WorktoolProvider;
+  display_name: string;
+  oauth_configured: boolean;
+  status: ConnectionStatus;
+  account_email: string;
+  filter_keyword: string;
+  surge_calendar_found: boolean;
+  surge_calendar_name: string;
+  last_synced_at?: string | null;
+  last_sync_message: string;
 }
 
 export interface SectorEmployeeOption {

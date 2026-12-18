@@ -56,6 +56,7 @@ class Project(Base):
     jira_project_type: Mapped[str] = mapped_column(String(64), default="software", nullable=False)
     jira_lead_name: Mapped[str] = mapped_column(String(160), default="", nullable=False)
     jira_url: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    atlassian_team_name: Mapped[str] = mapped_column(String(160), default="", nullable=False)
 
     # Optional Surge GitHub repository mapping (e.g. surge-org/atlas-api)
     github_repo: Mapped[str] = mapped_column(String(200), default="", nullable=False)

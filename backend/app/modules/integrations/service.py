@@ -1,8 +1,9 @@
 import base64
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
+import jwt
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
@@ -10,17 +11,36 @@ from app.core.config import get_settings
 from app.core.security import decrypt_secret, encrypt_secret
 from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
+from app.modules.integrations.activity_fetcher import (
+    ActivityFetchResult,
+    RawActivityLogDTO,
+    fetch_user_activity_logs,
+)
+from app.modules.integrations.calendar_oauth import (
+    build_calendar_authorize_url,
+    discover_surge_calendars,
+    exchange_calendar_code,
+    get_calendar_filter_keyword,
+    is_calendar_oauth_configured,
+    refresh_calendar_access_token,
+    verify_calendar_oauth_state,
+)
 from app.modules.integrations.models import (
     ConnectionStatus,
     OrgWorktoolConnection,
+    UserCalendarConnection,
     WorktoolProvider,
 )
 from app.modules.integrations.repository import integrations_repo
 from app.modules.integrations.schemas import (
+    ActivityPreviewOut,
+    CalendarConnectUrlOut,
     ConnectionTestResult,
     OrgConnectionOut,
     OrgConnectionPublicStatusOut,
     OrgConnectionUpsertRequest,
+    RawActivityLogOut,
+    UserCalendarConnectionOut,
 )
 
 
@@ -58,10 +78,6 @@ PROVIDER_DEFAULTS: dict[WorktoolProvider, dict[str, str]] = {
         "display_name": "Google Calendar (Workspace)",
         "auth_mode": "oauth2",
     },
-    WorktoolProvider.OUTLOOK_CALENDAR: {
-        "display_name": "Microsoft Outlook / 365 Calendar",
-        "auth_mode": "oauth2",
-    },
 }
 
 
@@ -94,6 +110,14 @@ class OrgWorktoolDeprovisioningResult:
 
 
 @dataclass(frozen=True)
+class JiraSpaceMemberDTO:
+    account_id: str = ""
+    email: str = ""
+    display_name: str = ""
+    jira_role: str = "Team Member"
+
+
+@dataclass(frozen=True)
 class JiraProjectDTO:
     jira_project_id: str
     key: str
@@ -102,6 +126,49 @@ class JiraProjectDTO:
     project_type: str
     lead_name: str
     jira_url: str
+    lead_account_id: str = ""
+    lead_email: str = ""
+    category_name: str = ""
+    atlassian_team_name: str = ""
+    inferred_sector_code: str = ""
+    matched_github_repo: str = ""
+    members: tuple[JiraSpaceMemberDTO, ...] = ()
+
+
+SECTOR_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "design": ("design", "ux", "ui", "creative", "brand"),
+    "marketing": ("marketing", "growth", "seo", "content", "campaign"),
+    "technology": ("technology", "tech", "engineering", "software", "platform", "dev"),
+    "robotics": ("robotics", "robot", "hardware", "embedded", "mechatronics"),
+}
+
+
+def _infer_sector_from_labels(*labels: str) -> str:
+    for raw in labels:
+        text_val = (raw or "").strip().lower()
+        if not text_val:
+            continue
+        for sector_code, keywords in SECTOR_KEYWORDS.items():
+            if any(kw in text_val for kw in keywords):
+                return sector_code
+    return ""
+
+
+def _match_github_repo(project_key: str, project_name: str, repos: list[str]) -> str:
+    if not repos:
+        return ""
+    norm_key = project_key.strip().lower()
+    norm_name = "".join(ch for ch in project_name.strip().lower() if ch.isalnum())
+    for full_name in repos:
+        repo_short = full_name.split("/")[-1].strip().lower()
+        repo_compact = "".join(ch for ch in repo_short if ch.isalnum())
+        if repo_short == norm_key or (norm_name and repo_compact == norm_name):
+            return full_name
+    for full_name in repos:
+        repo_short = full_name.split("/")[-1].strip().lower()
+        if norm_key and norm_key in repo_short:
+            return full_name
+    return ""
 
 
 class IntegrationsService:
@@ -200,8 +267,6 @@ class IntegrationsService:
             return row.base_url or "Jira Cloud"
         if provider == WorktoolProvider.GITHUB:
             return f"github.com/{row.organization_name}" if row.organization_name else "GitHub Org"
-        if provider == WorktoolProvider.OUTLOOK_CALENDAR:
-            return row.organization_name or row.account_email or row.base_url or "Microsoft 365"
         return row.base_url or row.organization_name or "Google Calendar"
 
     # ---------- Read Endpoints ----------
@@ -314,17 +379,6 @@ class IntegrationsService:
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Provide a Google Calendar OAuth access token or OAuth Client ID credential.",
                 )
-        elif provider == WorktoolProvider.OUTLOOK_CALENDAR:
-            if not org_name and not base_url:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Provide the Microsoft Entra Tenant ID (or 'common') / company domain.",
-                )
-            if not new_secret and not has_existing_secret:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Provide a Microsoft Graph access token or Azure App Client ID credential.",
-                )
 
         if row is None:
             row = OrgWorktoolConnection(
@@ -352,7 +406,7 @@ class IntegrationsService:
         cfg = dict(row.config_json or {})
         if provider == WorktoolProvider.JIRA and payload.default_project_key.strip():
             cfg["default_project_key"] = payload.default_project_key.strip().upper()
-        if provider in (WorktoolProvider.GOOGLE_CALENDAR, WorktoolProvider.OUTLOOK_CALENDAR):
+        if provider == WorktoolProvider.GOOGLE_CALENDAR:
             cfg["calendar_filter_keyword"] = payload.calendar_filter_keyword.strip() or "surge"
         row.config_json = cfg
 
@@ -522,31 +576,6 @@ class IntegrationsService:
                         message = (
                             f"Google Workspace OAuth configuration verified for {row.base_url or row.organization_name}."
                         )
-
-                elif provider == WorktoolProvider.OUTLOOK_CALENDAR:
-                    if row.auth_mode == "api_token" or secret.startswith("eyJ"):
-                        headers = {"Authorization": f"Bearer {secret}", "Accept": "application/json"}
-                        cal_resp = client.get(
-                            "https://graph.microsoft.com/v1.0/me/calendars?$top=25",
-                            headers=headers,
-                        )
-                        if cal_resp.status_code == 200:
-                            reachable = True
-                            items = cal_resp.json().get("value") or []
-                            discovered = [
-                                str(c.get("name") or c.get("id"))
-                                for c in items
-                                if c.get("id")
-                            ]
-                            message = f"Connected to Microsoft Outlook / 365 ({len(discovered)} calendar(s) visible)."
-                        else:
-                            message = f"Microsoft Graph returned HTTP {cal_resp.status_code}. Check token and Calendars.ReadWrite permission."
-                    else:
-                        reachable = True
-                        discovered = [row.account_email or row.organization_name or "Default Outlook Calendar"]
-                        message = (
-                            f"Microsoft 365 / Entra OAuth app configuration saved for tenant '{row.organization_name or 'common'}'."
-                        )
         except httpx.HTTPError as exc:
             reachable = False
             message = f"Network error reaching {provider.value}: {exc.__class__.__name__}"
@@ -672,26 +701,6 @@ class IntegrationsService:
                         sync_status="manual_verified",
                         detail=f"Google Calendar API returned HTTP {resp.status_code}; IT approval recorded.",
                     )
-
-                if provider == WorktoolProvider.OUTLOOK_CALENDAR and secret.startswith("eyJ"):
-                    role_map = {"read": "read", "write": "write", "admin": "delegateWithoutPrivateEventAccess"}
-                    resp = client.post(
-                        "https://graph.microsoft.com/v1.0/me/calendar/calendarPermissions",
-                        headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json"},
-                        json={
-                            "emailAddress": {"address": target_email},
-                            "role": role_map.get(access_level, "read"),
-                        },
-                    )
-                    if resp.status_code in (200, 201):
-                        return ProvisioningOutcome(
-                            sync_status="synced_live",
-                            detail=f"Shared Outlook / 365 Calendar '{resource_identifier}' with {target_email} ({access_level}).",
-                        )
-                    return ProvisioningOutcome(
-                        sync_status="manual_verified",
-                        detail=f"Microsoft Graph returned HTTP {resp.status_code}; IT approval recorded.",
-                    )
         except httpx.HTTPError as exc:
             return ProvisioningOutcome(
                 sync_status="manual_verified",
@@ -757,6 +766,33 @@ class IntegrationsService:
         projects: list[JiraProjectDTO] = []
         discovered: list[str] = []
 
+        # Fetch GitHub repos once to auto-match repos to Jira projects (e.g., Nova -> Surge-Global-PPPM/Nova)
+        known_repos = self.list_github_repos(db)
+
+        # Optional Atlassian Teams directory lookup (when ATLASSIAN_ORG_ID is configured)
+        settings = get_settings()
+        org_id = (
+            str((row.config_json or {}).get("atlassian_org_id") or "").strip()
+            or settings.atlassian_org_id.strip()
+        )
+        atlassian_teams_by_name: list[str] = []
+        if org_id:
+            try:
+                with httpx.Client(timeout=6.0) as client:
+                    teams_resp = client.get(
+                        f"{base_url}/gateway/api/public/teams/v1/org/{org_id}/teams",
+                        headers=headers,
+                    )
+                    if teams_resp.status_code == 200:
+                        entities = teams_resp.json().get("entities") or []
+                        atlassian_teams_by_name = [
+                            str(t.get("displayName") or "").strip()
+                            for t in entities
+                            if t.get("displayName")
+                        ]
+            except httpx.HTTPError:
+                pass
+
         for item in values or []:
             key = str(item.get("key") or "").strip().upper()
             name = str(item.get("name") or "").strip()
@@ -766,9 +802,107 @@ class IntegrationsService:
             description = raw_desc.strip() if isinstance(raw_desc, str) else ""
             lead_obj = item.get("lead") if isinstance(item.get("lead"), dict) else {}
             lead_name = str(lead_obj.get("displayName") or "").strip()
+            lead_account_id = str(lead_obj.get("accountId") or "").strip()
+            lead_email = str(lead_obj.get("emailAddress") or "").strip().lower()
+            cat_obj = item.get("projectCategory") if isinstance(item.get("projectCategory"), dict) else {}
+            category_name = str(cat_obj.get("name") or "").strip()
             project_type = str(item.get("projectTypeKey") or "software").strip()
             jira_id = str(item.get("id") or key).strip()
             jira_url = f"{base_url}/browse/{key}"
+
+            # Inspect project roles, actors, and assignable space users to collect Jira team members
+            detected_team = category_name
+            member_map: dict[str, JiraSpaceMemberDTO] = {}
+
+            def _add_member(
+                acc_id: str, email_val: str, disp_name: str, role_label: str = "Team Member"
+            ) -> None:
+                norm_id = (acc_id or "").strip()
+                norm_em = (email_val or "").strip().lower()
+                norm_name = (disp_name or "").strip()
+                dedupe_key = norm_id or norm_em or norm_name.lower()
+                if not dedupe_key:
+                    return
+                existing_m = member_map.get(dedupe_key)
+                if existing_m is None:
+                    member_map[dedupe_key] = JiraSpaceMemberDTO(
+                        account_id=norm_id,
+                        email=norm_em,
+                        display_name=norm_name,
+                        jira_role=role_label or "Team Member",
+                    )
+                else:
+                    member_map[dedupe_key] = JiraSpaceMemberDTO(
+                        account_id=existing_m.account_id or norm_id,
+                        email=existing_m.email or norm_em,
+                        display_name=existing_m.display_name or norm_name,
+                        jira_role=(
+                            role_label
+                            if existing_m.jira_role == "Team Member" and role_label
+                            else existing_m.jira_role
+                        ),
+                    )
+
+            if lead_account_id or lead_email or lead_name:
+                _add_member(lead_account_id, lead_email, lead_name, "Project Lead")
+
+            try:
+                with httpx.Client(timeout=8.0) as client:
+                    # 1. Assignable users on this Jira space (works for both team-managed & company-managed spaces)
+                    assign_resp = client.get(
+                        f"{base_url}/rest/api/3/user/assignable/search",
+                        params={"project": key, "maxResults": 100},
+                        headers=headers,
+                    )
+                    if assign_resp.status_code == 200 and isinstance(assign_resp.json(), list):
+                        for u in assign_resp.json():
+                            if u.get("accountType") and u.get("accountType") != "atlassian":
+                                continue
+                            if u.get("active") is False:
+                                continue
+                            _add_member(
+                                str(u.get("accountId") or ""),
+                                str(u.get("emailAddress") or ""),
+                                str(u.get("displayName") or ""),
+                                "Team Member",
+                            )
+
+                    # 2. Project roles & actors (gives explicit role names + team/group names)
+                    roles_resp = client.get(
+                        f"{base_url}/rest/api/3/project/{key}/role",
+                        headers=headers,
+                    )
+                    if roles_resp.status_code == 200 and isinstance(roles_resp.json(), dict):
+                        for role_name, role_url in list(roles_resp.json().items())[:8]:
+                            if role_name.strip().lower() == "atlassian-addons-project-access":
+                                continue
+                            if not _infer_sector_from_labels(detected_team) and _infer_sector_from_labels(role_name):
+                                detected_team = role_name
+                            if isinstance(role_url, str) and role_url.startswith("https://"):
+                                r_detail = client.get(role_url, headers=headers)
+                                if r_detail.status_code == 200:
+                                    for actor_item in r_detail.json().get("actors") or []:
+                                        actor_type = str(actor_item.get("type") or "")
+                                        disp = str(actor_item.get("displayName") or "").strip()
+                                        if actor_type == "atlassian-user-role-actor":
+                                            actor_user = actor_item.get("actorUser") or {}
+                                            acc_id = str(actor_user.get("accountId") or "").strip()
+                                            if acc_id or disp:
+                                                _add_member(acc_id, "", disp, role_name)
+                                        elif not _infer_sector_from_labels(detected_team) and _infer_sector_from_labels(disp):
+                                            detected_team = disp
+            except httpx.HTTPError:
+                pass
+
+            if not _infer_sector_from_labels(detected_team) and atlassian_teams_by_name:
+                for team_label in atlassian_teams_by_name:
+                    if name.lower() in team_label.lower() or key.lower() in team_label.lower():
+                        detected_team = team_label
+                        break
+
+            inferred_sector = _infer_sector_from_labels(detected_team, category_name)
+            matched_repo = _match_github_repo(key, name, known_repos)
+
             projects.append(
                 JiraProjectDTO(
                     jira_project_id=jira_id,
@@ -778,6 +912,13 @@ class IntegrationsService:
                     project_type=project_type,
                     lead_name=lead_name,
                     jira_url=jira_url,
+                    lead_account_id=lead_account_id,
+                    lead_email=lead_email,
+                    category_name=category_name,
+                    atlassian_team_name=detected_team,
+                    inferred_sector_code=inferred_sector,
+                    matched_github_repo=matched_repo,
+                    members=tuple(member_map.values()),
                 )
             )
             discovered.append(f"{key}: {name}")
@@ -1285,6 +1426,260 @@ class IntegrationsService:
 
         if changed:
             db.commit()
+
+    # ---------- Per-Employee Calendar OAuth ('Surge' Calendar / Group Only) ----------
+
+    def _validate_calendar_provider(self, provider: WorktoolProvider) -> None:
+        if provider != WorktoolProvider.GOOGLE_CALENDAR:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Only 'google_calendar' is supported for employee calendar connections.",
+            )
+
+    def _serialize_user_calendar(
+        self,
+        db: Session,
+        provider: WorktoolProvider,
+        row: UserCalendarConnection | None,
+    ) -> UserCalendarConnectionOut:
+        kw = get_calendar_filter_keyword(db, provider)
+        configured = is_calendar_oauth_configured(db, provider)
+        if row is None:
+            return UserCalendarConnectionOut(
+                provider=provider,
+                display_name=PROVIDER_DEFAULTS[provider]["display_name"],
+                oauth_configured=configured,
+                status=ConnectionStatus.DISCONNECTED,
+                filter_keyword=kw,
+            )
+        has_surge = bool(row.surge_calendar_id or (row.surge_calendar_ids_json or []))
+        return UserCalendarConnectionOut(
+            provider=provider,
+            display_name=PROVIDER_DEFAULTS[provider]["display_name"],
+            oauth_configured=configured,
+            status=ConnectionStatus(row.status),
+            account_email=row.account_email or "",
+            filter_keyword=kw,
+            surge_calendar_found=has_surge,
+            surge_calendar_name=row.surge_calendar_name or "",
+            last_synced_at=_as_utc(row.last_synced_at),
+            last_sync_message=row.last_sync_message or "",
+        )
+
+    def list_my_calendars(self, db: Session, actor_user_id: str) -> list[UserCalendarConnectionOut]:
+        self._require_actor(db, actor_user_id)
+        existing = {row.provider: row for row in integrations_repo.list_user_calendars(db, actor_user_id)}
+        return [
+            self._serialize_user_calendar(
+                db, WorktoolProvider.GOOGLE_CALENDAR, existing.get(WorktoolProvider.GOOGLE_CALENDAR.value)
+            )
+        ]
+
+    def start_calendar_connect(
+        self, db: Session, actor_user_id: str, provider: WorktoolProvider
+    ) -> CalendarConnectUrlOut:
+        self._require_actor(db, actor_user_id)
+        self._validate_calendar_provider(provider)
+        url = build_calendar_authorize_url(db, provider, actor_user_id)
+        return CalendarConnectUrlOut(provider=provider, authorization_url=url)
+
+    def handle_calendar_callback(
+        self,
+        db: Session,
+        *,
+        provider: WorktoolProvider,
+        code: str | None,
+        state: str | None,
+        oauth_error: str | None,
+        ctx: RequestContext,
+    ) -> UserCalendarConnectionOut:
+        self._validate_calendar_provider(provider)
+        if oauth_error:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Calendar authorization cancelled or denied ({oauth_error}).",
+            )
+        if not code or not state:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Missing OAuth code or state parameter.",
+            )
+        try:
+            user_id = verify_calendar_oauth_state(state, provider)
+        except jwt.InvalidTokenError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Calendar authorization session expired. Please try connecting again.",
+            ) from exc
+
+        actor = self._require_actor(db, user_id)
+        tokens = exchange_calendar_code(db, provider, code)
+        kw = get_calendar_filter_keyword(db, provider)
+        match = discover_surge_calendars(provider, tokens.access_token, kw)
+
+        row = integrations_repo.get_user_calendar(db, actor.id, provider.value)
+        if row is None:
+            row = UserCalendarConnection(user_id=actor.id, provider=provider.value)
+            db.add(row)
+
+        row.status = ConnectionStatus.CONNECTED.value
+        row.account_email = tokens.account_email or actor.email
+        row.access_token_encrypted = encrypt_secret(tokens.access_token)
+        if tokens.refresh_token:
+            row.refresh_token_encrypted = encrypt_secret(tokens.refresh_token)
+        row.token_expires_at = tokens.expires_at
+        row.surge_calendar_ids_json = match.calendar_ids
+        row.surge_calendar_id = match.calendar_ids[0] if match.calendar_ids else ""
+        row.surge_calendar_name = match.display_name
+        row.last_synced_at = _utcnow()
+        row.last_sync_message = match.message[:500]
+
+        identity_contract.record_audit_log(
+            db,
+            event_type="integrations.user_calendar_connected",
+            status="success",
+            detail=f"Employee connected {provider.value} ({match.display_name or 'awaiting Surge calendar'})",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={
+                "provider": provider.value,
+                "surge_calendar_found": bool(match.calendar_ids),
+                "surge_calendar_name": match.display_name,
+            },
+        )
+        db.commit()
+        db.refresh(row)
+        return self._serialize_user_calendar(db, provider, row)
+
+    def verify_my_calendar(
+        self, db: Session, actor_user_id: str, provider: WorktoolProvider
+    ) -> UserCalendarConnectionOut:
+        self._require_actor(db, actor_user_id)
+        self._validate_calendar_provider(provider)
+        row = integrations_repo.get_user_calendar(db, actor_user_id, provider.value)
+        if row is None or row.status != ConnectionStatus.CONNECTED.value or not row.access_token_encrypted:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{provider.value} is not connected for your account yet.",
+            )
+
+        access_token = decrypt_secret(row.access_token_encrypted)
+        expires_at = _as_utc(row.token_expires_at)
+        if expires_at is not None and expires_at <= _utcnow() and row.refresh_token_encrypted:
+            refreshed = refresh_calendar_access_token(
+                db, provider, decrypt_secret(row.refresh_token_encrypted)
+            )
+            if refreshed is not None:
+                access_token, new_refresh, new_exp = refreshed
+                row.access_token_encrypted = encrypt_secret(access_token)
+                row.refresh_token_encrypted = encrypt_secret(new_refresh)
+                row.token_expires_at = new_exp
+
+        kw = get_calendar_filter_keyword(db, provider)
+        match = discover_surge_calendars(provider, access_token, kw)
+        row.surge_calendar_ids_json = match.calendar_ids
+        row.surge_calendar_id = match.calendar_ids[0] if match.calendar_ids else ""
+        row.surge_calendar_name = match.display_name
+        row.last_synced_at = _utcnow()
+        row.last_sync_message = match.message[:500]
+        db.commit()
+        db.refresh(row)
+        return self._serialize_user_calendar(db, provider, row)
+
+    def disconnect_my_calendar(
+        self, db: Session, actor_user_id: str, provider: WorktoolProvider, ctx: RequestContext
+    ) -> UserCalendarConnectionOut:
+        actor = self._require_actor(db, actor_user_id)
+        self._validate_calendar_provider(provider)
+        row = integrations_repo.get_user_calendar(db, actor.id, provider.value)
+        if row is None:
+            return self._serialize_user_calendar(db, provider, None)
+
+        row.status = ConnectionStatus.DISCONNECTED.value
+        row.access_token_encrypted = ""
+        row.refresh_token_encrypted = ""
+        row.token_expires_at = None
+        row.surge_calendar_id = ""
+        row.surge_calendar_name = ""
+        row.surge_calendar_ids_json = []
+        row.last_synced_at = _utcnow()
+        row.last_sync_message = "Disconnected by user."
+
+        identity_contract.record_audit_log(
+            db,
+            event_type="integrations.user_calendar_disconnected",
+            status="success",
+            detail=f"Employee disconnected personal {provider.value}",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={"provider": provider.value},
+        )
+        db.commit()
+        db.refresh(row)
+        return self._serialize_user_calendar(db, provider, row)
+
+    def preview_my_activity_logs(
+        self,
+        db: Session,
+        actor_user_id: str,
+        *,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> ActivityPreviewOut:
+        self._require_actor(db, actor_user_id)
+        today = _utcnow().date()
+        eff_start = start_date or (today - timedelta(days=today.weekday()))
+        eff_end = end_date or (eff_start + timedelta(days=6))
+        if eff_end < eff_start:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="end_date must be on or after start_date.",
+            )
+
+        res: ActivityFetchResult = fetch_user_activity_logs(
+            db,
+            user_id=actor_user_id,
+            start_date=eff_start,
+            end_date=eff_end,
+        )
+        db.commit()
+        return ActivityPreviewOut(
+            start_date=eff_start.isoformat(),
+            end_date=eff_end.isoformat(),
+            suggestions_enabled=res.suggestions_enabled,
+            enabled_sources=res.enabled_sources,
+            logs=[
+                RawActivityLogOut(
+                    provider=item.provider,
+                    external_id=item.external_id,
+                    title=item.title,
+                    project_hint=item.project_hint,
+                    activity_date=item.activity_date.isoformat(),
+                    started_at=item.started_at,
+                    ended_at=item.ended_at,
+                    duration_minutes=item.duration_minutes,
+                    url=item.url,
+                )
+                for item in res.logs
+            ],
+            warnings=res.warnings,
+        )
+
+    def cleanup_user_integrations(self, db: Session, user_id: str, actor_user_id: str) -> int:
+        """Deletes per-user calendar OAuth connections and clears org connector FK before user deletion."""
+        removed = 0
+        for cal in integrations_repo.list_user_calendars(db, user_id):
+            db.delete(cal)
+            removed += 1
+        for org_conn in integrations_repo.list_connections(db):
+            if org_conn.connected_by_user_id == user_id:
+                org_conn.connected_by_user_id = None
+        db.flush()
+        return removed
 
 
 integrations_service = IntegrationsService()

@@ -472,7 +472,22 @@ def test_lockout_it_unlock_hr_email_update_and_deactivation_kills_sessions(test_
     deact_cb = google_sso_callback(client, "rohan.dias@gmail.com")
     deact_qs = parse_qs(urlparse(deact_cb.headers["location"]).query)
     assert "auth_error" in deact_qs
-    assert "deactivated" in deact_qs["auth_error"][0].lower()
+    assert "no surge account" in deact_qs["auth_error"][0].lower()
+
+    # Email is immediately reusable in a fresh HR onboarding request
+    re_onboard = client.post(
+        "/api/account-requests/onboarding",
+        headers=_auth_header(hr["access_token"]),
+        json={
+            "email": "rohan.dias@gmail.com",
+            "full_name": "Rohan Dias",
+            "role": "employee",
+            "department_code": "marketing",
+            "job_title": "Growth Specialist",
+            "reason": "Rehired into Marketing",
+        },
+    )
+    assert re_onboard.status_code == 201, re_onboard.text
 
 
 def test_standalone_project_manager_role_and_sector_isolation(test_env):
@@ -783,17 +798,27 @@ def test_hr_initiated_termination_removes_jira_site_and_github_org_access(test_e
     assert ("DELETE", "https://api.github.com/orgs/Surge-Global-PPPM/invitations/77") in called
     assert ("DELETE", "https://api.github.com/orgs/Surge-Global-PPPM/memberships/daniel-okafor") in called
 
-    # Verify user flags are cleared and account is deactivated
+    # Verify user row was permanently deleted and email can be reused immediately
     db = SessionFactory()
     try:
         updated = db.query(User).filter(User.id == daniel["id"]).first()
-        assert updated is not None
-        assert updated.is_active is False
-        assert updated.jira_site_linked is False
-        assert updated.jira_account_id == ""
-        assert updated.github_org_linked is False
+        assert updated is None
     finally:
         db.close()
+
+    reuse_resp = client.post(
+        "/api/account-requests/onboarding",
+        headers=hr_hdrs,
+        json={
+            "email": "daniel.okafor@surge.global",
+            "full_name": "Daniel Okafor",
+            "role": "employee",
+            "department_code": "technology",
+            "job_title": "Engineer",
+            "reason": "Re-onboarding with reused email",
+        },
+    )
+    assert reuse_resp.status_code == 201, reuse_resp.text
 
     # Keep flake8/pyflakes happy if integrations_service unused
     assert integrations_service is not None
