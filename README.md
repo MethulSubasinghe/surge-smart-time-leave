@@ -6,13 +6,38 @@ Modular monolithic web platform built for **Surge Global** with **React + TypeSc
 
 ```text
 backend/app/
-├── core/                 # Shared kernel: config, PostgreSQL engine, security/JWT/RBAC, event bus
+├── core/                 # Shared kernel: config, database engine, security/JWT, event bus
+├── demo/                 # Backup replay of signed demo webhook deliveries (US32)
 └── modules/
-    ├── identity/         # Part 1: 7-unit Surge org hierarchy, auth, JWT refresh rotation, RBAC, HR->IT onboarding/termination, PM elevations, audit logs
-    ├── integrations/     # Part 2: Live Google Calendar, GitHub & Jira worktool log connectors
-    ├── timesheets/       # Part 2: Pre-filled timesheets, validation loop, two-tier approvals & HR payroll CSV export
-    └── (Sprint 2)        # leave/ (HR policies, balances, dropdown, unified manager approval), analytics/ (Leadership BI), projects/ (estimated vs actual)
+    ├── identity/         # 7-unit Surge org hierarchy, auth, JWT refresh rotation, HR->IT onboarding/termination, privacy settings, audit logs
+    ├── projects/         # Projects, members, tool resources, PM->IT access requests, external identities (tool accounts)
+    ├── integrations/     # Signed GitHub & Jira webhooks, .ics calendar import, evidence and its project matching
+    ├── timesheets/       # Suggested hours, weekly timesheet with manual lines, submit, two-tier approvals
+    └── notifications/    # In-app notifications (bell) for access and timesheet events
 ```
+
+Each module keeps `models.py`, `repository.py`, `service.py`, `schemas.py`, `contracts.py` and `router.py`; modules reach each other only through `contracts.py`. Role checks live in the services and write an `rbac.denied` audit row.
+
+**Sprint 2 (not built yet):** live Google Calendar connector, HR payroll CSV export, `leave/` (policies, balances, unified manager approval), `analytics/` (Leadership BI), estimated vs actual project hours.
+
+## Sprint 1 Features
+| Story | Screen | Endpoints |
+|-------|--------|-----------|
+| US01 Sign in | Login | `/api/auth/login`, `/api/auth/demo-login`, `/api/auth/refresh`, `/api/auth/me` |
+| US02 Employee accounts | User Portal / Department Roster | `/api/users`, `/api/account-requests` (HR requests, IT reviews) |
+| US21 Projects | Projects / Project Approvals | `/api/projects`, `/api/projects/{id}/review`, `/api/projects/{id}/members` |
+| US29 Tool resources | Projects | `/api/projects/{id}/resources` |
+| US30 Resource access | Projects, Access requests | `/api/projects/{id}/access-requests`, `/api/access-requests/{id}/review` |
+| US15 Suggestion sources and privacy | Account & Security | `PUT /api/auth/me/privacy` |
+| US16 Calendar activity | My timesheet (Import calendar .ics) | `POST /api/integrations/calendar/import` |
+| US17 GitHub and Jira activity | My timesheet (evidence) | `POST /api/integrations/github`, `POST /api/integrations/jira`, `/api/integrations/evidence` |
+| US32 Demo world and backup replay | — | seed data; `python -m app.demo.replay` (see below) |
+| US18 Weekly timesheet from suggestions | My timesheet | `GET /api/timesheets/me` |
+| US08 Manual lines | My timesheet | `POST /api/timesheets/{id}/lines`, `PATCH /api/timesheets/lines/{id}` |
+| US09 Submit | My timesheet | `POST /api/timesheets/{id}/submit` |
+| US10 Two-tier approvals | Approvals | `/api/timesheets/approvals`, `.../{id}/approve`, `.../{id}/return` |
+| US11 Notifications | Bell in the header | `/api/notifications`, `/api/notifications/{id}/read` |
+| US23 Change history (foundation) | Security Audit | `/api/security/audit-logs` |
 
 ## Surge Organizational Model
 - **4 Client-Facing Sectors**: `Design`, `Marketing`, `Technology`, `Robotics` (each has 1 Department Manager, standalone `project_manager` roles, and `employee`s).
@@ -41,14 +66,37 @@ npm run dev
 
 ### 3. Run Tests & Build
 ```powershell
-# Backend security, hierarchy & RBAC test suite
+# Backend test suite; the summary line shows the current pass count
 cd backend
-.\.venv\Scripts\python.exe -m pytest -v
+.\.venv\Scripts\python.exe -m pytest -q
 
 # Frontend TypeScript & Vite production build
 cd ..\frontend
 npm run build
 ```
+
+## Environment Variables
+Set in `backend/.env` (copy `backend/.env.example`). Never commit real values; `.env` stays untracked.
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `APP_NAME` | `Surge Smart Time & Leave Assistant` | API title |
+| `ENVIRONMENT` | `development` | `development`, `staging` or `production`; reported by `/api/health` |
+| `DATABASE_URL` | `sqlite:///./surge_time_leave_dev.db` | Hosted PostgreSQL URL; SQLite only for local smoke tests |
+| `JWT_SECRET_KEY` | dev placeholder | Signs access tokens; long random value outside development |
+| `JWT_ALGORITHM` | `HS256` | JWT signing algorithm |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | Access token lifetime |
+| `REFRESH_TOKEN_EXPIRE_DAYS` | `7` | Refresh token lifetime |
+| `TOKEN_ENCRYPTION_KEY` | dev placeholder | Encrypts stored integration tokens; separate from `JWT_SECRET_KEY` |
+| `MAX_FAILED_LOGIN_ATTEMPTS` | `5` | Failed logins before lockout |
+| `ACCOUNT_LOCKOUT_MINUTES` | `15` | Lockout length |
+| `ENABLE_DEMO_LOGIN` | `true` | One-click demo accounts; `false` in production |
+| `SEED_DEMO_DATA` | `true` | Seed the org and the demo world at startup |
+| `COOKIE_SECURE` | `false` | `true` behind HTTPS |
+| `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated allowed frontend origins |
+| `GITHUB_WEBHOOK_SECRET` | empty | Secret of the GitHub org webhook; mis-signed deliveries get 401, an empty secret makes the endpoint return 503 |
+| `JIRA_WEBHOOK_SECRET` | empty | Secret of the Jira webhook; same rules as GitHub |
+| `DEMO_REPLAY_BASE_URL` | `http://localhost:8000` | Backend the demo replay posts to |
 
 ## Demo Accounts (Password: `SurgeGlobal2026!`, requires `ENABLE_DEMO_LOGIN=true`)
 - **IT Manager**: `it.manager@surge.global` (Security ops, user provisioning, unlocks, password resets, Audit Logs)
@@ -62,7 +110,7 @@ npm run build
 - **Leadership**: `elena.vance@surge.global` (Executive read-only org & audit overview)
 
 ## Demo World and Backup Replay (US32)
-- The seed creates the fictional projects **TECH-NOVA** (renamed from `TECH-ATLAS`; Jira `NOVA`, repo `Surge-Global-PPPM/Nova`), **TECH-ORBIT**, **DES-LUMEN** and **ROB-ROVER** with their members, resources and placeholder tool accounts (`DEMO_TOOL_ACCOUNTS` in `backend/app/seed.py`). An existing local database still holds `TECH-ATLAS`: **reset it** (delete `backend/surge_time_leave_dev.db`, or see [docs/deployment.md](docs/deployment.md) section 8).
+- The seed creates the fictional projects **TECH-NOVA** (renamed from `TECH-ATLAS`; Jira `NOVA`, repo `Surge-Global-PPPM/Nova`), **TECH-ORBIT**, **DES-LUMEN** and **ROB-ROVER** with their members, resources and placeholder tool accounts (`DEMO_TOOL_ACCOUNTS` in `backend/app/seed.py`). There are no migrations: after pulling new tables or seed data (for example, a local database that still holds `TECH-ATLAS`), **reset the database** (delete `backend/surge_time_leave_dev.db`, or see [docs/deployment.md](docs/deployment.md) section 8).
 - Backup replay (needs `GITHUB_WEBHOOK_SECRET` and `JIRA_WEBHOOK_SECRET` set to the server's values): `cd backend && .venv/bin/python -m app.demo.replay [--week-start YYYY-MM-DD] [--base-url URL]`. Running it twice for the same week adds nothing.
 
 ## Deployment
