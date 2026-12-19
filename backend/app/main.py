@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import check_production_settings, get_settings
 from app.core.database import Base, SessionLocal, engine
+from app.core.web import install_web
 from app.modules.identity import models as _identity_models  # noqa: F401
 from app.modules.identity.router import router as identity_router
 from app.modules.integrations import models as _integrations_models  # noqa: F401
@@ -75,6 +76,7 @@ def create_app() -> FastAPI:
     app.include_router(timesheets_router)
     app.include_router(notifications_router)
 
+    install_web(app, settings)  # last: the SPA catch-all must follow the API routes
     return app
 
 

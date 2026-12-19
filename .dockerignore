@@ -1,0 +1,17 @@
+# Root build context (Dockerfile / heroku.yml). Compose builds use backend/ and frontend/ and their own ignores.
+.git
+.gstack
+**/.claude-flow
+**/.swarm
+docs
+**/.env
+**/.env.*
+**/*.db
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+backend/.venv
+backend/tests
+**/node_modules
+frontend/dist
+**/*.tsbuildinfo

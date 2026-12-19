@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     jira_webhook_secret: str = ""
     demo_replay_base_url: str = "http://localhost:8000"
 
+    # Hosting (Heroku): hosts that only accept the two signed webhook POSTs, and the built React app to serve.
+    webhook_hosts: str = ""
+    frontend_dist_dir: str = ""
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]

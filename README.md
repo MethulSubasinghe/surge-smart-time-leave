@@ -51,7 +51,8 @@ Each module keeps `models.py`, `repository.py`, `service.py`, `schemas.py`, `con
 ```powershell
 cd backend
 python -m venv .venv
-.\.venv\Scripts\pip.exe install -r requirements.txt
+# requirements-dev.txt = runtime requirements.txt + pytest; production images install only requirements.txt
+.\.venv\Scripts\pip.exe install -r requirements-dev.txt
 copy .env.example .env
 # Edit backend/.env with your hosted PostgreSQL DATABASE_URL and JWT_SECRET_KEY
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000
@@ -98,6 +99,8 @@ Set in `backend/.env` (copy `backend/.env.example`). Never commit real values; `
 | `GITHUB_WEBHOOK_SECRET` | empty | Secret of the GitHub org webhook; mis-signed deliveries get 401, an empty secret makes the endpoint return 503 |
 | `JIRA_WEBHOOK_SECRET` | empty | Secret of the Jira webhook; same rules as GitHub |
 | `DEMO_REPLAY_BASE_URL` | `http://localhost:8000` | Backend the demo replay posts to |
+| `WEBHOOK_HOSTS` | empty | Comma-separated hostnames (for example `hooks.nutechsolutions.online`) that answer only `POST /api/integrations/github` and `/jira`; everything else on them is 404. Empty means no gate |
+| `FRONTEND_DIST_DIR` | empty | Folder of the built React app for FastAPI to serve (`/assets`, and `index.html` for any non-`/api` path). Set to `/app/frontend_dist` by the root `Dockerfile`; leave empty locally |
 
 ## Demo Accounts (Password: `SurgeGlobal2026!` locally, or your `DEMO_SEED_PASSWORD`; one-click login requires `ENABLE_DEMO_LOGIN=true`)
 - **IT Manager**: `it.manager@surge.global` (Security ops, user provisioning, unlocks, password resets, Audit Logs)
@@ -116,3 +119,5 @@ Set in `backend/.env` (copy `backend/.env.example`). Never commit real values; `
 
 ## Deployment
 Run the whole stack (PostgreSQL, backend, frontend on `http://localhost:8080`) with `docker compose up -d --build`. For hosting under the team domain with HTTPS, environment variables, the GitHub and Jira webhooks, the database reset and the demo replay fallback, follow [docs/deployment.md](docs/deployment.md).
+
+Hosted (Heroku): the root `Dockerfile` builds one image that serves the React app and `/api` from FastAPI on `$PORT`; `heroku.yml` points Heroku at it. With `ENVIRONMENT=production` the app redirects `http` to `https` (from `X-Forwarded-Proto`) and sends HSTS. See the Heroku section of [docs/deployment.md](docs/deployment.md).

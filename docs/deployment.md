@@ -4,6 +4,133 @@ How to put Smart Time & Leave online under the team domain and connect the live 
 
 Replace every `<placeholder>` with the real value. Never paste a real secret into this file, a ticket, chat or the repository.
 
+Two ways to run it:
+
+- **Heroku (the hosted Sprint 1 app):** the section below. One container serves the React app and `/api`.
+- **Docker Compose (local, or a self-managed server):** sections 1 to 9 further down.
+
+## Heroku: `app.nutechsolutions.online` and `hooks.nutechsolutions.online`
+
+Basic dyno (always on; Eco sleeps after 30 minutes, too slow for webhooks) plus Heroku Postgres Essential-0. Each step that changes something outside this laptop needs the team's approval first.
+
+### How the pieces fit
+
+```text
+Browser ──https──> app.nutechsolutions.online ──┐
+GitHub / Jira ─https─> hooks.nutechsolutions.online ─┤ Heroku router (TLS, ACM) ──> one web dyno: uvicorn on $PORT
+                                                │     FastAPI: /api/*  +  React build (/assets, index.html)
+                                                └──> Heroku Postgres (DATABASE_URL)
+```
+
+- Files: root `Dockerfile` (builds the frontend, then the Python image without pytest), `heroku.yml` (`build: docker: web: Dockerfile`), root `.dockerignore`. Compose files are not used on Heroku.
+- `FRONTEND_DIST_DIR=/app/frontend_dist` and `FORWARDED_ALLOW_IPS=*` are baked into the image; do not set them as config vars.
+- Hosts listed in `WEBHOOK_HOSTS` answer only `POST /api/integrations/github` and `POST /api/integrations/jira`; anything else on them (`/`, `/docs`, `/api/auth/login`) is a 404.
+- With `ENVIRONMENT=production` the app answers `X-Forwarded-Proto: http` with a 308 to `https://`, and sends HSTS. Heroku's router (over)writes that header and leaves redirects to the app.
+- The default `<app>.herokuapp.com` name also reaches the dyno and is **not** gated. It behaves like `app.…`.
+
+### Database SSL
+
+Heroku Postgres "requires SSL connections", and its `DATABASE_URL` (`postgres://…`) carries no `sslmode`. `backend/app/core/database.py` therefore encrypts a remote connection whose URL has **no** `sslmode` without checking the server certificate: Heroku's URL cannot carry a CA bundle and is overwritten on failover. Any explicit `sslmode=require` or `verify-full` (Neon, Supabase, RDS) keeps full certificate checking, and local hosts (`localhost`, `127.0.0.1`, `::1`, the Compose `db` service) use no SSL. To check Heroku's certificate too, connect with `?sslmode=verify-full` and make the provider's CA bundle available to the image, if the provider publishes one.
+
+### H1. Create the app **[Deployer]**
+
+Requires the Heroku Student Pack offer claimed and `heroku login` done on this laptop. Run from the repository root:
+
+```bash
+heroku apps:create <app-name> --stack container   # also adds the "heroku" git remote
+# app already exists?  heroku git:remote -a <app-name>  &&  heroku stack:set container -a <app-name>
+heroku addons:create heroku-postgresql:essential-0 -a <app-name>   # sets DATABASE_URL
+```
+
+### H2. Config vars **[Deployer]**
+
+Generate each secret separately with `openssl rand -hex 32`. Type the values into the command, never into a file in the repository.
+
+```bash
+heroku config:set -a <app-name> \
+  ENVIRONMENT=production \
+  JWT_SECRET_KEY=<openssl rand -hex 32> \
+  TOKEN_ENCRYPTION_KEY=<openssl rand -hex 32> \
+  GITHUB_WEBHOOK_SECRET=<openssl rand -hex 32> \
+  JIRA_WEBHOOK_SECRET=<openssl rand -hex 32> \
+  ENABLE_DEMO_LOGIN=false \
+  COOKIE_SECURE=true \
+  CORS_ORIGINS=https://app.nutechsolutions.online \
+  WEBHOOK_HOSTS=hooks.nutechsolutions.online \
+  SEED_DEMO_DATA=true \
+  DEMO_SEED_PASSWORD='<private password, shared with the team privately>' \
+  DEMO_REPLAY_BASE_URL=https://hooks.nutechsolutions.online
+```
+
+`DATABASE_URL` comes from the add-on; the code rewrites `postgres://` for pg8000. The backend refuses to start in production with default or short secrets, demo login on, `COOKIE_SECURE=false`, SQLite, or the README's demo password.
+
+### H3. Deploy **[Deployer]**
+
+```bash
+git push heroku sprint-1-plan:main         # Heroku builds the root Dockerfile through heroku.yml
+heroku ps:type web=basic -a <app-name>     # always-on Basic dyno, not Eco; needs the web process from the first push
+heroku logs --tail -a <app-name>           # watch start-up; tables and the seed are created on first start
+```
+
+Check `https://<app-name>.herokuapp.com/api/health` returns `"environment": "production"`.
+
+### H4. Domains and TLS **[Deployer, then Domain owner]**
+
+```bash
+heroku domains:add app.nutechsolutions.online -a <app-name>
+heroku domains:add hooks.nutechsolutions.online -a <app-name>
+heroku domains -a <app-name>               # prints the DNS Target for each name
+```
+
+In Cloudflare (DNS for `nutechsolutions.online`), add two `CNAME` records with the **proxy status set to DNS only (grey cloud)**, because Heroku "recommends against using ACM with Cloudflare":
+
+| Type | Name | Target | Proxy status |
+|---|---|---|---|
+| CNAME | `app` | `<DNS Target for app.… from heroku domains>` | DNS only |
+| CNAME | `hooks` | `<DNS Target for hooks.… from heroku domains>` | DNS only |
+
+No `AAAA` records (ACM does not support them). If the zone has a `CAA` record, it must allow `letsencrypt.org`. Then:
+
+```bash
+heroku certs:auto:enable -a <app-name>
+heroku certs:auto --wait -a <app-name>     # until both names show a certificate
+```
+
+### H5. Webhooks **[Org owner / Jira admin: Methul]**
+
+As sections 5 and 6 below, with these URLs:
+
+- GitHub: `https://hooks.nutechsolutions.online/api/integrations/github`. Re-enable the three repository webhooks with this URL and send the secret again on every update. Add Nova (admin on the repo, or an org webhook).
+- Jira: `https://hooks.nutechsolutions.online/api/integrations/jira`.
+
+The secrets are the `GITHUB_WEBHOOK_SECRET` and `JIRA_WEBHOOK_SECRET` config vars (`heroku config:get GITHUB_WEBHOOK_SECRET -a <app-name>`), passed only through a private channel.
+
+### H6. Check from outside
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' https://hooks.nutechsolutions.online/                   # 404
+curl -s -o /dev/null -w '%{http_code}\n' https://hooks.nutechsolutions.online/docs               # 404
+curl -s -o /dev/null -w '%{http_code}\n' -X POST https://hooks.nutechsolutions.online/api/auth/login   # 404
+curl -s -o /dev/null -w '%{http_code}\n' -X POST https://hooks.nutechsolutions.online/api/integrations/github  # 401 (unsigned)
+curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' http://app.nutechsolutions.online/timesheet  # 308 https://…
+```
+
+Then sign in on `https://app.nutechsolutions.online`. The GitHub ping must show 200 in Recent Deliveries.
+
+### H7. Demo replay fallback
+
+```bash
+heroku run -a <app-name> python -m app.demo.replay --base-url https://hooks.nutechsolutions.online
+```
+
+Optional `--week-start YYYY-MM-DD` (a Saturday). Running it twice adds nothing.
+
+### Reset the Heroku database
+
+Tables are created at start-up (no migrations). After pulling new columns or seed projects: `heroku pg:reset DATABASE_URL -a <app-name> --confirm <app-name>`, then `heroku restart -a <app-name>`. This **deletes all data**.
+
+## Docker Compose (local or self-managed server)
+
 ## Who does what
 
 | Tag | Person | Needed for |
