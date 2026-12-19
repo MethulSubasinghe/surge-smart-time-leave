@@ -26,6 +26,7 @@ class Settings(BaseSettings):
 
     enable_demo_login: bool = True
     seed_demo_data: bool = True
+    demo_seed_password: str = "SurgeGlobal2026!"
 
     cookie_secure: bool = False
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
@@ -37,6 +38,27 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+
+def check_production_settings(settings: Settings) -> None:
+    """Refuse to start a production server with development secrets, demo shortcuts or local-only storage."""
+    if settings.environment.lower() != "production":
+        return
+    problems = [
+        f"{name.upper()} must be set to a fresh secret of at least 32 characters"
+        for name in ("jwt_secret_key", "token_encryption_key")
+        if getattr(settings, name) == Settings.model_fields[name].default or len(getattr(settings, name)) < 32
+    ]
+    if settings.enable_demo_login:
+        problems.append("ENABLE_DEMO_LOGIN must be false")
+    if not settings.cookie_secure:
+        problems.append("COOKIE_SECURE must be true")
+    if settings.database_url.startswith("sqlite"):
+        problems.append("DATABASE_URL must point to PostgreSQL, not SQLite")
+    if settings.seed_demo_data and settings.demo_seed_password == Settings.model_fields["demo_seed_password"].default:
+        problems.append("DEMO_SEED_PASSWORD must be set to a private password while SEED_DEMO_DATA is true")
+    if problems:
+        raise RuntimeError("Refusing to start with ENVIRONMENT=production: " + "; ".join(problems) + ".")
 
 
 @lru_cache

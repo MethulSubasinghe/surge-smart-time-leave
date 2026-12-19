@@ -223,6 +223,7 @@ def test_hr_to_it_dual_control_onboarding_and_contract_defaults(test_env):
             "job_title": "Cloud Advisor",
             "employment_type": "consultant",
             "weekly_capacity_hours": 24.0,
+            "contract_start_date": "2027-01-04",
             "contract_end_date": "2027-06-30",
             "reason": "Cloud architecture consulting engagement",
         },
@@ -240,24 +241,35 @@ def test_hr_to_it_dual_control_onboarding_and_contract_defaults(test_env):
     assert sora["contract_end_date"] == "2027-06-30"
 
 
+def _use_refresh_cookie(client, raw_token: str) -> None:
+    # Same domain/path as the server's Set-Cookie, so this replaces the jar's cookie instead of adding a second one.
+    client.cookies.set("surge_refresh_token", raw_token, domain="testserver.local", path="/api/auth")
+
+
 def test_jwt_refresh_rotation_replay_detection_and_logout(test_env):
     client, _ = test_env
     session1 = _login(client, "alex.rivera@surge.global")
-    old_refresh = session1["refresh_token"]
+    assert "refresh_token" not in session1  # the refresh token lives only in the httpOnly cookie
+    old_refresh = client.cookies["surge_refresh_token"]
 
-    # Rotate refresh token
-    rotated = client.post("/api/auth/refresh", json={"refresh_token": old_refresh})
+    # Rotate refresh token (the cookie jar sends it; the response sets the new one)
+    rotated = client.post("/api/auth/refresh")
     assert rotated.status_code == 200
-    new_refresh = rotated.json()["refresh_token"]
+    new_refresh = client.cookies["surge_refresh_token"]
     assert new_refresh != old_refresh
 
     # Replay the already-used old refresh token -> triggers family revocation!
-    replay = client.post("/api/auth/refresh", json={"refresh_token": old_refresh})
+    _use_refresh_cookie(client, old_refresh)
+    replay = client.post("/api/auth/refresh")
     assert replay.status_code == 401
     assert "reuse" in replay.json()["detail"].lower()
 
+    # The session1 access token belongs to the revoked family, so it is rejected too
+    assert client.get("/api/auth/me", headers=_auth_header(session1["access_token"])).status_code == 401
+
     # The previously valid new_refresh from the same family must now ALSO be revoked!
-    compromised = client.post("/api/auth/refresh", json={"refresh_token": new_refresh})
+    _use_refresh_cookie(client, new_refresh)
+    compromised = client.post("/api/auth/refresh")
     assert compromised.status_code == 401
 
     # Verify audit log recorded auth.token_reuse_detected
@@ -327,7 +339,7 @@ def test_lockout_it_unlock_password_reset_and_deactivation_kills_sessions(test_e
 
     rohan_session = _login(client, target_email)
     rohan_access = rohan_session["access_token"]
-    rohan_refresh = rohan_session["refresh_token"]
+    rohan_refresh = client.cookies["surge_refresh_token"]
 
     # Neither HR nor IT can directly deactivate an account without the request workflow
     for actor_hdrs in (_auth_header(hr["access_token"]), it_headers):
@@ -369,7 +381,8 @@ def test_lockout_it_unlock_password_reset_and_deactivation_kills_sessions(test_e
     assert deact_approve.json()["status"] == "approved"
 
     assert client.get("/api/auth/me", headers=_auth_header(rohan_access)).status_code == 401
-    assert client.post("/api/auth/refresh", json={"refresh_token": rohan_refresh}).status_code == 401
+    _use_refresh_cookie(client, rohan_refresh)
+    assert client.post("/api/auth/refresh").status_code == 401
 
 
 def test_standalone_project_manager_role_and_sector_isolation(test_env):

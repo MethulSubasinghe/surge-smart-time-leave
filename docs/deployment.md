@@ -60,14 +60,16 @@ GitHub / Jira ─https─> api.<team-domain> ─┤ Caddy (HTTPS) ──> nginx 
 | `JIRA_WEBHOOK_SECRET` | `<openssl rand -hex 32>` | Give the same value to Methul for step 6, privately |
 | `CORS_ORIGINS` | `https://app.<team-domain>` | Comma-separated if more than one |
 | `COOKIE_SECURE` | `true` | Refresh cookie only over HTTPS |
-| `ENABLE_DEMO_LOGIN` | `true` for the demo, `false` afterwards | Demo accounts can log in only while `true` |
+| `ENABLE_DEMO_LOGIN` | `false` | One-click login without a password; the backend refuses to start with `true` when `ENVIRONMENT=production` |
 | `SEED_DEMO_DATA` | `true` for the demo, `false` afterwards | Seeds the fictional Surge organisation at start-up |
-| `ENVIRONMENT` | `production` | Shown on `/api/health` |
+| `DEMO_SEED_PASSWORD` | `<a private password>` | Password of the seeded accounts. Their emails are public in the README, so on a public host they **must** use a private password, shared with the team privately. The backend refuses to start with the default while `SEED_DEMO_DATA=true`. Set it before the first start: accounts that already exist keep their password |
+| `ENVIRONMENT` | `production` | Shown on `/api/health`; the backend refuses to start if `JWT_SECRET_KEY` or `TOKEN_ENCRYPTION_KEY` is a development default or shorter than 32 characters, `COOKIE_SECURE` is `false`, or `DATABASE_URL` is SQLite |
 
 4. **Database choice.** `docker-compose.yml` sets `DATABASE_URL` itself, so the value in `backend/.env` is ignored under Compose:
    - **Local PostgreSQL container (default):** do nothing. The backend uses the `db` service and its `pgdata` volume.
    - **Hosted PostgreSQL (Neon, Supabase, RDS):** put `DATABASE_URL=postgresql://<user>:<password>@<host>/<db>?sslmode=require` in a file named `.env` at the **repository root** (git-ignored; Compose reads it), or export it in the shell before `docker compose up`. The `db` container still starts but stays unused.
 5. `FORWARDED_ALLOW_IPS` is set to `*` in `docker-compose.yml`. That is safe only while the backend port stays unpublished. If you ever publish port 8000, change it to the proxy's IP or network (for example `172.18.0.0/16`).
+6. **Audit IPs.** The audit log records the right-most `X-Forwarded-For` hop, the one the nearest proxy appended. With the Compose chain (Caddy, then nginx) that hop is Caddy as nginx sees it, so audit rows and the session list show a container or Docker gateway address (for example `172.18.0.1`), not the visitor's. On Heroku the router appends the real client IP as the right-most hop, so the real address is recorded there.
 
 ## 4. Start the app and HTTPS **[Deployer]**
 
@@ -88,7 +90,7 @@ GitHub / Jira ─https─> api.<team-domain> ─┤ Caddy (HTTPS) ──> nginx 
 4. Reload Caddy: `sudo systemctl reload caddy`. Caddy gets the HTTPS certificates automatically.
 5. Check from your own machine:
    - `curl -s https://api.<team-domain>/api/health` returns JSON.
-   - `https://app.<team-domain>` shows the login page, and a demo account can log in.
+   - `https://app.<team-domain>` shows the login page, and a demo account can sign in with its password.
 
 If the host already terminates TLS (a platform load balancer, for example), skip Caddy and point both names at port 8080 through that load balancer instead.
 
@@ -164,7 +166,7 @@ Tables are created at start-up (no migrations). New tables appear on their own, 
 
 ## 9. Fallback: demo replay **[Deployer]**
 
-If the live webhooks fail on demo day, replay the recorded, signed demo deliveries through the real endpoints (available once Phase 6 is merged):
+If the live webhooks fail on demo day, replay the recorded, signed demo deliveries through the real endpoints:
 
 ```bash
 docker compose exec backend python -m app.demo.replay
@@ -174,4 +176,4 @@ Optional: `--week-start YYYY-MM-DD` (a Saturday) and `--base-url URL`. Running i
 
 ## After the demo
 
-Set `ENABLE_DEMO_LOGIN=false` and `SEED_DEMO_DATA=false` in `backend/.env`, then `docker compose up -d --force-recreate backend`. Ask Methul to disable or delete both webhooks if the server goes offline.
+Set `SEED_DEMO_DATA=false` in `backend/.env` (`ENABLE_DEMO_LOGIN` is already `false` in production), then `docker compose up -d --force-recreate backend`. Ask Methul to disable or delete both webhooks if the server goes offline.

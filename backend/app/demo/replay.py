@@ -28,7 +28,7 @@ import httpx
 
 from app.core.config import get_settings
 from app.core.dates import BUSINESS_TZ, business_today
-from app.seed import DEFAULT_DEMO_PASSWORD, DEMO_TOOL_ACCOUNTS
+from app.seed import DEMO_TOOL_ACCOUNTS
 
 FIXTURES = Path(__file__).parent / "fixtures"
 _TOKEN = re.compile(r"@(at|ms|sha|num|github|jira) (.+)")
@@ -108,7 +108,7 @@ def run(client: httpx.Client, week_start: date, *, github_secret: str, jira_secr
     for path in sorted(FIXTURES.glob("*.ics")):
         email = f"{path.stem}@surge.global"
         login = _check(
-            client.post("/api/auth/login", json={"email": email, "password": DEFAULT_DEMO_PASSWORD}), f"login as {email}"
+            client.post("/api/auth/login", json={"email": email, "password": get_settings().demo_seed_password}), f"login as {email}"
         )
         text = _ICS_TIME.sub(
             lambda m: f"{(week_start + timedelta(days=int(m[1]))):%Y%m%d}T{m[2]}{m[3]}00", path.read_text()

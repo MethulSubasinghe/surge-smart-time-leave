@@ -66,7 +66,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       },
       { skipAuthRetry: true }
     );
-    setSessionTokens(data.access_token, data.refresh_token);
+    setSessionTokens(data.access_token);
     setUser(data.user);
   }, []);
 
@@ -79,21 +79,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       },
       { skipAuthRetry: true }
     );
-    setSessionTokens(data.access_token, data.refresh_token);
+    setSessionTokens(data.access_token);
     setUser(data.user);
   }, []);
 
   const logout = useCallback(async () => {
     try {
-      const fallback = sessionStorage.getItem("surge_refresh_fallback");
-      await apiRequest(
-        "/api/auth/logout",
-        {
-          method: "POST",
-          body: JSON.stringify(fallback ? { refresh_token: fallback } : {}),
-        },
-        { skipAuthRetry: true }
-      );
+      await apiRequest("/api/auth/logout", { method: "POST" }, { skipAuthRetry: true });
     } catch {
       // Clear local session regardless of network/token state
     } finally {

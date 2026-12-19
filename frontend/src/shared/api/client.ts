@@ -1,7 +1,7 @@
 import type { TokenResponse } from "../types";
 
 const ACCESS_TOKEN_KEY = "surge_access_token";
-const REFRESH_TOKEN_KEY = "surge_refresh_fallback";
+// The refresh token lives only in the httpOnly cookie the backend sets on /api/auth.
 
 export class ApiError extends Error {
   status: number;
@@ -20,16 +20,12 @@ export function getStoredAccessToken(): string | null {
   return sessionStorage.getItem(ACCESS_TOKEN_KEY);
 }
 
-export function setSessionTokens(accessToken: string, refreshToken?: string): void {
+export function setSessionTokens(accessToken: string): void {
   sessionStorage.setItem(ACCESS_TOKEN_KEY, accessToken);
-  if (refreshToken) {
-    sessionStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
-  }
 }
 
 export function clearSessionTokens(): void {
   sessionStorage.removeItem(ACCESS_TOKEN_KEY);
-  sessionStorage.removeItem(REFRESH_TOKEN_KEY);
 }
 
 let inFlightRefresh: Promise<string | null> | null = null;
@@ -46,19 +42,13 @@ async function silentRefresh(): Promise<string | null> {
 
   inFlightRefresh = (async () => {
     try {
-      const fallback = sessionStorage.getItem(REFRESH_TOKEN_KEY);
-      const res = await fetch("/api/auth/refresh", {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(fallback ? { refresh_token: fallback } : {}),
-      });
+      const res = await fetch("/api/auth/refresh", { method: "POST", credentials: "include" });
       if (!res.ok) {
         clearSessionTokens();
         return null;
       }
       const data = (await res.json()) as TokenResponse;
-      setSessionTokens(data.access_token, data.refresh_token);
+      setSessionTokens(data.access_token);
       return data.access_token;
     } catch {
       clearSessionTokens();

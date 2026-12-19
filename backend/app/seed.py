@@ -3,6 +3,7 @@ from datetime import date, datetime, timezone
 
 from sqlalchemy.orm import Session
 
+from app.core.config import Settings, get_settings
 from app.core.security import hash_password
 from app.modules.identity.models import (
     AccountRequest,
@@ -29,7 +30,7 @@ from app.modules.projects.repository import normalize_handle, normalize_ref, pro
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_DEMO_PASSWORD = "SurgeGlobal2026!"
+DEFAULT_DEMO_PASSWORD = Settings.model_fields["demo_seed_password"].default  # local/test default
 
 SURGE_DEPARTMENTS = [
     (
@@ -101,7 +102,7 @@ def seed_surge_organization(db: Session) -> None:
             db.flush()
         dept_map[code.value] = dept
 
-    demo_pw_hash = hash_password(DEFAULT_DEMO_PASSWORD)
+    demo_pw_hash = hash_password(get_settings().demo_seed_password)
 
     def ensure_user(
         *,

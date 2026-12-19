@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.core.config import get_settings
+from app.core.config import check_production_settings, get_settings
 from app.core.database import Base, SessionLocal, engine
 from app.modules.identity import models as _identity_models  # noqa: F401
 from app.modules.identity.router import router as identity_router
@@ -21,6 +21,7 @@ from app.seed import seed_demo_world, seed_surge_organization
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     settings = get_settings()
+    check_production_settings(settings)
     Base.metadata.create_all(bind=engine)
     if settings.seed_demo_data:
         db = SessionLocal()

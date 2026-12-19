@@ -18,12 +18,12 @@ from app.modules.projects.models import (
 
 
 def normalize_ref(kind: str, ref: str) -> str:
-    """Jira keys upper-case, GitHub repos (owner/name) lower-case, everything stripped."""
+    """Jira keys upper-case, GitHub repos (owner/name) lower-case without a trailing .git, everything stripped."""
     ref = ref.strip()
     if kind == ResourceKind.JIRA_PROJECT.value:
         return ref.upper()
     if kind == ResourceKind.GITHUB_REPO.value:
-        return ref.lower()
+        return ref.lower().removesuffix(".git")
     return ref
 
 

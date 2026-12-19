@@ -134,6 +134,16 @@ class IdentityRepository:
             )
         )
 
+    def session_is_active(self, db: Session, token_family_id: str, user_id: str) -> bool:
+        return db.scalar(
+            select(RefreshToken.id).where(
+                RefreshToken.token_family_id == token_family_id,
+                RefreshToken.user_id == user_id,
+                RefreshToken.revoked_at.is_(None),
+                RefreshToken.expires_at > datetime.now(timezone.utc),
+            ).limit(1)
+        ) is not None
+
     def revoke_all_user_tokens(self, db: Session, user_id: str) -> int:
         now = datetime.now(timezone.utc)
         tokens = list(

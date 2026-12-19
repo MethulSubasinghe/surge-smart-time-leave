@@ -81,7 +81,7 @@ Set in `backend/.env` (copy `backend/.env.example`). Never commit real values; `
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `APP_NAME` | `Surge Smart Time & Leave Assistant` | API title |
-| `ENVIRONMENT` | `development` | `development`, `staging` or `production`; reported by `/api/health` |
+| `ENVIRONMENT` | `development` | `development`, `staging` or `production`; reported by `/api/health`. `production` refuses to start with default or short (< 32 characters) secrets, demo login on, `COOKIE_SECURE=false`, a SQLite `DATABASE_URL`, or `SEED_DEMO_DATA=true` with the default `DEMO_SEED_PASSWORD` |
 | `DATABASE_URL` | `sqlite:///./surge_time_leave_dev.db` | Hosted PostgreSQL URL; SQLite only for local smoke tests |
 | `JWT_SECRET_KEY` | dev placeholder | Signs access tokens; long random value outside development |
 | `JWT_ALGORITHM` | `HS256` | JWT signing algorithm |
@@ -90,15 +90,16 @@ Set in `backend/.env` (copy `backend/.env.example`). Never commit real values; `
 | `TOKEN_ENCRYPTION_KEY` | dev placeholder | Encrypts stored integration tokens; separate from `JWT_SECRET_KEY` |
 | `MAX_FAILED_LOGIN_ATTEMPTS` | `5` | Failed logins before lockout |
 | `ACCOUNT_LOCKOUT_MINUTES` | `15` | Lockout length |
-| `ENABLE_DEMO_LOGIN` | `true` | One-click demo accounts; `false` in production |
+| `ENABLE_DEMO_LOGIN` | `true` | One-click demo accounts; must be `false` in production |
 | `SEED_DEMO_DATA` | `true` | Seed the org and the demo world at startup |
+| `DEMO_SEED_PASSWORD` | `SurgeGlobal2026!` | Password given to seeded accounts when they are first created (existing accounts keep theirs); use a private value on any public host |
 | `COOKIE_SECURE` | `false` | `true` behind HTTPS |
 | `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated allowed frontend origins |
 | `GITHUB_WEBHOOK_SECRET` | empty | Secret of the GitHub org webhook; mis-signed deliveries get 401, an empty secret makes the endpoint return 503 |
 | `JIRA_WEBHOOK_SECRET` | empty | Secret of the Jira webhook; same rules as GitHub |
 | `DEMO_REPLAY_BASE_URL` | `http://localhost:8000` | Backend the demo replay posts to |
 
-## Demo Accounts (Password: `SurgeGlobal2026!`, requires `ENABLE_DEMO_LOGIN=true`)
+## Demo Accounts (Password: `SurgeGlobal2026!` locally, or your `DEMO_SEED_PASSWORD`; one-click login requires `ENABLE_DEMO_LOGIN=true`)
 - **IT Manager**: `it.manager@surge.global` (Security ops, user provisioning, unlocks, password resets, Audit Logs)
 - **HR Manager**: `hr.manager@surge.global` (People lifecycle, onboarding/offboarding, employment contracts, Audit Logs)
 - **Technology Manager**: `tech.manager@surge.global` (Department roster & sector oversight)

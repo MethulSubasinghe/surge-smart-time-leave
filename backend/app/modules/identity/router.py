@@ -19,11 +19,9 @@ from app.modules.identity.schemas import (
     DepartmentSummaryOut,
     LifecycleRequestCreate,
     LoginRequest,
-    LogoutRequest,
     OnboardingRequestCreate,
     PrivacySettingsOut,
     PrivacySettingsUpdate,
-    RefreshRequest,
     ResetPasswordRequest,
     SessionOut,
     TokenResponse,
@@ -41,7 +39,8 @@ router = APIRouter(tags=["Identity, Hierarchy & Security"])
 
 
 def get_request_context(request: Request) -> RequestContext:
-    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    # The right-most hop is the one our reverse proxy appended; earlier values are client-supplied.
+    forwarded = ",".join(request.headers.getlist("x-forwarded-for")).split(",")[-1].strip()
     client_ip = forwarded or (request.client.host if request.client else "")
     user_agent = request.headers.get("user-agent", "")
     return RequestContext(ip_address=client_ip, user_agent=user_agent)
@@ -89,6 +88,9 @@ def get_current_user(
     user_id = payload.get("sub")
     if not user_id:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token subject.")
+    session_id = payload.get("sid")
+    if not session_id or not identity_repo.session_is_active(db, session_id, user_id):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session has ended. Please sign in again.")
 
     user = identity_repo.get_user_by_id(db, user_id)
     if user is None or not user.is_active:
@@ -126,8 +128,8 @@ def login(
     db: Session = Depends(get_db),
     ctx: RequestContext = Depends(get_request_context),
 ):
-    token_response = identity_service.login(db, payload.email, payload.password, ctx)
-    _set_refresh_cookie(response, token_response.refresh_token)
+    token_response, raw_refresh = identity_service.login(db, payload.email, payload.password, ctx)
+    _set_refresh_cookie(response, raw_refresh)
     return token_response
 
 
@@ -138,38 +140,37 @@ def demo_login(
     db: Session = Depends(get_db),
     ctx: RequestContext = Depends(get_request_context),
 ):
-    token_response = identity_service.demo_login(db, payload.email, ctx)
-    _set_refresh_cookie(response, token_response.refresh_token)
+    token_response, raw_refresh = identity_service.demo_login(db, payload.email, ctx)
+    _set_refresh_cookie(response, raw_refresh)
     return token_response
 
 
 @router.post("/api/auth/refresh", response_model=TokenResponse)
 def refresh_tokens(
     response: Response,
-    payload: RefreshRequest | None = None,
     refresh_cookie: str | None = Cookie(default=None, alias=REFRESH_COOKIE_NAME),
     db: Session = Depends(get_db),
     ctx: RequestContext = Depends(get_request_context),
 ):
-    raw_token = (payload.refresh_token if payload and payload.refresh_token else None) or refresh_cookie
-    if not raw_token:
+    if not refresh_cookie:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token required.")
-    token_response = identity_service.refresh_session(db, raw_token, ctx)
-    _set_refresh_cookie(response, token_response.refresh_token)
+    token_response, raw_refresh = identity_service.refresh_session(db, refresh_cookie, ctx)
+    _set_refresh_cookie(response, raw_refresh)
     return token_response
 
 
 @router.post("/api/auth/logout")
 def logout(
     response: Response,
-    payload: LogoutRequest | None = None,
     refresh_cookie: str | None = Cookie(default=None, alias=REFRESH_COOKIE_NAME),
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     actor: User | None = Depends(get_optional_user),
     db: Session = Depends(get_db),
     ctx: RequestContext = Depends(get_request_context),
 ):
-    raw_token = (payload.refresh_token if payload and payload.refresh_token else None) or refresh_cookie
-    identity_service.logout(db, raw_token, actor, ctx)
+    # actor is set only for a valid token, so decoding again cannot fail; it ends this session even without the cookie.
+    session_id = decode_access_token(credentials.credentials)["sid"] if actor and credentials else None
+    identity_service.logout(db, refresh_cookie, actor, ctx, session_id=session_id)
     _clear_refresh_cookie(response)
     return {"message": "Logged out successfully."}
 
