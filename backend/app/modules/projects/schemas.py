@@ -1,10 +1,12 @@
 from datetime import date, datetime
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, model_validator
 
 from app.modules.projects.models import (
     AccessRequestStatus,
     AccessRequestType,
+    ExternalIdentityStatus,
+    ExternalProvider,
     MembershipStatus,
     ProjectStatus,
     ResourceKind,
@@ -139,3 +141,30 @@ class AccessRequestOut(BaseModel):
     expires_at: date | None = None
     created_at: datetime
     reviewed_at: datetime | None = None
+
+
+class ProjectCloseRequest(BaseModel):
+    reason: str = Field(..., min_length=3, max_length=500)
+
+
+class ExternalIdentityOut(BaseModel):
+    id: str
+    user_id: str
+    provider: ExternalProvider
+    handle: str
+    email: str | None = None
+    status: ExternalIdentityStatus
+    created_at: datetime
+
+
+class ExternalIdentityUpdateRequest(BaseModel):
+    """IT correction of a recorded tool account (US30); same rules as recording it on approval."""
+
+    handle: str | None = Field(default=None, max_length=255)
+    email: EmailStr | None = None
+
+    @model_validator(mode="after")
+    def _something(self):
+        if self.handle is None and self.email is None:
+            raise ValueError("Send a handle, an email or both.")
+        return self

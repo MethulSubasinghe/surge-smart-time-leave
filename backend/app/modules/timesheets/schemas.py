@@ -90,6 +90,7 @@ class ApprovalOut(BaseModel):
     id: str
     timesheet_id: str
     stage: Literal["project", "final"]
+    user_id: str
     employee_name: str
     week_start: date
     status: TimesheetStatus

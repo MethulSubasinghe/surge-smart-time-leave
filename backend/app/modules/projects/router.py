@@ -12,10 +12,13 @@ from app.modules.projects.schemas import (
     AccessRequestCreateRequest,
     AccessRequestOut,
     AccessRequestReviewRequest,
+    ExternalIdentityOut,
+    ExternalIdentityUpdateRequest,
     MemberAddRequest,
     MembershipOut,
     ProjectAssignPMRequest,
     ProjectBriefOut,
+    ProjectCloseRequest,
     ProjectCreateRequest,
     ProjectManagerOptionOut,
     ProjectOut,
@@ -246,3 +249,38 @@ def review_access_request(
     ctx: RequestContext = Depends(get_request_context),
 ):
     return project_service.review_access_request(db, actor.id, request_id, payload, ctx)
+
+
+@router.post("/api/projects/{project_id}/close", response_model=ProjectOut)
+def close_project(
+    project_id: str,
+    payload: ProjectCloseRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.close_project(db, actor.id, project_id, payload, ctx)
+
+
+# ---------- Tool accounts (IT views and corrects) ----------
+
+
+@router.get("/api/external-identities", response_model=list[ExternalIdentityOut])
+def list_external_identities(
+    user_id: str = Query(..., min_length=1, max_length=36),
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.list_external_identities(db, actor.id, user_id, ctx)
+
+
+@router.patch("/api/external-identities/{identity_id}", response_model=ExternalIdentityOut)
+def update_external_identity(
+    identity_id: str,
+    payload: ExternalIdentityUpdateRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.update_external_identity(db, actor.id, identity_id, payload, ctx)

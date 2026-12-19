@@ -1,6 +1,6 @@
 from datetime import date, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.modules.integrations.models import ActivityLog, DiscardedEventCount, WebhookDelivery
@@ -54,6 +54,34 @@ class IntegrationsRepository:
             .order_by(ActivityLog.occurred_at.asc())
         )
         return list(db.scalars(stmt).all())
+
+    def list_discarded(self, db: Session, *, since: date) -> list[DiscardedEventCount]:
+        stmt = (
+            select(DiscardedEventCount)
+            .where(DiscardedEventCount.day >= since)
+            .order_by(DiscardedEventCount.day.desc(), DiscardedEventCount.source.asc())
+        )
+        return list(db.scalars(stmt).all())
+
+    def last_import_at(self, db: Session, *, user_id: str, source: str) -> datetime | None:
+        return db.scalar(
+            select(func.max(ActivityLog.created_at)).where(
+                ActivityLog.user_id == user_id, ActivityLog.source == source
+            )
+        )
+
+    def has_demo_activity(self, db: Session, *, user_id: str, source: str) -> bool:
+        # Same marker as EvidenceOut.is_demo.
+        return (
+            db.scalar(
+                select(ActivityLog.id).where(
+                    ActivityLog.user_id == user_id,
+                    ActivityLog.source == source,
+                    ActivityLog.external_event_id.contains(":demo-"),
+                ).limit(1)
+            )
+            is not None
+        )
 
     def increment_discarded(self, db: Session, *, day: date, source: str) -> None:
         # shortcut: read-then-write can lose a count under concurrent deliveries; use an upsert on Postgres if that matters

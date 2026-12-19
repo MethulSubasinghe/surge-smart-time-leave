@@ -7,6 +7,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.dates import business_day_start
 from app.core.events import DomainEvent, event_bus
 from app.core.security import (
     create_access_token,
@@ -1490,6 +1491,10 @@ class IdentityService:
         event_type: str | None = None,
         status_filter: str | None = None,
         actor_email: str | None = None,
+        target_user_id: str | None = None,
+        record_id: str | None = None,
+        since: date | None = None,
+        until: date | None = None,
         limit: int = 100,
     ) -> list[AuditLogOut]:
         if not (self.is_it(actor) or self.is_hr(actor) or self.is_leadership(actor)):
@@ -1504,6 +1509,11 @@ class IdentityService:
             event_type=event_type,
             status=status_filter,
             actor_email=actor_email,
+            target_user_id=target_user_id,
+            record_id=record_id,
+            # Business (Sri Lanka) calendar days, both inclusive.
+            since=business_day_start(since) if since else None,
+            until=business_day_start(until + timedelta(days=1)) if until else None,
             limit=min(max(limit, 1), 250),
         )
         return [

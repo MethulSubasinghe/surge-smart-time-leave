@@ -13,6 +13,7 @@ from app.modules.projects.models import (
     AccessRequestStatus,
     AccessRequestType,
     ExternalIdentity,
+    ExternalIdentityStatus,
     ExternalProvider,
     MembershipStatus,
     Project,
@@ -27,10 +28,13 @@ from app.modules.projects.schemas import (
     AccessRequestCreateRequest,
     AccessRequestOut,
     AccessRequestReviewRequest,
+    ExternalIdentityOut,
+    ExternalIdentityUpdateRequest,
     MemberAddRequest,
     MembershipOut,
     ProjectAssignPMRequest,
     ProjectBriefOut,
+    ProjectCloseRequest,
     ProjectCreateRequest,
     ProjectManagerOptionOut,
     ProjectOut,
@@ -439,6 +443,18 @@ class ProjectService:
             )
             db.commit()
             db.refresh(project)
+            event_bus.publish(
+                DomainEvent(
+                    name="projects.project_rejected",
+                    payload={
+                        "project_id": project.id,
+                        "code": project.code,
+                        "created_by_user_id": project.created_by_user_id,
+                        "review_note": note,
+                    },
+                    db=db,
+                )
+            )
             return self._serialize(db, project)
 
         # Decision == "approve": verify assigned PM is still an active PM in that sector
@@ -486,6 +502,7 @@ class ProjectService:
                     "code": project.code,
                     "department_code": project.department_code,
                     "project_manager_id": project.project_manager_id,
+                    "created_by_user_id": project.created_by_user_id,
                 },
                 db=db,
             )
@@ -620,6 +637,76 @@ class ProjectService:
         db.refresh(project)
         return self._serialize(db, project)
 
+    # ---------- Close an Active Project (Sector Manager) ----------
+
+    def close_project(
+        self,
+        db: Session,
+        actor_user_id: str,
+        project_id: str,
+        payload: ProjectCloseRequest,
+        ctx: RequestContext,
+    ) -> ProjectOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        project = self._load_project(db, project_id)
+        self._require_sector_manager_of(db, actor, project, ctx)  # US21: the sector manager closes, not Leadership
+        if project.status != ProjectStatus.ACTIVE.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Only an active project can be closed; this one is '{project.status}'.",
+            )
+        reason = payload.reason.strip()
+        if len(reason) < 3:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="A reason (min 3 characters) is required.")
+
+        today, now = business_today(), _utcnow()
+        project.status = ProjectStatus.CLOSED.value
+        # Memberships end today (end_date is inclusive), so time can still be logged for today but not after.
+        ended = [m for m in project_repo.list_memberships(db, project_id=project.id) if m.status == MembershipStatus.ACTIVE.value]
+        for m in ended:
+            m.end_date, m.status = today, MembershipStatus.ENDED.value
+            identity_contract.record_audit_log(
+                db,
+                event_type="project.member_removed",
+                status="success",
+                detail=f"Ended membership on project {project.code} as of {today} (project closed)",
+                actor_user_id=actor.id,
+                actor_email=actor.email,
+                target_user_id=m.user_id,
+                ip_address=ctx.ip_address,
+                user_agent=ctx.user_agent,
+                metadata_json={
+                    "project_id": project.id,
+                    "project_code": project.code,
+                    "membership_id": m.id,
+                    "end_date": today.isoformat(),
+                },
+            )
+        cancelled = project_repo.list_access_requests(db, project_id=project.id, status=AccessRequestStatus.PENDING.value)
+        for r in cancelled:
+            r.status, r.reviewed_by_user_id, r.reviewed_at = AccessRequestStatus.CANCELLED.value, actor.id, now
+            r.review_note = "Project closed"
+        identity_contract.record_audit_log(
+            db,
+            event_type="project.closed",
+            status="success",
+            detail=f"Closed project {project.code} ({project.name}): {reason}",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={
+                "project_id": project.id,
+                "project_code": project.code,
+                "reason": reason,
+                "ended_membership_ids": [m.id for m in ended],
+                "cancelled_access_request_ids": [r.id for r in cancelled],
+            },
+        )
+        db.commit()
+        db.refresh(project)
+        return self._serialize(db, project)
+
     # ---------- Members & Resources (US21, US29) ----------
 
     def _load_project(self, db: Session, project_id: str) -> Project:
@@ -689,7 +776,7 @@ class ProjectService:
                 db,
                 actor,
                 ctx,
-                "Only the Sector Manager of this project's sector may change its members.",
+                "Only the Sector Manager of this project's sector may change its members or close it.",
                 metadata={"project_id": project.id, "project_sector": project.department_code},
             )
 
@@ -1055,6 +1142,8 @@ class ProjectService:
                 payload={
                     "access_request_id": request.id,
                     "project_id": request.project_id,
+                    "resource_kind": resource.kind,
+                    "resource_ref": resource.ref,
                     "target_user_id": request.target_user_id,
                     "requested_by_user_id": request.requested_by_user_id,
                 },
@@ -1188,6 +1277,9 @@ class ProjectService:
                 payload={
                     "access_request_id": request.id,
                     "project_id": request.project_id,
+                    "resource_kind": resource.kind,
+                    "resource_ref": resource.ref,
+                    "review_note": note,
                     "target_user_id": request.target_user_id,
                     "requested_by_user_id": request.requested_by_user_id,
                 },
@@ -1195,6 +1287,86 @@ class ProjectService:
             )
         )
         return self._serialize_access_request(db, request)
+
+    # ---------- Tool accounts: IT views and corrects (US30) ----------
+
+    def _serialize_identity(self, i: ExternalIdentity) -> ExternalIdentityOut:
+        return ExternalIdentityOut(
+            id=i.id,
+            user_id=i.user_id,
+            provider=ExternalProvider(i.provider),
+            handle=i.handle,
+            email=i.email,
+            status=ExternalIdentityStatus(i.status),
+            created_at=_as_utc(i.created_at) or _utcnow(),
+        )
+
+    def list_external_identities(
+        self, db: Session, actor_user_id: str, user_id: str, ctx: RequestContext
+    ) -> list[ExternalIdentityOut]:
+        actor = self._get_actor_summary(db, actor_user_id)
+        if not actor.is_it:
+            self._deny(db, actor, ctx, "Only IT may view recorded tool accounts.", target_user_id=user_id)
+        return [self._serialize_identity(i) for i in project_repo.list_identities(db, user_id=user_id)]
+
+    def update_external_identity(
+        self,
+        db: Session,
+        actor_user_id: str,
+        identity_id: str,
+        payload: ExternalIdentityUpdateRequest,
+        ctx: RequestContext,
+    ) -> ExternalIdentityOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        if not actor.is_it:
+            self._deny(
+                db, actor, ctx, "Only IT may correct a recorded tool account.",
+                metadata={"external_identity_id": identity_id},
+            )
+        identity = project_repo.get_identity(db, identity_id)
+        if identity is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tool account not found.")
+        if identity.status != ExternalIdentityStatus.LINKED.value:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"This tool account is {identity.status}.")
+        provider = identity.provider
+        # Same normalisation and clash checks as _link_identity.
+        handle = normalize_handle(provider, payload.handle) if payload.handle is not None else identity.handle
+        if not handle:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Enter the person's {provider} account.")
+        clash = project_repo.find_identity_by_handle(db, provider=provider, handle=handle)
+        if clash is not None and clash.id != identity.id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"The {provider} account '{handle}' is already linked to another person.",
+            )
+        email = payload.email.lower() if payload.email else identity.email
+        if email:
+            owner = project_repo.get_linked_identity_by_email(db, provider=provider, email=email)
+            if owner is not None and owner.user_id != identity.user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT, detail="This email is already linked to another person."
+                )
+        before = {"handle": identity.handle, "email": identity.email}
+        identity.handle, identity.email = handle, email
+        identity_contract.record_audit_log(
+            db,
+            event_type="external_identity.corrected",
+            status="success",
+            detail=(
+                f"Corrected {provider} account: handle '{before['handle']}' -> '{handle}', "
+                f"email {before['email'] or 'none'} -> {email or 'none'}"
+            ),
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            target_user_id=identity.user_id,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={"external_identity_id": identity.id, "provider": provider, "before": before,
+                           "after": {"handle": handle, "email": email}},
+        )
+        db.commit()
+        db.refresh(identity)
+        return self._serialize_identity(identity)
 
     def _link_identity(
         self,

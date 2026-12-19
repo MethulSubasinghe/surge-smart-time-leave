@@ -1,4 +1,5 @@
 from datetime import date
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
@@ -64,8 +65,12 @@ def submit_timesheet(
 
 
 @router.get("/api/timesheets/approvals", response_model=list[ApprovalOut])
-def list_my_approvals(actor: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return timesheet_service.list_approvals(db, actor.id)
+def list_my_approvals(
+    status_filter: Literal["pending", "approved"] = Query("pending", alias="status"),
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return timesheet_service.list_approvals(db, actor.id, status_filter)
 
 
 @router.post("/api/timesheets/approvals/{approval_id}/approve", response_model=ApprovalDecisionOut)
@@ -87,3 +92,14 @@ def return_timesheet(
     ctx: RequestContext = Depends(get_request_context),
 ):
     return timesheet_service.return_sheet(db, actor.id, approval_id, payload, ctx)
+
+
+@router.post("/api/timesheets/{timesheet_id}/reopen", response_model=ApprovalDecisionOut)
+def reopen_timesheet(
+    timesheet_id: str,
+    payload: ReturnRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return timesheet_service.reopen(db, actor.id, timesheet_id, payload, ctx)

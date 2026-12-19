@@ -19,6 +19,7 @@ import {
   ROLE_LABELS,
   type PrivacySettings,
   type SessionInfo,
+  type SourceInfo,
 } from "../../shared/types";
 import { useAuth } from "../auth/AuthContext";
 
@@ -27,6 +28,8 @@ export const AccountSecurityPage: React.FC = () => {
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [privacy, setPrivacy] = useState<PrivacySettings | null>(user?.privacy ?? null);
   const [savingPrivacy, setSavingPrivacy] = useState(false);
+  const [sources, setSources] = useState<SourceInfo[]>([]);
+  const [sourcesError, setSourcesError] = useState<string | null>(null);
 
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -44,6 +47,20 @@ export const AccountSecurityPage: React.FC = () => {
       setSessions([]);
     }
   }, []);
+
+  const loadSources = useCallback(async () => {
+    try {
+      setSources(await apiRequest<SourceInfo[]>("/api/integrations/sources/me"));
+      setSourcesError(null);
+    } catch (err) {
+      setSources([]);
+      setSourcesError(err instanceof ApiError ? err.detail : "Unable to load where your suggestions come from.");
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSources();
+  }, [loadSources]);
 
   useEffect(() => {
     void loadSessions();
@@ -65,7 +82,7 @@ export const AccountSecurityPage: React.FC = () => {
         body: JSON.stringify({ [key]: value }),
       });
       setPrivacy(updated);
-      await refreshUser();
+      await Promise.all([refreshUser(), loadSources()]);
       setMessage("Privacy preferences saved.");
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : "Failed to update privacy setting.");
@@ -276,6 +293,50 @@ export const AccountSecurityPage: React.FC = () => {
                 ))}
               </div>
             </div>
+          )}
+
+          {/* Where suggestions come from (US15-01): read-only, per source */}
+          {(sources.length > 0 || sourcesError) && (
+            <section aria-labelledby="sources-title" className="bg-white rounded-2xl border border-neutral-200/90 p-6">
+              <h2 id="sources-title" className="font-display text-base font-bold text-[#171717] mb-1">
+                Where your suggestions come from
+              </h2>
+              <p className="text-xs text-neutral-500 mb-4">
+                What each work tool sends, why, and when it last sent something. Only you see the details.
+              </p>
+              {sourcesError && (
+                <p role="alert" className="text-xs text-[#E91D27]">{sourcesError}</p>
+              )}
+              <dl className="divide-y divide-neutral-100">
+                {sources.map((src) => (
+                  <div key={src.source} className="py-3 text-xs space-y-1">
+                    <dt className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold text-[#171717]">
+                        {{ github: "GitHub", jira: "Jira", calendar: "Calendar" }[src.source]}
+                      </span>
+                      <span
+                        className={`text-[10px] px-1.5 py-0.5 rounded ${
+                          src.enabled ? "bg-emerald-50 text-emerald-700" : "bg-neutral-100 text-neutral-600"
+                        }`}
+                      >
+                        {src.enabled ? "on" : "off"}
+                      </span>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-neutral-100 text-neutral-600">
+                        {src.has_demo_data ? "demo data" : "live"}
+                      </span>
+                    </dt>
+                    <dd className="text-neutral-600">{src.purpose}</dd>
+                    <dd className="text-neutral-600">
+                      <span className="font-semibold">Fields collected:</span> {src.fields_collected.join(", ")}
+                    </dd>
+                    <dd className="text-neutral-600">
+                      <span className="font-semibold">Last import:</span>{" "}
+                      {src.last_import_at ? new Date(src.last_import_at).toLocaleString() : "never"}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            </section>
           )}
         </div>
 

@@ -160,7 +160,7 @@ export const EMPLOYMENT_DEFAULTS: Record<EmploymentType, { hours: number; label:
   consultant: { hours: 40, label: "Consultant", paidLeave: false },
 };
 
-export type ProjectStatus = "pending_approval" | "active" | "rejected" | "cancelled";
+export type ProjectStatus = "pending_approval" | "active" | "rejected" | "cancelled" | "closed";
 
 export interface ProjectManagerOption {
   id: string;
@@ -323,7 +323,7 @@ export interface TimesheetSubmitProblems {
 
 // ---------- Evidence (backend/app/modules/integrations/schemas.py) ----------
 
-export type EvidenceMatchStatus = "matched" | "needs_project" | "ambiguous" | "dismissed";
+export type EvidenceMatchStatus = "matched" | "needs_project" | "ambiguous" | "dismissed" | "internal";
 
 export interface Evidence {
   id: string;
@@ -341,6 +341,34 @@ export interface Evidence {
   project_id: string | null;
   match_status: EvidenceMatchStatus;
   is_demo: boolean;
+}
+
+// GET /api/integrations/sources/me: the employee's own view of each source.
+export interface SourceInfo {
+  source: Evidence["source"];
+  enabled: boolean;
+  fields_collected: string[];
+  purpose: string;
+  last_import_at: string | null;
+  has_demo_data: boolean;
+}
+
+// GET /api/integrations/unknown-accounts (IT only): counts, nothing else.
+export interface UnknownAccountCount {
+  day: string;
+  source: Evidence["source"];
+  count: number;
+}
+
+// GET /api/external-identities?user_id= (IT only).
+export interface ExternalIdentity {
+  id: string;
+  user_id: string;
+  provider: "github" | "jira";
+  handle: string;
+  email: string | null;
+  status: "linked" | "revoked";
+  created_at: string;
 }
 
 export interface CalendarImportResult {
@@ -377,6 +405,7 @@ export interface Approval {
   id: string;
   timesheet_id: string;
   stage: "project" | "final";
+  user_id: string;
   employee_name: string;
   week_start: string;
   status: TimesheetStatus;
@@ -389,6 +418,13 @@ export interface ApprovalDecision {
   decision: string;
   timesheet_id: string;
   timesheet_status: TimesheetStatus;
+}
+
+// Approver view of a person's week (integrations/schemas.py): booleans only, never event detail.
+export interface EvidencePresence {
+  user_id: string;
+  week_start: string;
+  projects: { project_id: string; project_code: string; days: { day: string; has_evidence: boolean }[] }[];
 }
 
 // ---------- Notifications (notifications/schemas.py) ----------

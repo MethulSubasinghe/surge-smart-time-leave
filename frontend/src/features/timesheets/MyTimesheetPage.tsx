@@ -70,6 +70,7 @@ const MATCH_LABELS: Record<EvidenceMatchStatus, string> = {
   needs_project: "Needs a project",
   ambiguous: "More than one project fits",
   dismissed: "Dismissed",
+  internal: "Internal",
 };
 
 const sourceLabel = (ln: TimesheetLine) =>
@@ -104,6 +105,7 @@ export const MyTimesheetPage: React.FC = () => {
   const [showAdd, setShowAdd] = useState(false);
   const [form, setForm] = useState(EMPTY_FORM);
   const [assignChoice, setAssignChoice] = useState<Record<string, string>>({});
+  const [openEvidence, setOpenEvidence] = useState<string | null>(null);
 
   // isLive lets the week effect drop a response that arrives after the user moved to another week.
   const loadData = useCallback(async (isLive: () => boolean = () => true) => {
@@ -215,7 +217,7 @@ export const MyTimesheetPage: React.FC = () => {
     }
   };
 
-  const assignEvidence = (id: string, body: { project_id: string } | { dismiss: true }) =>
+  const assignEvidence = (id: string, body: { project_id: string } | { dismiss: true } | { internal: true }) =>
     run(async () => {
       await apiRequest<Evidence>(`/api/integrations/evidence/${id}/assign`, {
         method: "POST",
@@ -446,6 +448,30 @@ export const MyTimesheetPage: React.FC = () => {
                               ))}
                             </div>
                             {ln.note && <div className="text-neutral-500 mt-1">{ln.note}</div>}
+                            {ln.evidence_ids.length > 0 && (
+                              <button
+                                type="button"
+                                aria-expanded={openEvidence === ln.id}
+                                aria-controls={`line-evidence-${ln.id}`}
+                                onClick={() => setOpenEvidence(openEvidence === ln.id ? null : ln.id)}
+                                className="mt-1 text-[11px] font-semibold text-neutral-600 underline hover:text-[#171717] cursor-pointer"
+                              >
+                                {openEvidence === ln.id ? "Hide" : "Show"} evidence ({ln.evidence_ids.length})
+                              </button>
+                            )}
+                            {openEvidence === ln.id && (
+                              <ul id={`line-evidence-${ln.id}`} className="mt-1 space-y-1">
+                                {evidence
+                                  .filter((ev) => ln.evidence_ids.includes(ev.id))
+                                  .map((ev) => (
+                                    <li key={ev.id} className="text-neutral-600">
+                                      <span className="font-semibold capitalize">{ev.source}</span>
+                                      <span className="tabular-nums"> · {whenLabel(ev.occurred_at)}</span>
+                                      {ev.detail && <span> · {ev.detail}</span>}
+                                    </li>
+                                  ))}
+                              </ul>
+                            )}
                           </td>
                           {days.map((d) => (
                             <td key={d.day} className={`px-2 py-2 text-center tabular-nums align-top ${removed ? "opacity-50" : ""}`}>
@@ -583,7 +609,7 @@ export const MyTimesheetPage: React.FC = () => {
               <div>
                 <h2 className="font-display text-base font-bold text-[#171717]">This week's evidence</h2>
                 <p className="text-xs text-neutral-500 mt-0.5">
-                  Only you see these details. Place unmatched items on a project or dismiss them.
+                  Only you see these details. Place unmatched items on a project, mark them Internal or dismiss them.
                 </p>
               </div>
               <label className={`${smallButton} inline-flex items-center gap-1.5 focus-within:ring-2 focus-within:ring-[#171717]`}>
@@ -675,6 +701,14 @@ export const MyTimesheetPage: React.FC = () => {
                                     </button>
                                   </>
                                 )}
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void assignEvidence(ev.id, { internal: true })}
+                                  className={smallButton}
+                                >
+                                  Mark Internal
+                                </button>
                                 <button
                                   type="button"
                                   disabled={busy}

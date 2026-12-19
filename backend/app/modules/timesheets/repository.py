@@ -3,7 +3,7 @@ from datetime import date
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.modules.timesheets.models import ApprovalDecision, GroupApproval, Timesheet, TimesheetLine
+from app.modules.timesheets.models import ApprovalDecision, GroupApproval, Timesheet, TimesheetLine, TimesheetStatus
 
 
 class TimesheetRepository:
@@ -42,6 +42,23 @@ class TimesheetRepository:
             GroupApproval.approver_user_id == approver_user_id,
             GroupApproval.decision == ApprovalDecision.PENDING.value,
         )
+        return list(db.scalars(stmt).all())
+
+    def list_approved_finals(self, db: Session, *, approver_user_id: str | None, limit: int = 50) -> list[GroupApproval]:
+        """Final steps of currently approved sheets, most recent week first; None means every approver."""
+        stmt = (
+            select(GroupApproval)
+            .join(Timesheet, Timesheet.id == GroupApproval.timesheet_id)
+            .where(
+                GroupApproval.project_id.is_(None),
+                GroupApproval.decision == ApprovalDecision.APPROVED.value,
+                Timesheet.status == TimesheetStatus.APPROVED.value,
+            )
+            .order_by(Timesheet.week_start.desc(), GroupApproval.decided_at.desc())
+            .limit(limit)
+        )
+        if approver_user_id is not None:
+            stmt = stmt.where(GroupApproval.approver_user_id == approver_user_id)
         return list(db.scalars(stmt).all())
 
     def add(self, db: Session, row: Timesheet | TimesheetLine | GroupApproval) -> None:

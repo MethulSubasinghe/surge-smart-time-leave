@@ -1,11 +1,11 @@
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 from fastapi import HTTPException, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.dates import BUSINESS_TZ, business_today
+from app.core.dates import business_day_start, business_today
 from app.core.events import DomainEvent, event_bus
 from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
@@ -43,10 +43,6 @@ EDITABLE = {TimesheetStatus.DRAFT.value, TimesheetStatus.RETURNED.value}
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def _week_start_utc(week_start: date) -> datetime:
-    return datetime.combine(week_start, time.min, tzinfo=BUSINESS_TZ).astimezone(timezone.utc)
 
 
 def _week_days(week_start: date) -> list[date]:
@@ -126,6 +122,13 @@ def _source_label(ln: TimesheetLine) -> str:
     return "from activity"
 
 
+def _group_label(db: Session, project_id: str | None) -> str:
+    if project_id is None:
+        return "Internal"
+    project = projects_contract.get_project_summary(db, project_id)
+    return project.code if project else "an unknown project"
+
+
 def _pm_pending(rows: list[GroupApproval]) -> bool:
     return any(r.project_id is not None and r.decision == ApprovalDecision.PENDING.value for r in rows)
 
@@ -168,13 +171,19 @@ class TimesheetService:
         db.commit()
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
 
-    def _audit(self, db: Session, actor: UserSummaryDTO, ctx: RequestContext, event_type: str, metadata: dict) -> None:
+    def _audit(
+        self, db: Session, actor: UserSummaryDTO, ctx: RequestContext, event_type: str, sheet: Timesheet,
+        detail: str, metadata: dict,
+    ) -> None:
+        """detail is read by auditors: hours, days, project codes and reasons only, never line notes or titles."""
         identity_contract.record_audit_log(
             db,
             event_type=event_type,
             status="success",
+            detail=detail,
             actor_user_id=actor.id,
             actor_email=actor.email,
+            target_user_id=sheet.user_id,  # the employee, so the audit viewer can filter by person
             ip_address=ctx.ip_address,
             user_agent=ctx.user_agent,
             metadata_json=metadata,
@@ -226,7 +235,7 @@ class TimesheetService:
 
     def _sync_suggestions(self, db: Session, actor: UserSummaryDTO, sheet: Timesheet) -> None:
         """Rebuild the week from evidence; lines the employee touched stay, untouched suggestions follow the evidence."""
-        start = _week_start_utc(sheet.week_start)
+        start = business_day_start(sheet.week_start)
         end = start + timedelta(days=7)
         # From 7 days earlier, so a Jira window opened last week still fills this one (suggestions.py).
         evidence = integrations_contract.list_evidence_for_user(
@@ -234,7 +243,7 @@ class TimesheetService:
         )
         now = _utcnow()
         week = build_suggestions(
-            [_item(e) for e in evidence if e.match_status == "matched" and e.occurred_at < now],
+            [_item(e) for e in evidence if e.match_status in ("matched", "internal") and e.occurred_at < now],
             week_start=sheet.week_start,
             weekly_capacity_hours=actor.weekly_capacity_hours,
             now=now if now < end else None,  # an unfinished week ends open Jira windows now
@@ -331,7 +340,9 @@ class TimesheetService:
             note=payload.note,
         )
         timesheet_repo.add(db, line)
-        self._audit(db, actor, ctx, "timesheet.line_added", {
+        self._audit(db, actor, ctx, "timesheet.line_added", sheet,
+                    f"Added {payload.hours:g}h of {line.type} on {payload.day.isoformat()} "
+                    f"to {_group_label(db, payload.project_id)}", {
             "timesheet_id": sheet.id, "line_id": line.id, "day": payload.day.isoformat(),
             "project_id": payload.project_id, "hours": str(payload.hours),
         })
@@ -369,7 +380,8 @@ class TimesheetService:
         line.hours, line.status = hours, new_status
         if payload.note is not None:
             line.note = payload.note
-        self._audit(db, actor, ctx, "timesheet.line_edited", {
+        self._audit(db, actor, ctx, "timesheet.line_edited", sheet,
+                    f"Line on {line.day.isoformat()} ({_group_label(db, line.project_id)}) set to {hours:g}h, {new_status}", {
             "timesheet_id": sheet.id, "line_id": line.id, "status": new_status, "hours": str(hours),
             "was_hours": str(line.was_hours) if line.was_hours is not None else None,
         })
@@ -419,7 +431,8 @@ class TimesheetService:
             timesheet_repo.add(db, step)
 
         sheet.status, sheet.submitted_at, sheet.return_reason = TimesheetStatus.SUBMITTED.value, _utcnow(), ""
-        self._audit(db, actor, ctx, "timesheet.submitted", {
+        self._audit(db, actor, ctx, "timesheet.submitted", sheet,
+                    f"Submitted the timesheet for the week of {sheet.week_start.isoformat()}", {
             "timesheet_id": sheet.id, "week_start": sheet.week_start.isoformat(),
             "acknowledge_under_cap": payload.acknowledge_under_cap,
         })
@@ -439,8 +452,11 @@ class TimesheetService:
 
     # ---------- Approvals (US10) ----------
 
-    def list_approvals(self, db: Session, actor_user_id: str) -> list[ApprovalOut]:
+    def list_approvals(self, db: Session, actor_user_id: str, status_filter: str = "pending") -> list[ApprovalOut]:
         actor = self._get_actor_summary(db, actor_user_id)
+        if status_filter == "approved":  # the final approver's history; Leadership sees every approved sheet
+            steps = timesheet_repo.list_approved_finals(db, approver_user_id=None if actor.is_leadership else actor.id)
+            return [self._approval_out(db, step) for step in steps]
         items = []
         for step in timesheet_repo.list_pending_for_approver(db, approver_user_id=actor.id):
             if step.project_id is None and _pm_pending(timesheet_repo.list_approvals(db, timesheet_id=step.timesheet_id)):
@@ -466,6 +482,7 @@ class TimesheetService:
             id=step.id,
             timesheet_id=sheet.id,
             stage="final" if step.project_id is None else "project",
+            user_id=sheet.user_id,
             employee_name=employee.full_name if employee else "Unknown employee",
             week_start=sheet.week_start,
             status=TimesheetStatus(sheet.status),
@@ -505,12 +522,15 @@ class TimesheetService:
 
         if step.project_id is None:
             sheet.status = TimesheetStatus.APPROVED.value  # locked: no longer editable
-            self._audit(db, actor, ctx, "timesheet.approved", meta)
+            self._audit(db, actor, ctx, "timesheet.approved", sheet,
+                        f"Final approval of the timesheet for the week of {sheet.week_start.isoformat()}", meta)
             db.commit()
             _publish(db, "timesheets.approved", sheet, approval_id=step.id)
             return self._decision_out(step, sheet)
 
-        self._audit(db, actor, ctx, "timesheet.group_approved", meta)
+        self._audit(db, actor, ctx, "timesheet.group_approved", sheet,
+                    f"Approved the {_group_label(db, step.project_id)} hours of the timesheet for the week of "
+                    f"{sheet.week_start.isoformat()}", meta)
         all_pms_done = not _pm_pending(steps)
         if all_pms_done:
             sheet.status = TimesheetStatus.PM_APPROVED.value
@@ -535,12 +555,50 @@ class TimesheetService:
                 other.decision = ApprovalDecision.SUPERSEDED.value
         step.decision, step.note, step.decided_at = ApprovalDecision.RETURNED.value, reason, now
         sheet.status, sheet.return_reason = TimesheetStatus.RETURNED.value, reason
-        self._audit(db, actor, ctx, "timesheet.returned", {
+        self._audit(db, actor, ctx, "timesheet.returned", sheet,
+                    f"Returned the timesheet for the week of {sheet.week_start.isoformat()}"
+                    f"{'' if step.project_id is None else ' from the ' + _group_label(db, step.project_id) + ' step'}: {reason}", {
             "timesheet_id": sheet.id, "approval_id": step.id, "project_id": step.project_id, "reason": reason,
         })
         db.commit()
         _publish(db, "timesheets.returned", sheet, approval_id=step.id, reason=reason)
         return self._decision_out(step, sheet)
+
+    def reopen(
+        self, db: Session, actor_user_id: str, timesheet_id: str, payload: ReturnRequest, ctx: RequestContext
+    ) -> ApprovalDecisionOut:
+        """An approved sheet goes back to the employee as returned; resubmission starts a fresh chain (US10)."""
+        actor = self._get_actor_summary(db, actor_user_id)
+        sheet = timesheet_repo.get(db, timesheet_id, for_update=True)
+        if sheet is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Timesheet not found.")
+        steps = timesheet_repo.list_approvals(db, timesheet_id=sheet.id)
+        # The live final step (pending before approval), so its approver gets 409 rather than 403 on an unapproved sheet.
+        final = next((s for s in steps if s.project_id is None and s.decision in (
+            ApprovalDecision.APPROVED.value, ApprovalDecision.PENDING.value)), None)
+        if sheet.user_id == actor.id or not (actor.is_leadership or (final and final.approver_user_id == actor.id)):
+            self._deny(db, actor, ctx, "Only the final approver or Leadership may reopen someone's approved timesheet.",
+                       metadata={"timesheet_id": sheet.id})
+        if sheet.status != TimesheetStatus.APPROVED.value or final is None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail=f"Only an approved timesheet can be reopened; this one is {sheet.status}.")
+        reason = payload.reason.strip()
+        if not reason:
+            raise _unprocessable("A reason is required to reopen a timesheet.")
+
+        for other in steps:  # the approved chain no longer counts; the rows stay as history
+            if other.decision == ApprovalDecision.APPROVED.value:
+                other.decision = ApprovalDecision.SUPERSEDED.value
+        sheet.status, sheet.return_reason = TimesheetStatus.RETURNED.value, reason
+        self._audit(db, actor, ctx, "timesheet.reopened", sheet,
+                    f"Reopened the approved timesheet for the week of {sheet.week_start.isoformat()}: {reason}",
+                    {"timesheet_id": sheet.id, "approval_id": final.id, "reason": reason})
+        db.commit()
+        # The final step's id is new on every approval, so a second reopen of the same week still notifies.
+        _publish(db, "timesheets.reopened", sheet, approval_id=final.id, reason=reason)
+        # not the sheet: an approver never gets evidence ids
+        return ApprovalDecisionOut(id=final.id, decision="reopened", timesheet_id=sheet.id,
+                                   timesheet_status=TimesheetStatus(sheet.status))
 
 
 timesheet_service = TimesheetService()

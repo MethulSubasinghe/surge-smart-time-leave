@@ -10,9 +10,11 @@ from app.modules.identity.router import get_current_user, get_request_context
 from app.modules.identity.service import RequestContext
 from app.modules.integrations.schemas import (
     CalendarImportOut,
+    DiscardedCountOut,
     EvidenceAssignRequest,
     EvidenceOut,
     EvidencePresenceOut,
+    SourceInfoOut,
 )
 from app.modules.integrations.service import CALENDAR_MAX_BYTES, integrations_service
 
@@ -72,6 +74,24 @@ def assign_evidence(
     ctx: RequestContext = Depends(get_request_context),
 ):
     return integrations_service.assign_evidence(db, actor.id, activity_id, payload, ctx)
+
+
+@router.get("/api/integrations/sources/me", response_model=list[SourceInfoOut])
+def list_my_sources(actor: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return integrations_service.list_my_sources(db, actor.id)
+
+
+# ---------- IT: unknown tool accounts (daily counts only) ----------
+
+
+@router.get("/api/integrations/unknown-accounts", response_model=list[DiscardedCountOut])
+def list_unknown_account_counts(
+    since: date | None = Query(default=None),
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return integrations_service.list_unknown_account_counts(db, actor.id, since, ctx)
 
 
 # ---------- Manager-safe presence (no detail, no counts) ----------

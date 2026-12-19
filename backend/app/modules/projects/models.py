@@ -21,6 +21,7 @@ class ProjectStatus(str, Enum):
     ACTIVE = "active"
     REJECTED = "rejected"
     CANCELLED = "cancelled"
+    CLOSED = "closed"  # was active; memberships ended on the closing day (US21)
 
 
 class MembershipStatus(str, Enum):

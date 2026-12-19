@@ -97,6 +97,9 @@ def test_tc11_tc12_request_review_identities_and_events(test_env):
     assert captured[-1].payload == {
         "access_request_id": ids["nova-staging"],
         "project_id": atlas["id"],
+        "resource_kind": "test_environment",
+        "resource_ref": "nova-staging",
+        "review_note": "VPN account pending",
         "target_user_id": daniel_id,
         "requested_by_user_id": alex["user"]["id"],
     }

@@ -51,6 +51,10 @@ const STATUS_META: Record<ProjectStatus, { label: string; className: string }> =
     label: "Cancelled",
     className: "bg-neutral-100 text-neutral-600 border border-neutral-200",
   },
+  closed: {
+    label: "Closed",
+    className: "bg-neutral-100 text-neutral-600 border border-neutral-200",
+  },
 };
 
 type ProjectsSubTab = "queue" | "all";
@@ -78,6 +82,9 @@ export const ProjectsPage: React.FC = () => {
   } | null>(null);
   const [reassignTarget, setReassignTarget] = useState<Project | null>(null);
   const [teamTarget, setTeamTarget] = useState<Project | null>(null);
+  const [closeTarget, setCloseTarget] = useState<Project | null>(null);
+  const [closeReason, setCloseReason] = useState("");
+  const [closeError, setCloseError] = useState<string | null>(null);
 
   // Create form state
   const [createForm, setCreateForm] = useState({
@@ -246,6 +253,27 @@ export const ProjectsPage: React.FC = () => {
       await loadData();
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : "Failed to reassign Project Manager.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCloseProject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!closeTarget) return;
+    setBusy(true);
+    setCloseError(null);
+    setNotice(null);
+    try {
+      const closed = await apiRequest<Project>(`/api/projects/${closeTarget.id}/close`, {
+        method: "POST",
+        body: JSON.stringify({ reason: closeReason.trim() }),
+      });
+      setCloseTarget(null);
+      setNotice(`Closed project ${closed.code}. Its memberships ended today.`);
+      await loadData();
+    } catch (err) {
+      setCloseError(err instanceof ApiError ? err.detail : "Failed to close the project.");
     } finally {
       setBusy(false);
     }
@@ -433,6 +461,7 @@ export const ProjectsPage: React.FC = () => {
               <option value="active">Active</option>
               <option value="rejected">Rejected</option>
               <option value="cancelled">Cancelled</option>
+              <option value="closed">Closed</option>
             </select>
           )}
         </div>
@@ -554,6 +583,23 @@ export const ProjectsPage: React.FC = () => {
                         Members &amp; Resources
                       </button>
                     )}
+
+                    {project.status === "active" &&
+                      isSectorManager &&
+                      project.department_code === currentUser.department_code && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCloseTarget(project);
+                            setCloseReason("");
+                            setCloseError(null);
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-full bg-white border border-neutral-200 hover:border-red-300 hover:text-[#E91D27] text-neutral-600 text-xs font-semibold px-3.5 py-2 transition cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          Close project
+                        </button>
+                      )}
 
                     {isSectorManager && project.status === "pending_approval" && (
                       <button
@@ -989,6 +1035,72 @@ export const ProjectsPage: React.FC = () => {
                   className="rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-5 py-2 transition cursor-pointer disabled:opacity-50"
                 >
                   {busy ? "Saving..." : "Save Assignment"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Close an active project (US21) */}
+      {closeTarget && (
+        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="close-project-title"
+            onKeyDown={(e) => e.key === "Escape" && setCloseTarget(null)}
+            className="bg-white rounded-2xl border border-neutral-200 max-w-md w-full p-6 shadow-xl"
+          >
+            <div className="flex items-center justify-between mb-3">
+              <h2 id="close-project-title" className="font-display text-lg font-bold text-[#171717]">
+                Close project {closeTarget.code}
+              </h2>
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => setCloseTarget(null)}
+                className="p-1.5 rounded-full hover:bg-neutral-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-neutral-500 mb-4">
+              Every membership of {closeTarget.name} ends today.
+            </p>
+            {closeError && (
+              <div role="alert" className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-[#E91D27] mb-4">
+                {closeError}
+              </div>
+            )}
+            <form onSubmit={handleCloseProject} className="space-y-4">
+              <label className="block text-xs font-semibold text-neutral-700">
+                Reason (required)
+                <textarea
+                  rows={3}
+                  autoFocus
+                  required
+                  minLength={3}
+                  maxLength={500}
+                  value={closeReason}
+                  onChange={(e) => setCloseReason(e.target.value)}
+                  className="w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs font-normal mt-1 focus:outline-none focus:border-[#171717]"
+                />
+              </label>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCloseTarget(null)}
+                  className="rounded-full border border-neutral-200 px-4 py-2 text-xs font-semibold text-neutral-600 hover:bg-neutral-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="rounded-full bg-[#E91D27] hover:bg-red-700 text-white text-xs font-semibold px-5 py-2 transition cursor-pointer disabled:opacity-50"
+                >
+                  {busy ? "Saving..." : "Close project"}
                 </button>
               </div>
             </form>

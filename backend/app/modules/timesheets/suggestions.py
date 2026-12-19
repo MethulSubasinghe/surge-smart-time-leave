@@ -45,7 +45,7 @@ class EvidenceItem:
 
     id: str
     kind: str  # commit | pull_request | review | issue_transition | meeting
-    project_id: str | None
+    project_id: str | None  # None = Internal (the employee placed it there)
     start: datetime  # ActivityLog.occurred_at
     end: datetime | None = None  # meetings only
     response: str | None = None  # meetings only
@@ -58,7 +58,7 @@ class EvidenceItem:
 @dataclass(frozen=True)
 class SuggestedLine:
     day: date
-    project_id: str
+    project_id: str | None  # None = Internal
     type: str  # client meeting | development
     source: str  # calendar | jira | github
     hours: Decimal
@@ -133,13 +133,14 @@ def build_suggestions(
 ) -> dict[date, DaySuggestion]:
     """Suggestions for each day of the Saturday-Friday week.
 
+    Pass only evidence placed on a project or on Internal (project_id None): needs_project,
+    ambiguous and dismissed rows must stay out, so their time is Unassigned.
+
     Days outside the week are dropped, but a Jira window opened before week_start still fills
     the week, so the caller must load evidence from 7 days before week_start. `now` ends windows
     still In Progress (default: the week's Friday at the end of working hours).
     """
     # shortcut: a window opened more than 7 days before week_start is missed, load from its opener if that matters.
-    # Evidence with no project (needs_project / ambiguous) stays out, so its time is Unassigned.
-    items = [i for i in items if i.project_id]
     weekday_cap = int(Decimal(str(weekly_capacity_hours)) * 3600 / 5 / QUARTER)  # whole quarters, floored
 
     days = [week_start + timedelta(days=n) for n in range(7)]

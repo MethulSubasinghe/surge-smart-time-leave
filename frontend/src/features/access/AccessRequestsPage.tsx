@@ -1,7 +1,13 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { KeyRound, X } from "lucide-react";
 import { ApiError, apiRequest } from "../../shared/api/client";
-import { RESOURCE_KIND_LABELS, type AccessRequest } from "../../shared/types";
+import {
+  RESOURCE_KIND_LABELS,
+  type AccessRequest,
+  type ExternalIdentity,
+  type UnknownAccountCount,
+  type User,
+} from "../../shared/types";
 
 type Decision = "approve" | "reject";
 
@@ -172,6 +178,9 @@ export const AccessRequestsPage: React.FC = () => {
         </table>
       </div>
 
+      <UnknownAccountsPanel />
+      <ToolAccountsPanel />
+
       {modal && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
           <div
@@ -278,5 +287,280 @@ export const AccessRequestsPage: React.FC = () => {
         </div>
       )}
     </div>
+  );
+};
+
+const SOURCE_LABELS: Record<string, string> = { github: "GitHub", jira: "Jira", calendar: "Calendar" };
+
+// US17-07: events from tool accounts nobody recorded. Counts only; the events themselves are not kept.
+const UnknownAccountsPanel: React.FC = () => {
+  const [rows, setRows] = useState<UnknownAccountCount[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    apiRequest<UnknownAccountCount[]>("/api/integrations/unknown-accounts")
+      .then(setRows)
+      .catch((err) => setError(err instanceof ApiError ? err.detail : "Unable to load unknown account counts."));
+  }, []);
+
+  const total = (rows ?? []).reduce((sum, r) => sum + r.count, 0);
+  return (
+    <section aria-labelledby="unknown-accounts-title" className="bg-white rounded-2xl border border-neutral-200/90 overflow-x-auto">
+      <div className="p-4 border-b border-neutral-200">
+        <h2 id="unknown-accounts-title" className="font-display text-base font-bold text-[#171717]">
+          Unknown accounts (last 30 days)
+        </h2>
+        <p className="text-xs text-neutral-500 mt-0.5">
+          Events from GitHub or Jira accounts that are not linked to anyone. Only the daily count is kept.
+          {rows && ` ${total} in total.`}
+        </p>
+      </div>
+      {error ? (
+        <div role="alert" className="p-4 text-xs text-[#E91D27]">{error}</div>
+      ) : rows === null ? (
+        <div className="p-4 text-xs text-neutral-500">Loading...</div>
+      ) : rows.length === 0 ? (
+        <div className="p-4 text-xs text-neutral-500">No events from unknown accounts.</div>
+      ) : (
+        <table className="w-full text-xs">
+          <thead className="bg-[#F7F7F8] text-left text-[11px] uppercase tracking-wider text-neutral-500">
+            <tr>
+              <th className="px-4 py-2 font-semibold">Day</th>
+              <th className="px-4 py-2 font-semibold">Source</th>
+              <th className="px-4 py-2 font-semibold text-right">Events</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-neutral-100">
+            {rows.map((r) => (
+              <tr key={`${r.day}-${r.source}`}>
+                <td className="px-4 py-2 tabular-nums">{r.day}</td>
+                <td className="px-4 py-2">{SOURCE_LABELS[r.source] ?? r.source}</td>
+                <td className="px-4 py-2 text-right tabular-nums font-semibold">{r.count}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </section>
+  );
+};
+
+// US30: IT looks up a person's recorded tool accounts and corrects a handle or email.
+const ToolAccountsPanel: React.FC = () => {
+  const [users, setUsers] = useState<User[]>([]);
+  const [userId, setUserId] = useState("");
+  const [accounts, setAccounts] = useState<ExternalIdentity[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [editing, setEditing] = useState<ExternalIdentity | null>(null);
+  const [handle, setHandle] = useState("");
+  const [email, setEmail] = useState("");
+  const [dialogError, setDialogError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    apiRequest<User[]>("/api/users")
+      .then(setUsers)
+      .catch((err) => setError(err instanceof ApiError ? err.detail : "Unable to load people."));
+  }, []);
+
+  // isLive drops a response that lands after the user picked another person.
+  const loadAccounts = useCallback(async (isLive: () => boolean = () => true) => {
+    setError(null);
+    setNotice(null);
+    if (!userId) {
+      setAccounts(null);
+      return;
+    }
+    try {
+      const data = await apiRequest<ExternalIdentity[]>(`/api/external-identities?user_id=${encodeURIComponent(userId)}`);
+      if (isLive()) setAccounts(data);
+    } catch (err) {
+      if (!isLive()) return;
+      setAccounts(null);
+      setError(err instanceof ApiError ? err.detail : "Unable to load tool accounts.");
+    }
+  }, [userId]);
+
+  useEffect(() => {
+    let live = true;
+    void loadAccounts(() => live);
+    return () => {
+      live = false;
+    };
+  }, [loadAccounts]);
+
+  const openEdit = (a: ExternalIdentity) => {
+    setEditing(a);
+    setHandle(a.handle);
+    setEmail(a.email ?? "");
+    setDialogError(null);
+    setNotice(null);
+  };
+
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editing) return;
+    setBusy(true);
+    setDialogError(null);
+    try {
+      const saved = await apiRequest<ExternalIdentity>(`/api/external-identities/${editing.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ handle: handle.trim() || undefined, email: email.trim() || undefined }),
+      });
+      setEditing(null);
+      await loadAccounts(); // clears the notice, so set it after
+      setNotice(`Saved the ${SOURCE_LABELS[saved.provider]} account '${saved.handle}'.`);
+    } catch (err) {
+      setDialogError(err instanceof ApiError ? err.detail : "Failed to save the tool account.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section aria-labelledby="tool-accounts-title" className="bg-white rounded-2xl border border-neutral-200/90 overflow-x-auto">
+      <div className="p-4 border-b border-neutral-200 flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3">
+        <div>
+          <h2 id="tool-accounts-title" className="font-display text-base font-bold text-[#171717]">Tool accounts</h2>
+          <p className="text-xs text-neutral-500 mt-0.5">
+            The GitHub and Jira accounts recorded for a person. Correct a handle or email that was entered wrongly.
+          </p>
+        </div>
+        <label className="block text-xs font-semibold text-neutral-700 sm:w-72">
+          Person
+          <select
+            value={userId}
+            onChange={(e) => setUserId(e.target.value)}
+            className={`${inputClass} mt-1 font-normal bg-white`}
+          >
+            <option value="">Choose a person</option>
+            {users.map((u) => (
+              <option key={u.id} value={u.id}>
+                {u.full_name} ({u.email})
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      {error && <div role="alert" className="p-4 text-xs text-[#E91D27]">{error}</div>}
+      {notice && <div className="px-4 pt-4 text-xs text-emerald-800">{notice}</div>}
+      {accounts && (
+        accounts.length === 0 ? (
+          <div className="p-4 text-xs text-neutral-500">No tool accounts recorded for this person.</div>
+        ) : (
+          <table className="w-full text-xs">
+            <thead className="bg-[#F7F7F8] text-left text-[11px] uppercase tracking-wider text-neutral-500">
+              <tr>
+                <th className="px-4 py-2 font-semibold">Tool</th>
+                <th className="px-4 py-2 font-semibold">Account</th>
+                <th className="px-4 py-2 font-semibold">Email</th>
+                <th className="px-4 py-2 font-semibold">Status</th>
+                <th className="px-4 py-2 font-semibold text-right">
+                  <span className="sr-only">Actions</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-neutral-100">
+              {accounts.map((a) => (
+                <tr key={a.id}>
+                  <td className="px-4 py-2">{SOURCE_LABELS[a.provider]}</td>
+                  <td className="px-4 py-2 font-mono">{a.handle}</td>
+                  <td className="px-4 py-2">{a.email ?? "-"}</td>
+                  <td className="px-4 py-2 capitalize">{a.status}</td>
+                  <td className="px-4 py-2 text-right">
+                    {a.status === "linked" && (
+                      <button
+                        type="button"
+                        onClick={() => openEdit(a)}
+                        className="rounded-full border border-neutral-200 px-3 py-1 font-semibold text-neutral-600 hover:border-[#171717] hover:text-[#171717] cursor-pointer"
+                      >
+                        Edit
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )
+      )}
+
+      {editing && (
+        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="edit-tool-account-title"
+            onKeyDown={(e) => e.key === "Escape" && setEditing(null)}
+            className="bg-white rounded-2xl border border-neutral-200 max-w-md w-full p-6 shadow-xl"
+          >
+            <div className="flex items-center justify-between mb-3">
+              <h2 id="edit-tool-account-title" className="font-display text-lg font-bold text-[#171717]">
+                Correct {SOURCE_LABELS[editing.provider]} account
+              </h2>
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => setEditing(null)}
+                className="p-1.5 rounded-full hover:bg-neutral-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {dialogError && (
+              <div role="alert" className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-[#E91D27] mb-4">
+                {dialogError}
+              </div>
+            )}
+            <form onSubmit={save} className="space-y-4">
+              <label className="block text-xs font-semibold text-neutral-700">
+                {HANDLE_LABELS[editing.provider === "github" ? "github_repo" : "jira_project"]}
+                <input
+                  type="text"
+                  autoFocus
+                  maxLength={255}
+                  value={handle}
+                  onChange={(e) => setHandle(e.target.value)}
+                  className={`${inputClass} mt-1 font-normal font-mono`}
+                />
+                <span className="block font-normal text-neutral-500 mt-1">Leave blank to keep the current value</span>
+              </label>
+              <label className="block text-xs font-semibold text-neutral-700">
+                Commit email (optional)
+                <input
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  className={`${inputClass} mt-1 font-normal`}
+                />
+                <span className="block font-normal text-neutral-500 mt-1">Leave blank to keep the current value</span>
+              </label>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditing(null)}
+                  className="rounded-full border border-neutral-200 px-4 py-2 text-xs font-semibold text-neutral-600 hover:bg-neutral-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  // blank keeps the current value, so blank counts as unchanged
+                  disabled={
+                    busy ||
+                    ((!handle.trim() || handle.trim() === editing.handle) &&
+                      (!email.trim() || email.trim() === (editing.email ?? "")))
+                  }
+                  className="rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-5 py-2 transition cursor-pointer disabled:opacity-50"
+                >
+                  {busy ? "Saving..." : "Save"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </section>
   );
 };

@@ -36,6 +36,7 @@ class MatchStatus(str, Enum):
     NEEDS_PROJECT = "needs_project"
     AMBIGUOUS = "ambiguous"
     DISMISSED = "dismissed"
+    INTERNAL = "internal"  # the employee placed it on the Internal group (project_id None)
 
 
 class ActivityLog(Base):

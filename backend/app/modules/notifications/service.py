@@ -80,22 +80,43 @@ def _on_project_creation_requested(e: DomainEvent) -> None:
     )
 
 
+def _on_project_reviewed(e: DomainEvent) -> None:
+    """projects.project_approved / rejected: tell the sector manager who asked for it."""
+    message = (
+        f"Leadership confirmed project {e.payload['code']}; it is now active."
+        if e.name == "projects.project_approved"
+        else f"Leadership rejected project {e.payload['code']}: {e.payload['review_note']}"
+    )
+    notification_service.notify(
+        e.db, event=e.name, recipient_user_ids=[e.payload["created_by_user_id"]],
+        ref_type="project", ref_id=e.payload["project_id"], message=message, link="projects",
+    )
+
+
+def _resource(e: DomainEvent) -> str:
+    return f"{e.payload['resource_kind']} '{e.payload['resource_ref']}'"
+
+
 def _on_access_requested(e: DomainEvent) -> None:
     it_staff = identity_contract.list_department_employees(e.db, "it")
     notification_service.notify(
         e.db, event=e.name, recipient_user_ids=[u.id for u in it_staff],
         ref_type="access_request", ref_id=e.payload["access_request_id"],
-        message=f"New access request on {_project_code(e.db, e.payload['project_id'])}.", link="access_requests",
+        message=f"New access request for {_resource(e)} on {_project_code(e.db, e.payload['project_id'])}.",
+        link="access_requests",
     )
 
 
 def _on_access_decided(e: DomainEvent) -> None:
-    verdict = "approved" if e.name == "projects.access_granted" else "rejected"
+    code = _project_code(e.db, e.payload["project_id"])
+    message = (
+        f"IT approved your access request for {_resource(e)} on {code}."
+        if e.name == "projects.access_granted"
+        else f"IT rejected your access request for {_resource(e)} on {code}: {e.payload['review_note']}"
+    )
     notification_service.notify(
         e.db, event=e.name, recipient_user_ids=[e.payload["requested_by_user_id"]],
-        ref_type="access_request", ref_id=e.payload["access_request_id"],
-        message=f"IT {verdict} your access request on {_project_code(e.db, e.payload['project_id'])}.",
-        link="projects",
+        ref_type="access_request", ref_id=e.payload["access_request_id"], message=message, link="projects",
     )
 
 
@@ -113,13 +134,13 @@ def _on_timesheet_awaiting(e: DomainEvent) -> None:
 
 
 def _on_timesheet_decided(e: DomainEvent) -> None:
-    """timesheets.approved / returned: tell the employee."""
+    """timesheets.approved / returned / reopened: tell the employee."""
     week = e.payload["week_start"]
-    message = (
-        f"Your timesheet for the week of {week} was approved."
-        if e.name == "timesheets.approved"
-        else f"Your timesheet for the week of {week} was returned: {e.payload['reason']}"
-    )
+    message = {
+        "timesheets.approved": f"Your timesheet for the week of {week} was approved.",
+        "timesheets.returned": f"Your timesheet for the week of {week} was returned: {e.payload.get('reason')}",
+        "timesheets.reopened": f"Your approved timesheet for the week of {week} was reopened: {e.payload.get('reason')}",
+    }[e.name]
     notification_service.notify(
         e.db, event=e.name, recipient_user_ids=[e.payload["user_id"]],
         ref_type="timesheet_approval", ref_id=e.payload["approval_id"], message=message, link="timesheet",
@@ -128,6 +149,8 @@ def _on_timesheet_decided(e: DomainEvent) -> None:
 
 _SUBSCRIBERS = {
     "projects.creation_requested": _on_project_creation_requested,
+    "projects.project_approved": _on_project_reviewed,
+    "projects.project_rejected": _on_project_reviewed,
     "projects.access_requested": _on_access_requested,
     "projects.access_granted": _on_access_decided,
     "projects.access_rejected": _on_access_decided,
@@ -135,6 +158,7 @@ _SUBSCRIBERS = {
     "timesheets.pm_approved": _on_timesheet_awaiting,
     "timesheets.approved": _on_timesheet_decided,
     "timesheets.returned": _on_timesheet_decided,
+    "timesheets.reopened": _on_timesheet_decided,
 }
 # Module import runs once per process, so these never double up (never subscribe in create_app()).
 for _name, _handler in _SUBSCRIBERS.items():

@@ -13,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.core.dates import BUSINESS_TZ, business_date
+from app.core.dates import BUSINESS_TZ, business_date, business_today
 from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
 from app.modules.integrations.models import (
@@ -26,10 +26,12 @@ from app.modules.integrations.repository import integrations_repo
 from app.modules.integrations.schemas import (
     CalendarImportOut,
     DayPresenceOut,
+    DiscardedCountOut,
     EvidenceAssignRequest,
     EvidenceOut,
     EvidencePresenceOut,
     ProjectPresenceOut,
+    SourceInfoOut,
 )
 from app.modules.projects.contracts import ProjectSummaryDTO, projects_contract
 
@@ -41,6 +43,26 @@ _KEPT_PARTSTATS = {"ACCEPTED", "TENTATIVE", "NEEDS-ACTION"}
 
 # Jira sends X-Hub-Signature as "<method>=<hex>"; anything but sha256 is refused.
 _JIRA_DIGESTS = {"sha256": hashlib.sha256}
+
+# What each source keeps and why, for the employee's privacy screen (US15-01); matches what _store / _import_event save.
+_SOURCE_INFO = {
+    EvidenceSource.CALENDAR.value: (
+        "calendar_enabled",
+        ["meeting start and end", "your response", "your email", "meeting title (private to you)"],
+        "Suggest meeting lines on your timesheet.",
+    ),
+    EvidenceSource.GITHUB.value: (
+        "github_enabled",
+        ["repository", "commit, pull request or review time", "your GitHub username or commit email", "commit or pull request title (private to you)"],
+        "Suggest development lines on your timesheet.",
+    ),
+    EvidenceSource.JIRA.value: (
+        "jira_enabled",
+        ["Jira project and issue key", "status change and its time", "your Jira account ID", "issue title (private to you)"],
+        "Suggest development lines on your timesheet.",
+    ),
+}
+_SOURCE_PURPOSE_NOTE = " Managers only see whether a project had evidence on a day, never titles or counts."
 
 # source -> (projects resource kind, privacy flag that must be on)
 _SOURCE_RULES = {
@@ -666,6 +688,8 @@ class IntegrationsService:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Evidence not found.")
         if payload.dismiss:
             row.project_id, row.match_status = None, MatchStatus.DISMISSED.value
+        elif payload.internal:
+            row.project_id, row.match_status = None, MatchStatus.INTERNAL.value
         else:
             day = business_date(row.occurred_at)
             if not projects_contract.is_member(db, user_id=actor.id, project_id=payload.project_id, on_date=day):
@@ -680,6 +704,32 @@ class IntegrationsService:
         db.commit()
         db.refresh(row)
         return _evidence_out(row)
+
+    def list_my_sources(self, db: Session, actor_user_id: str) -> list[SourceInfoOut]:
+        actor = self._get_actor_summary(db, actor_user_id)
+        flags = identity_contract.get_privacy_flags(db, actor.id)
+        return [
+            SourceInfoOut(
+                source=source,
+                enabled=getattr(flags, flag),
+                fields_collected=fields,
+                purpose=purpose + _SOURCE_PURPOSE_NOTE,
+                last_import_at=_as_utc(integrations_repo.last_import_at(db, user_id=actor.id, source=source)),
+                has_demo_data=integrations_repo.has_demo_activity(db, user_id=actor.id, source=source),
+            )
+            for source, (flag, fields, purpose) in _SOURCE_INFO.items()
+        ]
+
+    # ---------- IT: events from unknown tool accounts (US17-07) ----------
+
+    def list_unknown_account_counts(
+        self, db: Session, actor_user_id: str, since: date | None, ctx: RequestContext
+    ) -> list[DiscardedCountOut]:
+        actor = self._get_actor_summary(db, actor_user_id)
+        if not actor.is_it:
+            self._deny(db, actor, ctx, "Only IT may view unknown tool account counts.")
+        rows = integrations_repo.list_discarded(db, since=since or business_today() - timedelta(days=30))
+        return [DiscardedCountOut(day=r.day, source=r.source, count=r.count) for r in rows]
 
     # ---------- Manager-safe presence ----------
 

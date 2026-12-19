@@ -1,3 +1,5 @@
+from datetime import date
+
 import jwt
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -412,6 +414,10 @@ def list_audit_logs(
     event_type: str | None = Query(default=None),
     status_filter: str | None = Query(default=None, alias="status"),
     actor_email: str | None = Query(default=None),
+    target_user_id: str | None = Query(default=None, max_length=36),
+    record_id: str | None = Query(default=None, max_length=36),
+    since: date | None = Query(default=None),
+    until: date | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=250),
     actor: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -424,5 +430,9 @@ def list_audit_logs(
         event_type=event_type,
         status_filter=status_filter,
         actor_email=actor_email,
+        target_user_id=target_user_id,
+        record_id=record_id,
+        since=since,
+        until=until,
         limit=limit,
     )

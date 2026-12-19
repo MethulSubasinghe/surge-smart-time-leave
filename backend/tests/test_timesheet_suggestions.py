@@ -189,9 +189,12 @@ def test_overlapping_accepted_meetings_flagged_and_counted_once():
     assert hours(mon) == [(NOVA, "calendar", Decimal("1"), ()), (ORBIT, "calendar", Decimal("0.5"), ("overlap",))]
 
 
-def test_evidence_without_project_stays_unassigned():
+def test_evidence_placed_on_internal_suggests_internal_lines():
+    # project None = Internal (US16-04); the caller keeps needs_project / ambiguous rows out.
     mon = build([meeting(MON, "10:00", "11:00", project=None), commit(MON, "15:00", project=None)])[MON]
-    assert mon.lines == () and mon.unassigned_hours == 6
+    assert [(ln.project_id, ln.source, ln.hours) for ln in mon.lines] == [
+        (None, "calendar", Decimal("1")), (None, "github", Decimal("0.5"))]
+    assert mon.unassigned_hours == Decimal("4.5")
 
 
 def test_activity_proves_and_swallows_only_on_its_own_project():

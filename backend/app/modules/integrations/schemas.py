@@ -36,11 +36,12 @@ class EvidenceOut(BaseModel):
 class EvidenceAssignRequest(BaseModel):
     project_id: str | None = Field(default=None, min_length=1, max_length=36)
     dismiss: bool = False
+    internal: bool = False
 
     @model_validator(mode="after")
     def _exactly_one(self):
-        if (self.project_id is None) == (not self.dismiss):
-            raise ValueError("Send either project_id or dismiss=true, not both or neither.")
+        if [self.project_id is not None, self.dismiss, self.internal].count(True) != 1:
+            raise ValueError("Send exactly one of project_id, dismiss=true or internal=true.")
         return self
 
 
@@ -76,3 +77,22 @@ class EvidencePresenceOut(BaseModel):
     user_id: str
     week_start: date
     projects: list[ProjectPresenceOut]
+
+
+class DiscardedCountOut(BaseModel):
+    """Events from tool accounts nobody recorded, per day and source (IT only; nothing else is kept)."""
+
+    day: date
+    source: EvidenceSource
+    count: int
+
+
+class SourceInfoOut(BaseModel):
+    """The employee's own view of one evidence source (US15-01)."""
+
+    source: EvidenceSource
+    enabled: bool
+    fields_collected: list[str]
+    purpose: str
+    last_import_at: datetime | None
+    has_demo_data: bool

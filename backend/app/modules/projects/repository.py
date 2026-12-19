@@ -164,6 +164,17 @@ class ProjectRepository:
 
     # ---------- External identities ----------
 
+    def get_identity(self, db: Session, identity_id: str) -> ExternalIdentity | None:
+        return db.get(ExternalIdentity, identity_id)
+
+    def list_identities(self, db: Session, *, user_id: str) -> list[ExternalIdentity]:
+        stmt = (
+            select(ExternalIdentity)
+            .where(ExternalIdentity.user_id == user_id)
+            .order_by(ExternalIdentity.provider.asc(), ExternalIdentity.created_at.asc())
+        )
+        return list(db.scalars(stmt).all())
+
     def get_linked_identity(
         self, db: Session, *, user_id: str, provider: str
     ) -> ExternalIdentity | None:
