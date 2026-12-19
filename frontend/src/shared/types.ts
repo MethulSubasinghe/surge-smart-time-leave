@@ -356,7 +356,13 @@ export type TimesheetStatus =
 
 export type SliceStatus = "pending" | "approved" | "rejected";
 
-export type EntrySource = "manual" | "jira" | "github" | "jira_github" | "google_calendar";
+export type EntrySource =
+  | "manual"
+  | "jira"
+  | "github"
+  | "jira_github"
+  | "google_calendar"
+  | "surge_portal";
 
 export interface TimesheetProjectOption {
   id: string;
@@ -439,6 +445,17 @@ export interface Timesheet {
   entries: TimesheetEntry[];
   slices: ApprovalSliceSummary[];
   submitted_at?: string | null;
+  updated_at: string;
+  is_current_week: boolean;
+  friday_only_submission: boolean;
+  can_submit_today: boolean;
+  submission_blocked_reason: string;
+}
+
+export interface TimesheetPolicy {
+  friday_only_submission: boolean;
+  is_friday_today: boolean;
+  can_submit_today: boolean;
   updated_at: string;
 }
 

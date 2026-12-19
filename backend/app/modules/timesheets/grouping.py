@@ -22,6 +22,7 @@ from app.modules.projects.contracts import ProjectSummaryDTO
 from app.modules.timesheets.models import EntrySource
 
 JIRA_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,15}-\d+)\b")
+PORTAL_KEY_RE = re.compile(r"^(HR|IT)-[A-Z0-9_]{2,32}$")
 WORD_RE = re.compile(r"[a-z0-9]{3,}")
 STOP_WORDS = {
     "the",
@@ -97,7 +98,7 @@ class _DailyTask:
 def _extract_issue_key(log: RawActivityLogDTO) -> str:
     meta = log.metadata or {}
     meta_key = str(meta.get("issue_key") or "").strip().upper()
-    if meta_key and JIRA_KEY_RE.fullmatch(meta_key):
+    if meta_key and (JIRA_KEY_RE.fullmatch(meta_key) or PORTAL_KEY_RE.fullmatch(meta_key)):
         return meta_key
     match = JIRA_KEY_RE.search(log.title.upper())
     if match:
@@ -254,6 +255,8 @@ def _cluster_source(logs: list[RawActivityLogDTO]) -> EntrySource:
         return EntrySource.JIRA
     if "github" in providers:
         return EntrySource.GITHUB
+    if "surge_portal" in providers:
+        return EntrySource.SURGE_PORTAL
     if "google_calendar" in providers:
         return EntrySource.GOOGLE_CALENDAR
     return EntrySource.MANUAL
@@ -328,10 +331,15 @@ def group_logs_and_calculate_duration(
         log_tokens = _tokenize(token_text, repo_ignore)
 
         # Only clusters on the same day & project whose last log is within MAX_LOG_INTERVAL_SECONDS (4 min)
-        # and without a conflicting Jira issue key are eligible to absorb this log.
+        # and without a conflicting task key are eligible to absorb this log.
+        # Keep in-product Surge Portal (HR/IT) logs separated from Jira/GitHub clusters.
+        is_portal_log = log.provider == "surge_portal"
         eligible: list[_WorkCluster] = []
         for c in clusters:
             if c.entry_date != log.activity_date or c.project_id != proj_id:
+                continue
+            c_is_portal = any(l.provider == "surge_portal" for l in c.logs)
+            if is_portal_log != c_is_portal:
                 continue
             if issue_key and c.task_key and c.task_key != issue_key:
                 continue
@@ -368,11 +376,14 @@ def group_logs_and_calculate_duration(
             if log.provider == "jira":
                 target_cluster.primary_title = _clean_jira_title(log.title, target_cluster.task_key)
         else:
-            title = (
-                _clean_jira_title(log.title, issue_key)
-                if log.provider == "jira" or issue_key
-                else log.title.strip()
-            )
+            if log.provider == "surge_portal":
+                title = str((log.metadata or {}).get("workflow_title") or log.title).strip()
+            else:
+                title = (
+                    _clean_jira_title(log.title, issue_key)
+                    if log.provider == "jira" or issue_key
+                    else log.title.strip()
+                )
             clusters.append(
                 _WorkCluster(
                     entry_date=log.activity_date,
@@ -448,11 +459,14 @@ def group_logs_and_calculate_duration(
 
         jira_count = sum(1 for l in all_logs if l.provider == "jira")
         gh_count = sum(1 for l in all_logs if l.provider == "github")
+        portal_count = sum(1 for l in all_logs if l.provider == "surge_portal")
         summary_parts = []
         if jira_count:
             summary_parts.append(f"{jira_count} Jira log(s)")
         if gh_count:
             summary_parts.append(f"{gh_count} GitHub log(s)")
+        if portal_count:
+            summary_parts.append(f"{portal_count} Surge Portal log(s)")
 
         session_count = len(ordered_sessions)
         session_prefix = f"{session_count} work sessions · " if session_count > 1 else ""

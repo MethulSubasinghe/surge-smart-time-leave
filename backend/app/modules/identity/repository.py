@@ -226,6 +226,26 @@ class IdentityRepository:
             stmt = stmt.where(func.lower(SecurityAuditLog.actor_email).like(f"%{actor_email.strip().lower()}%"))
         return list(db.scalars(stmt).all())
 
+    def list_user_work_audit_logs(
+        self,
+        db: Session,
+        *,
+        actor_user_id: str,
+        event_types: list[str],
+    ) -> list[SecurityAuditLog]:
+        if not event_types:
+            return []
+        stmt = (
+            select(SecurityAuditLog)
+            .where(
+                SecurityAuditLog.actor_user_id == actor_user_id,
+                SecurityAuditLog.status == "success",
+                SecurityAuditLog.event_type.in_(event_types),
+            )
+            .order_by(SecurityAuditLog.created_at.asc())
+        )
+        return list(db.scalars(stmt).all())
+
     def list_account_requests(
         self,
         db: Session,

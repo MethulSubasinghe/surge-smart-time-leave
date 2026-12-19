@@ -6,6 +6,8 @@ MUST import only from this module instead of touching identity repositories/tabl
 """
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
 
 from sqlalchemy.orm import Session
 
@@ -27,7 +29,9 @@ class UserSummaryDTO:
     paid_leave_eligible: bool
     manager_id: str | None
     is_active: bool
+    jira_site_linked: bool = False
     jira_account_id: str = ""
+    github_org_linked: bool = False
     github_username: str = ""
 
     @property
@@ -60,6 +64,16 @@ class PrivacyFlagsDTO:
     share_activity_titles_with_manager: bool
 
 
+@dataclass(frozen=True)
+class AuditActivityDTO:
+    id: str
+    event_type: str
+    detail: str
+    target_user_id: str | None
+    metadata_json: dict[str, Any]
+    created_at: datetime
+
+
 class IdentityContract:
     """Public query & audit facade exposed by modules/identity."""
 
@@ -80,7 +94,9 @@ class IdentityContract:
             paid_leave_eligible=user.paid_leave_eligible,
             manager_id=user.manager_id,
             is_active=user.is_active,
+            jira_site_linked=bool(user.jira_site_linked),
             jira_account_id=user.jira_account_id or "",
+            github_org_linked=bool(user.github_org_linked),
             github_username=user.github_username or "",
         )
 
@@ -136,6 +152,39 @@ class IdentityContract:
         if not users:
             return None
         return self.get_user_summary(db, users[0].id)
+
+    def list_user_work_audit_logs(
+        self,
+        db: Session,
+        *,
+        actor_user_id: str,
+        start_dt: datetime,
+        end_dt: datetime,
+        event_types: list[str],
+    ) -> list[AuditActivityDTO]:
+        rows = identity_repo.list_user_work_audit_logs(
+            db, actor_user_id=actor_user_id, event_types=event_types
+        )
+        start_utc = start_dt.replace(tzinfo=timezone.utc) if start_dt.tzinfo is None else start_dt.astimezone(timezone.utc)
+        end_utc = end_dt.replace(tzinfo=timezone.utc) if end_dt.tzinfo is None else end_dt.astimezone(timezone.utc)
+        result: list[AuditActivityDTO] = []
+        for r in rows:
+            ts = r.created_at
+            if ts is None:
+                continue
+            ts_utc = ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts.astimezone(timezone.utc)
+            if start_utc <= ts_utc <= end_utc:
+                result.append(
+                    AuditActivityDTO(
+                        id=r.id,
+                        event_type=r.event_type,
+                        detail=r.detail or r.event_type,
+                        target_user_id=r.target_user_id,
+                        metadata_json=dict(r.metadata_json or {}),
+                        created_at=ts_utc,
+                    )
+                )
+        return result
 
     def record_audit_log(
         self,

@@ -13,6 +13,8 @@ from app.modules.timesheets.schemas import (
     TimesheetEntryCreate,
     TimesheetEntryUpdate,
     TimesheetOut,
+    TimesheetPolicyOut,
+    TimesheetPolicyUpdate,
 )
 from app.modules.timesheets.service import timesheet_service
 
@@ -26,6 +28,24 @@ def get_my_timesheet(
     db: Session = Depends(get_db),
 ):
     return timesheet_service.load_or_create_draft(db, actor.id, week_start=week_start)
+
+
+@router.get("/api/timesheets/policy", response_model=TimesheetPolicyOut)
+def get_timesheet_policy(
+    _actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return timesheet_service.get_policy(db)
+
+
+@router.put("/api/timesheets/policy", response_model=TimesheetPolicyOut)
+def update_timesheet_policy(
+    payload: TimesheetPolicyUpdate,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return timesheet_service.update_policy(db, actor.id, payload, ctx)
 
 
 @router.get("/api/timesheets/approvals", response_model=list[ApprovalSliceDetailOut])

@@ -3,7 +3,6 @@ import {
   Briefcase,
   Building2,
   Clock,
-  FileSpreadsheet,
   FolderKanban,
   Link2,
   ShieldCheck,
@@ -194,7 +193,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
                 Company Worktools &amp; Access
               </h3>
               <p className="text-xs text-neutral-500 mt-1.5 leading-relaxed">
-                Connect Surge&apos;s Jira Cloud site, GitHub organization, Google Calendar &amp; Outlook Calendar and grant PM resource access requests.
+                Connect Surge&apos;s Jira Cloud site, GitHub organization, and Google Calendar and grant PM resource access requests.
               </p>
             </button>
           )}
@@ -268,26 +267,6 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
                 : "Review suggested entries from Jira, GitHub & Surge Calendar, edit hours, and submit for approval."}
             </p>
           </button>
-
-          {/* Upcoming Module: HR Payroll CSV (Part 2 — HR Only) */}
-          {caps.can_export_payroll && (
-            <div className="bg-white/70 rounded-2xl border border-dashed border-neutral-300 p-6">
-              <div className="flex items-center justify-between mb-4">
-                <div className="w-10 h-10 rounded-xl bg-neutral-100 text-neutral-500 flex items-center justify-center">
-                  <FileSpreadsheet className="w-5 h-5" />
-                </div>
-                <span className="text-[11px] font-semibold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-neutral-100 text-neutral-500">
-                  Next • Part 2
-                </span>
-              </div>
-              <h3 className="font-display text-base font-bold text-neutral-700">
-                HR Payroll CSV Export
-              </h3>
-              <p className="text-xs text-neutral-500 mt-1.5 leading-relaxed">
-                Generate payroll-ready `.csv` exports from approved employee timesheets for Surge&apos;s payroll software.
-              </p>
-            </div>
-          )}
         </div>
       </div>
 

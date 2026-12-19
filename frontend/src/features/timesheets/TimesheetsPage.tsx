@@ -33,6 +33,7 @@ import type {
   SliceStatus,
   Timesheet,
   TimesheetEntry,
+  TimesheetPolicy,
   TimesheetStatus,
 } from "../../shared/types";
 import { useAuth } from "../auth/AuthContext";
@@ -72,6 +73,10 @@ const SOURCE_META: Record<EntrySource, { label: string; className: string }> = {
   google_calendar: {
     label: "Surge Calendar",
     className: "bg-emerald-50 text-emerald-700 border border-emerald-200/80",
+  },
+  surge_portal: {
+    label: "Surge Portal",
+    className: "bg-rose-50 text-[#E91D27] border border-rose-200/80",
   },
   manual: {
     label: "Manual",
@@ -155,6 +160,28 @@ const EVIDENCE_KIND_LABELS: Record<string, string> = {
   commit: "GitHub Commit",
   pull_request: "GitHub Pull Request",
   calendar_event: "Surge Calendar Event",
+  "account_request.onboarding_submitted": "Onboarding Request",
+  "account_request.deactivation_submitted": "Termination Request",
+  "account_request.reactivation_submitted": "Reactivation Request",
+  "account_request.cancelled": "Request Cancelled",
+  "account_request.rejected": "Request Rejected",
+  "user.created": "Account Created",
+  "user.updated": "Profile Updated",
+  "user.deactivated": "Account Terminated",
+  "user.activated": "Account Reactivated",
+  "user.unlocked": "Account Unlocked",
+  "user.org_worktools_linked": "Worktools Linked",
+  "user.sessions_force_revoked": "Sessions Revoked",
+  "integrations.org_connected": "Worktool Connected",
+  "integrations.org_disconnected": "Worktool Disconnected",
+  "integrations.org_tested": "Worktool Tested",
+  "project.resource_access_granted": "Access Granted",
+  "project.resource_access_revoked": "Access Revoked",
+  "project.resource_access_rejected": "Access Rejected",
+  "project.imported_from_jira": "Jira Project Imported",
+  "project.synced_from_jira": "Jira Project Synced",
+  "project.auto_synced_from_jira": "Jira Auto-Synced",
+  "project.github_repo_linked": "GitHub Repo Linked",
 };
 
 const PROVIDER_OPEN_LABELS: Record<string, string> = {
@@ -172,6 +199,9 @@ const SLICE_STATUS_META: Record<SliceStatus, { label: string; className: string 
 export const TimesheetsPage: React.FC = () => {
   const { user, refreshUser } = useAuth();
   const canApprove = Boolean(user?.capabilities.can_approve_timesheets);
+  const canManageSubmissionPolicy = Boolean(
+    user?.capabilities.can_manage_integrations || user?.role === "leadership"
+  );
 
   const [subTab, setSubTab] = useState<SubTab>("my_timesheet");
   const [weekStart, setWeekStart] = useState<string>(() => getMondayISO(new Date()));
@@ -342,6 +372,30 @@ export const TimesheetsPage: React.FC = () => {
       );
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : "Unable to update suggestion setting.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleFridayPolicy = async () => {
+    if (!timesheet) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    const nextVal = !timesheet.friday_only_submission;
+    try {
+      await apiRequest<TimesheetPolicy>("/api/timesheets/policy", {
+        method: "PUT",
+        body: JSON.stringify({ friday_only_submission: nextVal }),
+      });
+      await loadTimesheet();
+      setNotice(
+        nextVal
+          ? "Submission window set to Fridays only."
+          : "Submission window opened for any day."
+      );
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : "Unable to update submission schedule.");
     } finally {
       setBusy(false);
     }
@@ -553,6 +607,7 @@ export const TimesheetsPage: React.FC = () => {
       timesheet.entries.some((e) => !e.locked) &&
       timesheet.status !== "approved"
   );
+  const canSubmitNow = Boolean(hasSubmittableEntries && timesheet?.can_submit_today);
 
   return (
     <div className="space-y-6">
@@ -719,7 +774,7 @@ export const TimesheetsPage: React.FC = () => {
                 </button>
               )}
 
-              {timesheet && timesheet.status !== "approved" && (
+              {timesheet && timesheet.status !== "approved" && timesheet.is_current_week && (
                 <button
                   type="button"
                   onClick={() => openAddEntryModal()}
@@ -730,12 +785,34 @@ export const TimesheetsPage: React.FC = () => {
                 </button>
               )}
 
+              {timesheet && canManageSubmissionPolicy && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleToggleFridayPolicy()}
+                  className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold border transition cursor-pointer ${
+                    timesheet.friday_only_submission
+                      ? "bg-neutral-100 border-neutral-200 text-neutral-700 hover:border-[#171717]"
+                      : "bg-amber-50 border-amber-300 text-amber-900 hover:border-amber-500"
+                  }`}
+                  title="Toggle whether weekly timesheets require Friday submission"
+                >
+                  <Calendar className="w-3.5 h-3.5" />
+                  {timesheet.friday_only_submission ? "Fridays Only" : "Any-Day Submit"}
+                </button>
+              )}
+
               {timesheet && (
                 <button
                   type="button"
-                  disabled={busy || !hasSubmittableEntries}
+                  disabled={busy || !canSubmitNow}
+                  title={
+                    !timesheet.can_submit_today
+                      ? timesheet.submission_blocked_reason || "Weekly timesheets can only be submitted on Fridays."
+                      : undefined
+                  }
                   onClick={() => void handleSubmitTimesheet()}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-4 py-2 transition cursor-pointer disabled:opacity-40"
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-4 py-2 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <Send className="w-3.5 h-3.5" />
                   {timesheet.status === "changes_requested" ? "Resubmit" : "Submit Timesheet"}
@@ -743,6 +820,23 @@ export const TimesheetsPage: React.FC = () => {
               )}
             </div>
           </div>
+
+          {timesheet && (!timesheet.can_submit_today || !timesheet.is_current_week) && timesheet.status !== "approved" && (
+            <div className="rounded-xl border border-neutral-200 bg-[#FAFAFB] px-4 py-2.5 text-xs text-neutral-600 flex flex-wrap items-center gap-x-4 gap-y-1">
+              {!timesheet.can_submit_today && (
+                <span className="inline-flex items-center gap-1.5">
+                  <Calendar className="w-3.5 h-3.5 text-[#E91D27]" />
+                  {timesheet.submission_blocked_reason || "Weekly timesheets can only be submitted on Fridays."}
+                </span>
+              )}
+              {!timesheet.is_current_week && (
+                <span className="inline-flex items-center gap-1.5 text-neutral-500">
+                  <Clock className="w-3.5 h-3.5" />
+                  Manual entries can only be added to the current week&apos;s timesheet.
+                </span>
+              )}
+            </div>
+          )}
 
           {timesheet && timesheet.warnings.length > 0 && (
             <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800 space-y-1">
@@ -798,14 +892,16 @@ export const TimesheetsPage: React.FC = () => {
                   ? "No Jira, GitHub, or completed Surge Calendar activity was found for this week. Add entries manually or refresh once work is logged."
                   : "Suggestions are currently off. Click 'Add Entry' to log hours manually."}
               </p>
-              <button
-                type="button"
-                onClick={() => openAddEntryModal()}
-                className="inline-flex items-center gap-1.5 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-4 py-2 transition cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                Add Manual Entry
-              </button>
+              {timesheet?.is_current_week && (
+                <button
+                  type="button"
+                  onClick={() => openAddEntryModal()}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-4 py-2 transition cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add Manual Entry
+                </button>
+              )}
             </div>
           ) : (
             <div className="space-y-4">
@@ -851,7 +947,7 @@ export const TimesheetsPage: React.FC = () => {
                         <span className="font-display text-sm font-extrabold text-[#171717] tabular-nums">
                           {group.subtotal}h
                         </span>
-                        {!isGroupLocked && timesheet?.status !== "approved" && (
+                        {!isGroupLocked && timesheet?.status !== "approved" && timesheet?.is_current_week && (
                           <button
                             type="button"
                             onClick={() => openAddEntryModal(group.projectId ?? "")}

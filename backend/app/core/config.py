@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     google_allowed_domains: str = ""
 
     # Bootstrap Google emails for initial seeded accounts
-    bootstrap_it_email: str = "methulrs@gmail.com"
+    bootstrap_it_email: str = "methulr.surge@gmail.com"
     bootstrap_hr_email: str = ""
     bootstrap_hr_name: str = ""
     bootstrap_intern_email: str = ""
@@ -55,6 +55,9 @@ class Settings(BaseSettings):
     google_calendar_redirect_uri: str = (
         "http://localhost:8000/api/integrations/calendars/google/callback"
     )
+
+    # Timesheet submission policy (Fridays only by default; toggleable by IT/Leadership for demos)
+    timesheet_friday_only_submission: bool = True
 
     enable_demo_login: bool = True
     seed_demo_data: bool = True

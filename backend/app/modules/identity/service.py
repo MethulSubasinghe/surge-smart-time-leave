@@ -623,7 +623,7 @@ class IdentityService:
         settings = get_settings()
         if not settings.enable_demo_login:
             return []
-        it_email = (settings.bootstrap_it_email or "methulrs@gmail.com").strip().lower()
+        it_email = (settings.bootstrap_it_email or "methulr.surge@gmail.com").strip().lower()
         hr_email = (settings.bootstrap_hr_email or "hr.manager@surge.global").strip().lower()
         intern_email = (settings.bootstrap_intern_email or "maya.fernando@surge.global").strip().lower()
         tech_email = (settings.bootstrap_tech_manager_email or "tech.manager@surge.global").strip().lower()

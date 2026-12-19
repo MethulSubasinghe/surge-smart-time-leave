@@ -88,6 +88,21 @@ class TimesheetOut(BaseModel):
     slices: list[ApprovalSliceSummaryOut] = Field(default_factory=list)
     submitted_at: datetime | None = None
     updated_at: datetime
+    is_current_week: bool = True
+    friday_only_submission: bool = True
+    can_submit_today: bool = True
+    submission_blocked_reason: str = ""
+
+
+class TimesheetPolicyOut(BaseModel):
+    friday_only_submission: bool
+    is_friday_today: bool
+    can_submit_today: bool
+    updated_at: datetime
+
+
+class TimesheetPolicyUpdate(BaseModel):
+    friday_only_submission: bool
 
 
 class ApprovalSliceDetailOut(BaseModel):

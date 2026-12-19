@@ -154,39 +154,50 @@ def _fetch_jira_logs(
 
     start_dt = datetime.combine(start_date, time.min, tzinfo=timezone.utc)
     end_dt = datetime.combine(end_date, time.max, tzinfo=timezone.utc)
+    norm_email = user_email.strip().lower()
+
+    def _find_exact_email_jira_user(matches: list[dict[str, Any]]) -> str:
+        # Strict identity matching ONLY: match by exact emailAddress, NEVER by displayName alone
+        # so separate accounts belonging to people with the same name never cross-contaminate.
+        if not norm_email:
+            return ""
+        for m in matches:
+            if not isinstance(m, dict):
+                continue
+            if m.get("accountType") not in (None, "", "atlassian"):
+                continue
+            acct_id = str(m.get("accountId") or "").strip()
+            if not acct_id:
+                continue
+            if str(m.get("emailAddress") or "").strip().lower() == norm_email:
+                return acct_id
+        return ""
 
     try:
         with httpx.Client(timeout=10.0) as client:
             resolved_account_id = jira_account_id.strip()
-            if not resolved_account_id and user_email:
+            if not resolved_account_id and norm_email:
                 u_resp = client.get(
                     f"{base_url}/rest/api/3/user/search",
-                    params={"query": user_email},
+                    params={"query": norm_email},
                     headers=headers,
                 )
-                if u_resp.status_code == 200 and isinstance(u_resp.json(), list) and u_resp.json():
-                    matches = u_resp.json()
-                    exact = next(
-                        (
-                            m
-                            for m in matches
-                            if str(m.get("emailAddress") or "").strip().lower() == user_email.lower()
-                        ),
-                        matches[0],
-                    )
-                    resolved_account_id = str(exact.get("accountId") or "").strip()
+                if u_resp.status_code == 200 and isinstance(u_resp.json(), list):
+                    resolved_account_id = _find_exact_email_jira_user(u_resp.json())
+
+            # FAIL CLOSED: If this employee does not have a verified Jira account (either linked
+            # jira_account_id or exact email match), NEVER pull issues from any other account.
+            if not resolved_account_id:
+                return logs, warnings
 
             jql_parts = [
                 f'updated >= "{start_date.isoformat()}"',
                 f'updated <= "{end_date.isoformat()} 23:59"',
+                f'(assignee = "{resolved_account_id}" OR worklogAuthor = "{resolved_account_id}" OR reporter = "{resolved_account_id}")',
             ]
             if allowed_project_keys:
                 keys_csv = ", ".join(f'"{k.upper()}"' for k in allowed_project_keys)
                 jql_parts.append(f"project in ({keys_csv})")
-            if resolved_account_id:
-                jql_parts.append(
-                    f'(assignee = "{resolved_account_id}" OR worklogAuthor = "{resolved_account_id}" OR reporter = "{resolved_account_id}")'
-                )
             jql = " AND ".join(jql_parts) + " ORDER BY updated DESC"
 
             # Jira Cloud current endpoint (/rest/api/3/search/jql), with fallback to /rest/api/3/search
@@ -206,6 +217,7 @@ def _fetch_jira_logs(
                         "updated",
                         "created",
                         "assignee",
+                        "reporter",
                         "worklog",
                     ],
                 },
@@ -217,7 +229,7 @@ def _fetch_jira_logs(
                         "jql": jql,
                         "maxResults": 50,
                         "expand": "changelog",
-                        "fields": "summary,project,status,issuetype,priority,updated,created,assignee,worklog",
+                        "fields": "summary,project,status,issuetype,priority,updated,created,assignee,reporter,worklog",
                     },
                     headers=headers,
                 )
@@ -237,10 +249,13 @@ def _fetch_jira_logs(
                 issue_status = str((fields.get("status") or {}).get("name") or "").strip()
                 issue_type = str((fields.get("issuetype") or {}).get("name") or "").strip()
                 issue_priority = str((fields.get("priority") or {}).get("name") or "").strip()
-                assignee_name = str((fields.get("assignee") or {}).get("displayName") or "").strip()
+                assignee_obj = fields.get("assignee") or {}
+                assignee_id = str(assignee_obj.get("accountId") or "").strip()
+                assignee_name = str(assignee_obj.get("displayName") or "").strip()
+                reporter_id = str((fields.get("reporter") or {}).get("accountId") or "").strip()
                 issue_url = f"{base_url}/browse/{issue_key}" if issue_key else base_url
 
-                # 1. Explicit Jira worklogs authored by this user inside date window
+                # 1. Explicit Jira worklogs authored strictly by this user inside date window
                 wl_container = fields.get("worklog") or {}
                 worklogs = wl_container.get("worklogs") or []
                 added_worklog = False
@@ -249,9 +264,12 @@ def _fetch_jira_logs(
                     author_id = str(author.get("accountId") or "").strip()
                     author_email = str(author.get("emailAddress") or "").strip().lower()
                     author_name = str(author.get("displayName") or "").strip()
-                    if resolved_account_id and author_id and author_id != resolved_account_id:
-                        if not (author_email and author_email == user_email.lower()):
-                            continue
+                    is_own_worklog = (
+                        (author_id and author_id == resolved_account_id)
+                        or (norm_email and author_email == norm_email)
+                    )
+                    if not is_own_worklog:
+                        continue
                     started = _parse_iso_dt(wl.get("started"))
                     seconds = int(wl.get("timeSpentSeconds") or 0)
                     if started and start_dt <= started <= end_dt and seconds > 0:
@@ -290,7 +308,7 @@ def _fetch_jira_logs(
                         )
                         added_worklog = True
 
-                # 2. User-authored Jira changelog events (status transitions, edits) inside window
+                # 2. User-authored Jira changelog events (status transitions, edits) strictly by this user
                 changelog = issue.get("changelog") or {}
                 histories = changelog.get("histories") or []
                 added_history = False
@@ -299,9 +317,12 @@ def _fetch_jira_logs(
                     h_author_id = str(h_author.get("accountId") or "").strip()
                     h_author_email = str(h_author.get("emailAddress") or "").strip().lower()
                     h_author_name = str(h_author.get("displayName") or "").strip()
-                    if resolved_account_id and h_author_id and h_author_id != resolved_account_id:
-                        if not (h_author_email and h_author_email == user_email.lower()):
-                            continue
+                    is_own_history = (
+                        (h_author_id and h_author_id == resolved_account_id)
+                        or (norm_email and h_author_email == norm_email)
+                    )
+                    if not is_own_history:
+                        continue
                     h_dt = _parse_iso_dt(hist.get("created"))
                     if h_dt and start_dt <= h_dt <= end_dt:
                         items = hist.get("items") or []
@@ -343,9 +364,13 @@ def _fetch_jira_logs(
                         )
                         added_history = True
 
-                # 3. Issue update timestamp fallback when no explicit worklog or changelog matched
+                # 3. Issue update timestamp fallback ONLY if this user is the assignee (or reporter when unassigned)
                 if not added_worklog and not added_history:
-                    updated_dt = _parse_iso_dt(fields.get("updated"))
+                    owns_issue = (
+                        assignee_id == resolved_account_id
+                        or (not assignee_id and reporter_id == resolved_account_id)
+                    )
+                    updated_dt = _parse_iso_dt(fields.get("updated")) if owns_issue else None
                     if updated_dt and start_dt <= updated_dt <= end_dt:
                         detail_text = (
                             f"Issue {issue_key} updated (Status: {issue_status})"
@@ -665,6 +690,97 @@ def _fetch_google_surge_calendar_logs(
     return logs, warnings
 
 
+HR_PORTAL_WORKFLOWS: dict[str, tuple[str, str]] = {
+    "account_request.onboarding_submitted": ("HR-ONBOARDING", "HR: Employee Onboarding"),
+    "account_request.deactivation_submitted": ("HR-OFFBOARDING", "HR: Employee Offboarding & Account Status"),
+    "account_request.reactivation_submitted": ("HR-OFFBOARDING", "HR: Employee Offboarding & Account Status"),
+    "account_request.cancelled": ("HR-OFFBOARDING", "HR: Employee Offboarding & Account Status"),
+    "user.updated": ("HR-DIRECTORY", "HR: Employee Profile & Contract Updates"),
+}
+
+IT_PORTAL_WORKFLOWS: dict[str, tuple[str, str]] = {
+    "user.created": ("IT-PROVISIONING", "IT: Account Provisioning & Onboarding"),
+    "user.org_worktools_linked": ("IT-PROVISIONING", "IT: Account Provisioning & Onboarding"),
+    "account_request.rejected": ("IT-PROVISIONING", "IT: Account Request Reviews"),
+    "user.deactivated": ("IT-OFFBOARDING", "IT: Account Termination & Access Removal"),
+    "user.activated": ("IT-OFFBOARDING", "IT: Account Reactivation"),
+    "user.unlocked": ("IT-SECURITY", "IT: Account Security & Session Operations"),
+    "user.sessions_force_revoked": ("IT-SECURITY", "IT: Account Security & Session Operations"),
+    "integrations.org_connected": ("IT-WORKTOOLS", "IT: Company Worktools Administration"),
+    "integrations.org_disconnected": ("IT-WORKTOOLS", "IT: Company Worktools Administration"),
+    "integrations.org_tested": ("IT-WORKTOOLS", "IT: Company Worktools Administration"),
+    "project.resource_access_granted": ("IT-ACCESS", "IT: Project Resource Access Provisioning"),
+    "project.resource_access_revoked": ("IT-ACCESS", "IT: Project Resource Access Provisioning"),
+    "project.resource_access_rejected": ("IT-ACCESS", "IT: Project Resource Access Provisioning"),
+    "project.imported_from_jira": ("IT-PROJECTS", "IT: Jira Space & Repository Sync"),
+    "project.synced_from_jira": ("IT-PROJECTS", "IT: Jira Space & Repository Sync"),
+    "project.auto_synced_from_jira": ("IT-PROJECTS", "IT: Jira Space & Repository Sync"),
+    "project.github_repo_linked": ("IT-PROJECTS", "IT: Jira Space & Repository Sync"),
+}
+
+
+def _fetch_internal_portal_logs(
+    db: Session,
+    *,
+    user_id: str,
+    user_full_name: str,
+    department_name: str,
+    is_hr: bool,
+    is_it: bool,
+    start_date: date,
+    end_date: date,
+) -> list[RawActivityLogDTO]:
+    """
+    Captures real in-product operational work performed by HR and IT staff
+    (onboarding, terminations, profile/contract updates, worktool setup, access grants, etc.).
+    Strictly scoped to actions executed by `user_id`.
+    """
+    workflows: dict[str, tuple[str, str]] = {}
+    if is_hr:
+        workflows.update(HR_PORTAL_WORKFLOWS)
+    if is_it:
+        workflows.update(IT_PORTAL_WORKFLOWS)
+    if not workflows:
+        return []
+
+    start_dt = datetime.combine(start_date, time.min, tzinfo=timezone.utc)
+    end_dt = datetime.combine(end_date, time.max, tzinfo=timezone.utc)
+    records = identity_contract.list_user_work_audit_logs(
+        db,
+        actor_user_id=user_id,
+        start_dt=start_dt,
+        end_dt=end_dt,
+        event_types=list(workflows.keys()),
+    )
+
+    logs: list[RawActivityLogDTO] = []
+    for rec in records:
+        task_key, workflow_title = workflows[rec.event_type]
+        logs.append(
+            RawActivityLogDTO(
+                provider="surge_portal",
+                external_id=f"portal:{rec.id}",
+                title=rec.detail[:200],
+                project_hint="",
+                activity_date=rec.created_at.date(),
+                started_at=rec.created_at,
+                ended_at=None,
+                duration_minutes=None,
+                url="",
+                metadata={
+                    "issue_key": task_key,
+                    "workflow_title": workflow_title,
+                    "kind": rec.event_type,
+                    "author": user_full_name,
+                    "department": department_name,
+                    "detail": rec.detail,
+                    "target_user_id": rec.target_user_id or "",
+                },
+            )
+        )
+    return logs
+
+
 def fetch_user_activity_logs(
     db: Session,
     *,
@@ -700,7 +816,7 @@ def fetch_user_activity_logs(
     all_logs: list[RawActivityLogDTO] = []
     warnings: list[str] = []
 
-    if privacy.jira_enabled:
+    if privacy.jira_enabled and (user.jira_site_linked or bool(user.jira_account_id.strip())):
         enabled_sources.append("jira")
         j_logs, j_warn = _fetch_jira_logs(
             db,
@@ -713,7 +829,7 @@ def fetch_user_activity_logs(
         all_logs.extend(j_logs)
         warnings.extend(j_warn)
 
-    if privacy.github_enabled:
+    if privacy.github_enabled and (user.github_org_linked or bool(user.github_username.strip())):
         enabled_sources.append("github")
         g_logs, g_warn = _fetch_github_logs(
             db,
@@ -738,6 +854,20 @@ def fetch_user_activity_logs(
                 )
                 all_logs.extend(gc_logs)
                 warnings.extend(gc_warn)
+
+    if user.is_hr or user.is_it:
+        enabled_sources.append("surge_portal")
+        portal_logs = _fetch_internal_portal_logs(
+            db,
+            user_id=user.id,
+            user_full_name=user.full_name,
+            department_name=user.department_name,
+            is_hr=user.is_hr,
+            is_it=user.is_it,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        all_logs.extend(portal_logs)
 
     all_logs.sort(key=lambda item: item.started_at)
     return ActivityFetchResult(

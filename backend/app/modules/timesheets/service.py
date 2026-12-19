@@ -4,6 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.events import DomainEvent, event_bus
 from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
@@ -27,12 +28,18 @@ from app.modules.timesheets.schemas import (
     TimesheetEntryOut,
     TimesheetEntryUpdate,
     TimesheetOut,
+    TimesheetPolicyOut,
+    TimesheetPolicyUpdate,
     TimesheetProjectOptionOut,
 )
 
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _today_local() -> date:
+    return datetime.now().date()
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -186,6 +193,20 @@ class TimesheetService:
                 )
             )
 
+        today = _today_local()
+        current_monday = _monday_of(today)
+        is_current_week = sheet.week_start_date == current_monday
+        policy = timesheet_repo.get_or_create_policy(
+            db, default_friday_only=get_settings().timesheet_friday_only_submission
+        )
+        is_friday = today.weekday() == 4
+        can_submit_today = (not policy.friday_only_submission) or is_friday
+        submission_blocked_reason = (
+            ""
+            if can_submit_today
+            else "Weekly timesheets can only be submitted on Fridays."
+        )
+
         total_hours = round(sum(e.hours for e in entries_out), 2)
         return TimesheetOut(
             id=sheet.id,
@@ -215,6 +236,69 @@ class TimesheetService:
             slices=slices_out,
             submitted_at=_as_utc(sheet.submitted_at),
             updated_at=_as_utc(sheet.updated_at) or _utcnow(),
+            is_current_week=is_current_week,
+            friday_only_submission=bool(policy.friday_only_submission),
+            can_submit_today=can_submit_today,
+            submission_blocked_reason=submission_blocked_reason,
+        )
+
+    # ---------- Submission Policy (Fridays-Only Toggle for IT / Leadership) ----------
+
+    def get_policy(self, db: Session) -> TimesheetPolicyOut:
+        policy = timesheet_repo.get_or_create_policy(
+            db, default_friday_only=get_settings().timesheet_friday_only_submission
+        )
+        db.commit()
+        is_friday = _today_local().weekday() == 4
+        return TimesheetPolicyOut(
+            friday_only_submission=bool(policy.friday_only_submission),
+            is_friday_today=is_friday,
+            can_submit_today=(not policy.friday_only_submission) or is_friday,
+            updated_at=_as_utc(policy.updated_at) or _utcnow(),
+        )
+
+    def update_policy(
+        self,
+        db: Session,
+        actor_user_id: str,
+        payload: TimesheetPolicyUpdate,
+        ctx: RequestContext,
+    ) -> TimesheetPolicyOut:
+        actor = self._require_actor(db, actor_user_id)
+        if not (actor.is_it or actor.is_leadership):
+            self._deny(
+                db,
+                actor,
+                ctx,
+                "Only IT and Leadership may update timesheet submission schedule settings.",
+            )
+        policy = timesheet_repo.get_or_create_policy(
+            db, default_friday_only=get_settings().timesheet_friday_only_submission
+        )
+        policy.friday_only_submission = bool(payload.friday_only_submission)
+        policy.updated_by_user_id = actor.id
+        policy.updated_at = _utcnow()
+        identity_contract.record_audit_log(
+            db,
+            event_type="timesheet.policy_updated",
+            status="success",
+            detail=(
+                f"{actor.full_name} set Friday-only timesheet submission to "
+                f"{'enabled' if policy.friday_only_submission else 'disabled'}"
+            ),
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={"friday_only_submission": policy.friday_only_submission},
+        )
+        db.commit()
+        is_friday = _today_local().weekday() == 4
+        return TimesheetPolicyOut(
+            friday_only_submission=bool(policy.friday_only_submission),
+            is_friday_today=is_friday,
+            can_submit_today=(not policy.friday_only_submission) or is_friday,
+            updated_at=_as_utc(policy.updated_at) or _utcnow(),
         )
 
     # ---------- Pre-fill Suggestions (`fetchActivityLogs` -> `groupLogsAndCalculateDuration` -> `saveSuggestedEntries`) ----------
@@ -323,7 +407,7 @@ class TimesheetService:
         week_start: date | None = None,
     ) -> TimesheetOut:
         actor = self._require_actor(db, actor_user_id)
-        monday = _monday_of(week_start or _utcnow().date())
+        monday = _monday_of(week_start or _today_local())
         sunday = monday + timedelta(days=6)
 
         sheet = timesheet_repo.get_timesheet_for_user_week(db, actor.id, monday)
@@ -399,6 +483,12 @@ class TimesheetService:
         if sheet is None or sheet.user_id != actor.id:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Timesheet not found.")
         self._ensure_entry_editable(sheet)
+
+        if sheet.week_start_date != _monday_of(_today_local()):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Manual entries can only be added to the current week's timesheet.",
+            )
 
         # If adding to a project whose slice is already approved/pending, block
         if payload.project_id:
@@ -599,6 +689,15 @@ class TimesheetService:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="This timesheet is already approved.",
+            )
+
+        policy = timesheet_repo.get_or_create_policy(
+            db, default_friday_only=get_settings().timesheet_friday_only_submission
+        )
+        if policy.friday_only_submission and _today_local().weekday() != 4:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Weekly timesheets can only be submitted on Fridays.",
             )
 
         # 1. Validate entries (Sequence diagram loop: invalid -> highlightInvalidEntries)

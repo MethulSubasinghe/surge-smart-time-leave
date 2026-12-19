@@ -45,6 +45,7 @@ class EntrySource(str, Enum):
     GITHUB = "github"
     JIRA_GITHUB = "jira_github"
     GOOGLE_CALENDAR = "google_calendar"
+    SURGE_PORTAL = "surge_portal"
 
 
 class Timesheet(Base):
@@ -175,4 +176,19 @@ class TimesheetEntry(Base):
     timesheet: Mapped[Timesheet] = relationship("Timesheet", back_populates="entries")
     approval_slice: Mapped[TimesheetApprovalSlice | None] = relationship(
         "TimesheetApprovalSlice", back_populates="entries"
+    )
+
+
+class TimesheetPolicy(Base):
+    """Singleton org-wide timesheet submission policy (Fridays-only toggle)."""
+
+    __tablename__ = "timesheets_policy"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default="default")
+    friday_only_submission: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    updated_by_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("identity_users.id"), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
     )

@@ -9,4 +9,3 @@ bcrypt>=4.2.0
 cryptography>=44.0.0
 httpx>=0.28.0
 python-multipart>=0.0.18
-pytest>=8.3.0

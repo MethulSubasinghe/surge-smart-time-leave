@@ -39,14 +39,10 @@ npm install
 npm run dev
 ```
 
-### 3. Run Tests & Build
+### 3. Production Build
 ```powershell
-# Backend security, hierarchy & RBAC test suite
-cd backend
-.\.venv\Scripts\python.exe -m pytest -v
-
 # Frontend TypeScript & Vite production build
-cd ..\frontend
+cd frontend
 npm run build
 ```
 

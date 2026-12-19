@@ -7,6 +7,7 @@ from app.modules.timesheets.models import (
     Timesheet,
     TimesheetApprovalSlice,
     TimesheetEntry,
+    TimesheetPolicy,
 )
 
 
@@ -84,6 +85,19 @@ class TimesheetRepository:
         if status:
             stmt = stmt.where(TimesheetApprovalSlice.status == status)
         return list(db.execute(stmt).unique().scalars().all())
+
+    def get_or_create_policy(
+        self, db: Session, *, default_friday_only: bool = True
+    ) -> TimesheetPolicy:
+        row = db.get(TimesheetPolicy, "default")
+        if row is None:
+            row = TimesheetPolicy(
+                id="default",
+                friday_only_submission=default_friday_only,
+            )
+            db.add(row)
+            db.flush()
+        return row
 
     def cleanup_user_records(self, db: Session, user_id: str) -> int:
         """Removes timesheets owned by a terminated user and detaches reviewer FKs."""

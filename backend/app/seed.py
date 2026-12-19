@@ -131,7 +131,7 @@ def seed_surge_organization(db: Session) -> None:
         return user
 
     # Resolve optional bootstrap Google emails (temporary personal Google accounts as business accounts)
-    it_mgr_email = (settings.bootstrap_it_email or "methulrs@gmail.com").strip().lower()
+    it_mgr_email = (settings.bootstrap_it_email or "methulr.surge@gmail.com").strip().lower()
     hr_mgr_email = (settings.bootstrap_hr_email or "hr.manager@surge.global").strip().lower()
     hr_mgr_name = (settings.bootstrap_hr_name or "Nadia Perera").strip()
     intern_email = (settings.bootstrap_intern_email or "maya.fernando@surge.global").strip().lower()
@@ -143,12 +143,12 @@ def seed_surge_organization(db: Session) -> None:
     legacy_it = identity_repo.get_user_by_email(db, "it.manager@surge.global")
     if (
         legacy_it is not None
-        and it_mgr_email != "it.manager@surge.global"
+        and legacy_it.email != it_mgr_email
         and identity_repo.get_user_by_email(db, it_mgr_email) is None
     ):
         legacy_it.email = it_mgr_email
         legacy_it.google_sub = None
-        if it_mgr_email == "methulrs@gmail.com":
+        if it_mgr_email == "methulr.surge@gmail.com":
             legacy_it.full_name = "Methul Subasinghe"
         db.flush()
 
@@ -187,7 +187,7 @@ def seed_surge_organization(db: Session) -> None:
     # 2. Internal Department Managers (IT & HR)
     it_manager = ensure_user(
         email=it_mgr_email,
-        full_name="Methul Subasinghe" if it_mgr_email == "methulrs@gmail.com" else "Marcus Patel",
+        full_name="Methul Subasinghe" if it_mgr_email == "methulr.surge@gmail.com" else "Marcus Patel",
         role=UserRole.MANAGER,
         dept_code=DepartmentCode.IT,
         job_title="Head of IT & Security",

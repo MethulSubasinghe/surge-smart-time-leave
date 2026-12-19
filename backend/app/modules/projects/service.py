@@ -184,16 +184,16 @@ class ProjectService:
         matched_members: list[tuple[UserSummaryDTO, str]],
         detected_pm: UserSummaryDTO | None,
     ) -> str:
-        sector_codes = {"design", "marketing", "technology", "robotics"}
-        if jira_dto.inferred_sector_code in sector_codes:
+        allowed_depts = {"design", "marketing", "technology", "robotics", "it", "hr"}
+        if jira_dto.inferred_sector_code in allowed_depts:
             return jira_dto.inferred_sector_code
-        if detected_pm is not None and detected_pm.department_code in sector_codes:
+        if detected_pm is not None and detected_pm.department_code in allowed_depts:
             return detected_pm.department_code
-        member_sectors = [
-            u.department_code for u, _ in matched_members if u.department_code in sector_codes
+        member_depts = [
+            u.department_code for u, _ in matched_members if u.department_code in allowed_depts
         ]
-        if member_sectors:
-            return Counter(member_sectors).most_common(1)[0][0]
+        if member_depts:
+            return Counter(member_depts).most_common(1)[0][0]
         return ""
 
     def _sync_project_members_from_jira(
@@ -658,6 +658,8 @@ class ProjectService:
             "marketing": "Marketing",
             "technology": "Technology",
             "robotics": "Robotics",
+            "it": "IT",
+            "hr": "HR",
         }
         jira_projects = integrations_contract.fetch_jira_projects(db)
         now = _utcnow()
