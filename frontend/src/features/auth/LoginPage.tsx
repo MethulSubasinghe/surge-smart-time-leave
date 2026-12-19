@@ -157,8 +157,11 @@ export const LoginPage: React.FC = () => {
               </div>
 
               <div className="pt-1 flex items-center justify-between gap-4">
+                {/* Only where demo login is on: production seeds a different password. */}
                 <span className="text-xs text-neutral-400">
-                  Demo password for manual testing: <code className="text-neutral-600 font-medium">SurgeGlobal2026!</code>
+                  {demoAccounts.length > 0 && (
+                    <>Demo password for manual testing: <code className="text-neutral-600 font-medium">SurgeGlobal2026!</code></>
+                  )}
                 </span>
                 <button
                   type="submit"

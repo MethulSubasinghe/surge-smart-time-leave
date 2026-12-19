@@ -88,6 +88,7 @@ export const UserManagementPage: React.FC = () => {
     job_title: "",
     employment_type: "full_time" as EmploymentType,
     weekly_capacity_hours: 40,
+    contract_start_date: "",
     contract_end_date: "",
     reason: "",
   });
@@ -187,6 +188,7 @@ export const UserManagementPage: React.FC = () => {
         method: "POST",
         body: JSON.stringify({
           ...onboardingForm,
+          contract_start_date: onboardingForm.contract_start_date || null,
           contract_end_date: onboardingForm.contract_end_date || null,
         }),
       });
@@ -202,6 +204,7 @@ export const UserManagementPage: React.FC = () => {
         job_title: "",
         employment_type: "full_time",
         weekly_capacity_hours: 40,
+        contract_start_date: "",
         contract_end_date: "",
         reason: "",
       });
@@ -1105,7 +1108,20 @@ export const UserManagementPage: React.FC = () => {
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-neutral-500">
-                    Contract End Date (Optional)
+                    Contract Start Date
+                    <input
+                      type="date"
+                      value={onboardingForm.contract_start_date}
+                      onChange={(e) =>
+                        setOnboardingForm({ ...onboardingForm, contract_start_date: e.target.value })
+                      }
+                      className="mt-1 font-normal text-[#171717] w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
+                    />
+                  </label>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-neutral-500">
+                    Contract End Date (required for interns and consultants)
                     <input
                       type="date"
                       value={onboardingForm.contract_end_date}

@@ -150,7 +150,10 @@ export const AccessRequestsPage: React.FC = () => {
                     <div className="font-mono font-semibold text-[#171717]">{r.resource_ref}</div>
                     <div className="text-neutral-500">{RESOURCE_KIND_LABELS[r.resource_kind]}</div>
                   </td>
-                  <td className="px-4 py-3">{r.target_user_name}</td>
+                  <td className="px-4 py-3">
+                    {r.target_user_name}
+                    {r.expires_at && <div className="text-neutral-500">Access until {r.expires_at}</div>}
+                  </td>
                   <td className="px-4 py-3">{r.requested_by_name}</td>
                   <td className="px-4 py-3 text-neutral-600">{r.reason || "-"}</td>
                   <td className="px-4 py-3">

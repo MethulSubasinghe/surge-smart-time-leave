@@ -403,10 +403,14 @@ class IntegrationsService:
         stored = 0
         try:
             for ev in events:
-                assignee_event_id = f"{ev.external_event_id}:assignee"
+                event_id = ev.external_event_id
+                # US32-02: replayed PR / review ids are ints, so the replay's delivery id marks them as demo instead.
+                if delivery_id.startswith("demo-") and ":demo-" not in event_id:
+                    event_id += ":demo-replay"
+                assignee_event_id = f"{event_id}:assignee"
                 # The same commit arrives again when a branch is pushed elsewhere.
                 # shortcut: redelivery under a new id after a privacy change is ignored; revisit if Jira retries with fresh identifiers
-                if integrations_repo.activity_exists(db, external_event_id=ev.external_event_id) or (
+                if integrations_repo.activity_exists(db, external_event_id=event_id) or (
                     ev.assignee and integrations_repo.activity_exists(db, external_event_id=assignee_event_id)
                 ):
                     continue
@@ -424,7 +428,7 @@ class IntegrationsService:
                 # (external_event_id, user, role, tool account); GitHub rows have no role.
                 split = bool(assignee_id) and assignee_id != user_id
                 role = ev.role or ("actor" if split else "both")
-                rows = [(ev.external_event_id, user_id, role, ev.handle or ev.email or "")]
+                rows = [(event_id, user_id, role, ev.handle or ev.email or "")]
                 if split:
                     rows.append((assignee_event_id, assignee_id, "assignee", ev.assignee))
                 for external_event_id, person_id, role, account in rows:

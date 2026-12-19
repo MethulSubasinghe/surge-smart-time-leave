@@ -123,6 +123,9 @@ def test_production_redirects_http_to_https_and_sets_hsts(make_client):
     assert r.status_code == 200
     assert r.headers["strict-transport-security"].startswith("max-age=31536000")
 
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert client.get(path, headers={**host, "X-Forwarded-Proto": "https"}).status_code == 404, path
+
 
 def test_development_neither_redirects_nor_sends_hsts(make_client):
     r = make_client(environment="development").get(

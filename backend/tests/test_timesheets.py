@@ -333,6 +333,27 @@ def test_unanswered_meeting_blocks_submit_even_when_acknowledged(test_env, maya)
     assert client.post(f"/api/timesheets/{sheet['id']}/submit", headers=headers, json=ack).status_code == 200
 
 
+def test_unanswered_meeting_counts_only_after_yes(test_env, maya):
+    """US16-03: a 'did you attend?' line adds no hours (total, Unassigned, cap) until answered yes."""
+    client, headers, ids = maya
+    db = test_env[1]()
+    maya_id = db.query(User).filter_by(email="maya.fernando@surge.global").one().id
+    db.add(log(maya_id, ids["TECH-NOVA"], "meeting", MON, "10:00", end="11:00", response="tentative"))
+    db.commit()
+    db.close()
+
+    sheet = open_week(client, headers)
+    (question,) = lines_on(sheet, MON)
+    assert (day_of(sheet, MON)["total_hours"], day_of(sheet, MON)["unassigned_hours"]) == (0.0, 6.0)
+    assert add_line(client, headers, sheet, MON, 6).status_code == 201  # the unanswered hour does not use the cap
+
+    over = client.patch(f"/api/timesheets/lines/{question['id']}", headers=headers, json={"status": "confirmed"})
+    assert over.status_code == 422 and "over its 6h cap" in over.text  # yes would make the day 7h
+
+    resp = client.patch(f"/api/timesheets/lines/{question['id']}", headers=headers, json={"status": "removed"})
+    assert resp.status_code == 200 and day_of(resp.json(), MON)["total_hours"] == 6.0
+
+
 def test_returned_sheet_accepts_edits_and_resubmit(test_env, maya):
     client, headers, _ = maya
     sheet = open_week(client, headers)

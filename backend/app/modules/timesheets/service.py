@@ -71,10 +71,16 @@ def _item(e: EvidenceDTO) -> EvidenceItem:
     )
 
 
+def _counts(ln: TimesheetLine) -> bool:
+    """Removed lines and unanswered 'did you attend?' lines are not hours yet (US16-03)."""
+    unanswered = ln.status == LineStatus.SUGGESTED.value and "did_you_attend" in (ln.flags or [])
+    return ln.status != LineStatus.REMOVED.value and not unanswered
+
+
 def _day_totals(lines: list[TimesheetLine]) -> dict[date, Decimal]:
     totals: dict[date, Decimal] = {}
     for ln in lines:
-        if ln.status != LineStatus.REMOVED.value:
+        if _counts(ln):
             totals[ln.day] = totals.get(ln.day, Decimal(0)) + ln.hours
     return totals
 
@@ -363,7 +369,7 @@ class TimesheetService:
             raise _unprocessable("Restore the line first.")
         hours = line.hours if payload.hours is None else payload.hours
         self._check_hours(hours)
-        old_counted = Decimal(0) if line.status == LineStatus.REMOVED.value else line.hours
+        old_counted = line.hours if _counts(line) else Decimal(0)
         if hours != line.hours and line.source != LineSource.MANUAL.value and line.was_hours is None:
             line.was_hours = line.hours  # keep the original suggestion for the approver
         if payload.status == LineStatus.REMOVED.value:

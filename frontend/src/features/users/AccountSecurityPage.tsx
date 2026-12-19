@@ -277,8 +277,9 @@ export const AccountSecurityPage: React.FC = () => {
                       role="switch"
                       aria-checked={privacy[field]}
                       aria-label={title}
-                      disabled={savingPrivacy}
-                      onClick={() => void handleTogglePrivacy(field, !privacy[field])}
+                      // aria-disabled, not disabled: disabling the focused switch drops keyboard focus to the page (NFR-19).
+                      aria-disabled={savingPrivacy}
+                      onClick={() => !savingPrivacy && void handleTogglePrivacy(field, !privacy[field])}
                       className={`relative inline-flex h-6 w-11 shrink-0 rounded-full transition-colors cursor-pointer ${
                         privacy[field] ? "bg-[#E91D27]" : "bg-neutral-200"
                       }`}

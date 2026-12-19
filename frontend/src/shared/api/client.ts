@@ -129,7 +129,13 @@ async function parseError(response: Response): Promise<ApiError> {
     return new ApiError(response.status, detail, detail);
   }
   if (Array.isArray(detail) && detail[0]?.msg) {
-    return new ApiError(response.status, String(detail[0].msg), detail);
+    // FastAPI 422: one message per problem field; model-level checks have loc ["body"].
+    const messages = detail.map((d: { loc?: unknown[]; msg: unknown }) => {
+      const field = d.loc?.[d.loc.length - 1];
+      const msg = String(d.msg).replace(/^Value error, /, "");
+      return field && field !== "body" ? `${String(field).replace(/_/g, " ")}: ${msg}` : msg;
+    });
+    return new ApiError(response.status, messages.join(" "), detail);
   }
   const message = (detail as { message?: unknown } | null)?.message;
   return new ApiError(response.status, typeof message === "string" ? message : fallback, detail);

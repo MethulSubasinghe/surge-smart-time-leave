@@ -36,11 +36,16 @@ async def lifespan(_app: FastAPI):
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    # The interactive API docs stay off on a public production host
+    docs_off = settings.environment.lower() == "production"
     app = FastAPI(
         title=settings.app_name,
         version="0.1.0-part1",
         description="Modular Monolith API for Surge Global — Part 1: Identity, Hierarchy, Security & Account Portals",
         lifespan=lifespan,
+        docs_url=None if docs_off else "/docs",
+        redoc_url=None if docs_off else "/redoc",
+        openapi_url=None if docs_off else "/openapi.json",
     )
 
     app.add_middleware(

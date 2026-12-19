@@ -96,15 +96,15 @@ def test_replay_twice_adds_nothing_tc26(demo):
     assert not any(r.detail == "Orbit planning" for r in rows)  # declined
     tuesday = [r for r in rows if r.user_id == maya and r.source == "github" and r.occurred_at.weekday() == 1]
     assert len(tuesday) == 5 and {r.project_id for r in tuesday} == {nova}
-    # Replayed rows are recognisable by external id, except PR / review rows (their ids must be ints).
-    unmarked = {r.event_type for r in rows if "demo-" not in r.external_event_id}
-    assert unmarked == {"pull_request", "review"}
-    # Maya's own evidence view labels the replayed commits as demo data.
+    # Every replayed row is recognisable by external id, PR / review rows (int ids) included (US32-02).
+    assert all(":demo-" in r.external_event_id for r in rows)
+    # Maya's own evidence view labels every replayed item as demo data.
     hdrs = _auth(_login(client, "maya.fernando@surge.global")["access_token"])
     resp = client.get("/api/integrations/evidence", headers=hdrs, params={"week_start": week.isoformat()})
     assert resp.status_code == 200, resp.text
-    commits = [e for e in resp.json() if e["event_type"] == "commit"]
-    assert commits and all(e["is_demo"] for e in commits)
+    evidence = resp.json()
+    assert {"pull_request", "review"} <= {e["event_type"] for e in evidence}
+    assert evidence and all(e["is_demo"] for e in evidence)
 
     # Another week replays as new events (ids depend on the week), not as duplicates.
     other = run(client, week - timedelta(days=7), **SECRETS)
