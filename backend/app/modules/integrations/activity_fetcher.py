@@ -308,7 +308,11 @@ def _fetch_jira_logs(
                         )
                         added_worklog = True
 
-                # 2. User-authored Jira changelog events (status transitions, edits) strictly by this user
+                # 2. Jira changelog events:
+                #    - All changes authored by this user (role: "both" if assignee else "actor")
+                #    - Status transitions authored by others on issues assigned to this user (role: "assignee")
+                #      so a PM/QA moving your ticket out of "In Progress" properly closes the time window.
+                is_assignee = bool(assignee_id and assignee_id == resolved_account_id)
                 changelog = issue.get("changelog") or {}
                 histories = changelog.get("histories") or []
                 added_history = False
@@ -321,11 +325,18 @@ def _fetch_jira_logs(
                         (h_author_id and h_author_id == resolved_account_id)
                         or (norm_email and h_author_email == norm_email)
                     )
-                    if not is_own_history:
+                    items = hist.get("items") or []
+                    has_status_change = any(
+                        str(it.get("field") or "").strip().lower() == "status" for it in items
+                    )
+                    if is_own_history:
+                        role = "both" if is_assignee else "actor"
+                    elif is_assignee and has_status_change:
+                        role = "assignee"
+                    else:
                         continue
                     h_dt = _parse_iso_dt(hist.get("created"))
                     if h_dt and start_dt <= h_dt <= end_dt:
-                        items = hist.get("items") or []
                         changes_list = [
                             {
                                 "field": str(it.get("field") or "field"),
@@ -351,6 +362,7 @@ def _fetch_jira_logs(
                                 metadata={
                                     "issue_key": issue_key,
                                     "kind": "changelog",
+                                    "role": role,
                                     "author": h_author_name,
                                     "project_name": proj_name,
                                     "status": issue_status,
@@ -652,7 +664,12 @@ def _fetch_google_surge_calendar_logs(
                     # Skip if employee explicitly declined the invite
                     attendees = ev.get("attendees") or []
                     self_att = next((a for a in attendees if a.get("self")), None)
-                    if self_att and self_att.get("responseStatus") == "declined":
+                    response_status = (
+                        str(self_att.get("responseStatus") or "accepted").strip()
+                        if self_att
+                        else "accepted"
+                    )
+                    if response_status.casefold() == "declined":
                         continue
                     mins = max(1, round((e_dt - s_dt).total_seconds() / 60))
                     title = str(ev.get("summary") or "Surge Calendar Event").strip()
@@ -675,6 +692,7 @@ def _fetch_google_surge_calendar_logs(
                             url=str(ev.get("htmlLink") or ""),
                             metadata={
                                 "kind": "calendar_event",
+                                "response_status": response_status,
                                 "calendar_name": conn.surge_calendar_name,
                                 "location": ev_location,
                                 "organizer": organizer_label,

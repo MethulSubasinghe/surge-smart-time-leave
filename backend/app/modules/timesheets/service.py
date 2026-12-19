@@ -1,5 +1,6 @@
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
@@ -10,7 +11,13 @@ from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
 from app.modules.integrations.contracts import integrations_contract
 from app.modules.projects.contracts import ProjectSummaryDTO, projects_contract
-from app.modules.timesheets.grouping import group_logs_and_calculate_duration
+from app.modules.timesheets.grouping import (
+    QUARTER,
+    business_today,
+    day_cap_hours,
+    group_logs_and_calculate_duration,
+    weekly_cap_hours,
+)
 from app.modules.timesheets.models import (
     EntrySource,
     SliceStatus,
@@ -39,7 +46,21 @@ def _utcnow() -> datetime:
 
 
 def _today_local() -> date:
-    return datetime.now().date()
+    return business_today()
+
+
+def _to_decimal_hours(hours: float) -> Decimal | None:
+    try:
+        dec = Decimal(str(hours))
+    except (InvalidOperation, ValueError):
+        return None
+    if not dec.is_finite():
+        return None
+    return dec
+
+
+def _is_quarter_step(dec: Decimal) -> bool:
+    return dec > 0 and (dec % QUARTER == 0)
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -208,19 +229,32 @@ class TimesheetService:
         )
 
         total_hours = round(sum(e.hours for e in entries_out), 2)
+        weekly_cap = owner.weekly_capacity_hours if owner else 40.0
+        combined_warnings = list(warnings or [])
+        if sheet.status in (TimesheetStatus.DRAFT.value, TimesheetStatus.CHANGES_REQUESTED.value) and entries_out:
+            week_cap_dec = weekly_cap_hours(weekly_cap)
+            logged_dec = sum(
+                (_to_decimal_hours(e.hours) or Decimal(0)) for e in entries_out
+            )
+            remaining_week = week_cap_dec - logged_dec
+            if remaining_week > 0:
+                combined_warnings.append(
+                    f"Remaining weekly capacity: {float(remaining_week):g}h of {float(week_cap_dec):g}h."
+                )
+
         return TimesheetOut(
             id=sheet.id,
             user_id=sheet.user_id,
             employee_name=owner.full_name if owner else "Employee",
             employee_email=owner.email if owner else "",
             department_name=owner.department_name if owner else "",
-            weekly_capacity_hours=owner.weekly_capacity_hours if owner else 40.0,
+            weekly_capacity_hours=weekly_cap,
             week_start_date=sheet.week_start_date,
             week_end_date=sheet.week_end_date,
             status=TimesheetStatus(sheet.status),
             total_hours=total_hours,
             suggestions_enabled=privacy.timesheet_suggestions_enabled,
-            warnings=warnings or [],
+            warnings=combined_warnings,
             available_projects=[
                 TimesheetProjectOptionOut(
                     id=p.id,
@@ -317,28 +351,52 @@ class TimesheetService:
             db.flush()
             return []
 
+        owner = identity_contract.get_user_summary(db, sheet.user_id)
+        weekly_cap = owner.weekly_capacity_hours if owner else 40.0
         user_projects = projects_contract.list_user_projects(db, sheet.user_id)
         allowed_jira_keys = [p.code for p in user_projects] if user_projects else None
         allowed_repos = [p.github_repo for p in user_projects if p.github_repo]
 
+        # Look back 7 days so a Jira "In Progress" window opened in the prior week still covers Monday+
         fetch_res = integrations_contract.fetch_user_activity_logs(
             db,
             user_id=sheet.user_id,
-            start_date=sheet.week_start_date,
+            start_date=sheet.week_start_date - timedelta(days=7),
             end_date=sheet.week_end_date,
             allowed_jira_project_keys=allowed_jira_keys,
             allowed_github_repos=allowed_repos,
         )
 
-        # Resolve projects across all active projects too in case user committed to an org repo before sync
-        all_projects = user_projects or projects_contract.list_active_projects(db)
-        suggested = group_logs_and_calculate_duration(fetch_res.logs, all_projects)
+        slice_status_by_id = {sl.id: sl.status for sl in sheet.slices}
+        reserved_hours_by_day: dict[date, Decimal] = defaultdict(lambda: Decimal(0))
+        for existing in sheet.entries:
+            is_locked = bool(
+                existing.approval_slice_id
+                and slice_status_by_id.get(existing.approval_slice_id)
+                in (SliceStatus.PENDING.value, SliceStatus.APPROVED.value)
+            )
+            if (not existing.is_suggested) or existing.user_edited or is_locked:
+                dec = _to_decimal_hours(existing.hours)
+                if dec is not None and dec > 0:
+                    reserved_hours_by_day[existing.entry_date] += dec
+
+        # Only match against projects the user is actively assigned to (or manages)
+        # so auto-suggested entries never reference unassigned projects.
+        today = _today_local()
+        suggested = group_logs_and_calculate_duration(
+            fetch_res.logs,
+            user_projects,
+            week_start=sheet.week_start_date,
+            week_end=sheet.week_end_date,
+            weekly_capacity_hours=weekly_cap,
+            now=_utcnow() if sheet.week_end_date >= today else None,
+            reserved_hours_by_day=dict(reserved_hours_by_day),
+        )
 
         new_fingerprints = {item.fingerprint for item in suggested}
         existing_by_fp = {
             e.fingerprint: e for e in sheet.entries if e.fingerprint
         }
-        slice_status_by_id = {sl.id: sl.status for sl in sheet.slices}
 
         # Prune stale untouched suggested entries whose fingerprint is no longer produced
         # (e.g. grouping interval changed, worktool source toggled off, or calendar event removed)
@@ -471,6 +529,92 @@ class TimesheetService:
                     detail="Entries in a pending or approved approval slice are locked.",
                 )
 
+    def _enforce_entry_rules(
+        self,
+        db: Session,
+        actor: UserSummaryDTO,
+        sheet: Timesheet,
+        *,
+        entry_date: date,
+        hours: float,
+        project_id: str | None,
+        exclude_entry_id: str | None = None,
+        previous_date: date | None = None,
+        previous_hours: float | None = None,
+    ) -> Decimal:
+        if entry_date < sheet.week_start_date or entry_date > sheet.week_end_date:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"Date {entry_date.isoformat()} is outside this timesheet's week "
+                    f"({sheet.week_start_date.isoformat()} to {sheet.week_end_date.isoformat()})."
+                ),
+            )
+        if entry_date > _today_local():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Future days cannot be logged yet.",
+            )
+
+        dec_hours = _to_decimal_hours(hours)
+        if dec_hours is None or not _is_quarter_step(dec_hours):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Hours must be greater than 0 and in 0.25h steps (e.g. 0.25, 0.5, 0.75, 1.0).",
+            )
+
+        day_cap = day_cap_hours(actor.weekly_capacity_hours, entry_date)
+        week_cap = weekly_cap_hours(actor.weekly_capacity_hours)
+
+        # Cutting hours on the same day is always allowed so users can fix an over-cap sheet
+        is_cutting_same_day = (
+            previous_date is not None
+            and previous_date == entry_date
+            and previous_hours is not None
+            and dec_hours < (_to_decimal_hours(previous_hours) or Decimal(0))
+        )
+        if not is_cutting_same_day:
+            existing_day_total = Decimal(0)
+            existing_week_total = Decimal(0)
+            for e in sheet.entries:
+                if e.id == exclude_entry_id:
+                    continue
+                d = _to_decimal_hours(e.hours)
+                if d is not None and d > 0:
+                    existing_week_total += d
+                    if e.entry_date == entry_date:
+                        existing_day_total += d
+
+            new_day_total = existing_day_total + dec_hours
+            if new_day_total > day_cap:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        f"{entry_date.isoformat()} would total {float(new_day_total):g}h, "
+                        f"exceeding the daily cap of {float(day_cap):g}h."
+                    ),
+                )
+
+            new_week_total = existing_week_total + dec_hours
+            if new_week_total > week_cap:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        f"Weekly total would reach {float(new_week_total):g}h, "
+                        f"exceeding your contracted weekly capacity of {float(week_cap):g}h."
+                    ),
+                )
+
+        if project_id:
+            user_project_ids = {p.id for p in projects_contract.list_user_projects(db, actor.id)}
+            if project_id not in user_project_ids:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="You are not assigned to the selected project.",
+                )
+
+        return dec_hours
+
     def add_entry(
         self,
         db: Session,
@@ -489,6 +633,15 @@ class TimesheetService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Manual entries can only be added to the current week's timesheet.",
             )
+
+        dec_hours = self._enforce_entry_rules(
+            db,
+            actor,
+            sheet,
+            entry_date=payload.entry_date,
+            hours=payload.hours,
+            project_id=payload.project_id or None,
+        )
 
         # If adding to a project whose slice is already approved/pending, block
         if payload.project_id:
@@ -529,7 +682,7 @@ class TimesheetService:
             task_key=payload.task_key.strip().upper(),
             title=payload.title.strip(),
             notes=payload.notes.strip(),
-            hours=float(payload.hours),
+            hours=float(dec_hours),
             source=EntrySource.MANUAL.value,
             is_suggested=False,
             user_edited=True,
@@ -557,6 +710,27 @@ class TimesheetService:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Timesheet entry not found.")
         self._ensure_entry_editable(sheet, entry)
 
+        new_date = payload.entry_date if payload.entry_date is not None else entry.entry_date
+        new_hours = payload.hours if payload.hours is not None else entry.hours
+        if payload.clear_project:
+            new_project_id = None
+        elif payload.project_id is not None:
+            new_project_id = payload.project_id or None
+        else:
+            new_project_id = entry.project_id
+
+        dec_hours = self._enforce_entry_rules(
+            db,
+            actor,
+            sheet,
+            entry_date=new_date,
+            hours=new_hours,
+            project_id=new_project_id,
+            exclude_entry_id=entry.id,
+            previous_date=entry.entry_date,
+            previous_hours=entry.hours,
+        )
+
         if payload.entry_date is not None:
             entry.entry_date = payload.entry_date
         if payload.clear_project:
@@ -570,7 +744,7 @@ class TimesheetService:
         if payload.notes is not None:
             entry.notes = payload.notes.strip()
         if payload.hours is not None:
-            entry.hours = float(payload.hours)
+            entry.hours = float(dec_hours)
         entry.user_edited = True
 
         db.commit()
@@ -618,7 +792,12 @@ class TimesheetService:
             general_errors.append("Add at least one timesheet entry before submitting.")
             return general_errors, dict(entry_errors)
 
+        owner = identity_contract.get_user_summary(db, sheet.user_id)
+        weekly_cap = owner.weekly_capacity_hours if owner else 40.0
+        today = _today_local()
+
         active_projects = {p.id: p for p in projects_contract.list_active_projects(db)}
+        user_project_ids = {p.id for p in projects_contract.list_user_projects(db, sheet.user_id)}
         hours_by_day: dict[date, list[TimesheetEntry]] = defaultdict(list)
 
         for entry in sheet.entries:
@@ -626,25 +805,51 @@ class TimesheetService:
                 entry_errors[entry.id].append(
                     f"Date {entry.entry_date.isoformat()} is outside {sheet.week_start_date.isoformat()} to {sheet.week_end_date.isoformat()}."
                 )
+            elif entry.entry_date > today:
+                entry_errors[entry.id].append("Future days cannot be logged yet.")
+
             if len((entry.title or "").strip()) < 2:
                 entry_errors[entry.id].append("Task description must be at least 2 characters.")
-            if entry.hours <= 0:
+
+            dec_hours = _to_decimal_hours(entry.hours)
+            if dec_hours is None or dec_hours <= 0:
                 entry_errors[entry.id].append("Hours must be greater than 0.")
-            elif entry.hours > 24:
+            elif not _is_quarter_step(dec_hours):
+                entry_errors[entry.id].append("Hours must be in 0.25h steps (e.g. 0.25, 0.5, 0.75, 1.0).")
+            elif dec_hours > Decimal(24):
                 entry_errors[entry.id].append("A single entry cannot exceed 24 hours.")
-            if entry.project_id and entry.project_id not in active_projects:
-                entry_errors[entry.id].append("Referenced project is inactive or no longer exists.")
+
+            if entry.project_id:
+                if entry.project_id not in active_projects:
+                    entry_errors[entry.id].append("Referenced project is inactive or no longer exists.")
+                elif entry.project_id not in user_project_ids:
+                    entry_errors[entry.id].append("You are not assigned to the referenced project.")
 
             hours_by_day[entry.entry_date].append(entry)
 
-        for day, day_entries in hours_by_day.items():
-            day_total = sum(max(0.0, float(e.hours)) for e in day_entries)
-            if day_total > 24.0:
+        week_cap = weekly_cap_hours(weekly_cap)
+        week_total = Decimal(0)
+        for day, day_entries in sorted(hours_by_day.items()):
+            day_cap = day_cap_hours(weekly_cap, day)
+            day_total = sum(
+                (_to_decimal_hours(e.hours) or Decimal(0))
+                for e in day_entries
+                if (_to_decimal_hours(e.hours) or Decimal(0)) > 0
+            )
+            week_total += day_total
+            if day_total > day_cap:
                 general_errors.append(
-                    f"Total logged hours on {day.isoformat()} ({day_total:.2f}h) exceed 24 hours."
+                    f"Total logged hours on {day.isoformat()} ({float(day_total):g}h) exceed the daily cap ({float(day_cap):g}h)."
                 )
                 for e in day_entries:
-                    entry_errors[e.id].append(f"Daily total on {day.isoformat()} exceeds 24h.")
+                    entry_errors[e.id].append(
+                        f"Daily total on {day.isoformat()} ({float(day_total):g}h) exceeds {float(day_cap):g}h cap."
+                    )
+
+        if week_total > week_cap:
+            general_errors.append(
+                f"Total weekly hours ({float(week_total):g}h) exceed your contracted weekly capacity ({float(week_cap):g}h)."
+            )
 
         return general_errors, dict(entry_errors)
 
