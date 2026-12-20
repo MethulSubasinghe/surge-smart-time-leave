@@ -1,8 +1,10 @@
+import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
+from app.core.events import DomainEvent, event_bus
 from app.modules.identity.models import (
     AccountRequest,
     AccountRequestStatus,
@@ -194,6 +196,8 @@ class IdentityRepository:
         metadata_json: dict | None = None,
     ) -> SecurityAuditLog:
         record = SecurityAuditLog(
+            id=str(uuid.uuid4()),  # set now, not at flush: the event below names this row
+            created_at=datetime.now(timezone.utc),
             event_type=event_type,
             actor_user_id=actor_user_id,
             actor_email=actor_email,
@@ -205,6 +209,12 @@ class IdentityRepository:
             metadata_json=metadata_json or {},
         )
         db.add(record)
+        # Fires inside the caller's open transaction (unlike other events), so what subscribers write commits or
+        # rolls back with this row; a subscriber must therefore never raise (the bus would roll the caller back).
+        event_bus.publish(DomainEvent("identity.audit_recorded", payload={
+            "audit_id": record.id, "event_type": event_type, "status": status, "actor_user_id": actor_user_id,
+            "metadata": dict(record.metadata_json), "occurred_at": record.created_at,
+        }, db=db))
         return record
 
     def list_audit_logs(

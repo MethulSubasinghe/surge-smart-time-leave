@@ -75,7 +75,7 @@ class ApprovalLineOut(BaseModel):
     day: date
     type: str
     hours: float
-    source_label: str  # from activity | edited (was Xh) | manual
+    source_label: str  # from activity | from app activity | edited (was Xh) | manual
     note: str
     flags: list[str]
 

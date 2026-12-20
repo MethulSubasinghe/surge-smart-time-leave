@@ -21,6 +21,7 @@ class EvidenceSource(str, Enum):
     GITHUB = "github"
     JIRA = "jira"
     CALENDAR = "calendar"
+    APP = "app"  # the person's own actions in this app (US35), copied from successful audit rows
 
 
 class EvidenceEventType(str, Enum):
@@ -29,6 +30,7 @@ class EvidenceEventType(str, Enum):
     REVIEW = "review"
     ISSUE_TRANSITION = "issue_transition"
     MEETING = "meeting"
+    APP_ACTION = "app_action"
 
 
 class MatchStatus(str, Enum):

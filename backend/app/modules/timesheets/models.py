@@ -30,6 +30,7 @@ class LineSource(str, Enum):
     CALENDAR = "calendar"
     JIRA = "jira"
     GITHUB = "github"
+    APP = "app"  # in-app actions (US35), always an estimate
     MANUAL = "manual"
 
 

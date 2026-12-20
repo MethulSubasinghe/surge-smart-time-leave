@@ -275,7 +275,7 @@ export interface AccessRequest {
 // ---------- Timesheets (backend/app/modules/timesheets/schemas.py) ----------
 
 export type TimesheetStatus = "draft" | "submitted" | "pm_approved" | "approved" | "returned";
-export type TimesheetLineSource = "calendar" | "jira" | "github" | "manual";
+export type TimesheetLineSource = "calendar" | "jira" | "github" | "app" | "manual";
 export type TimesheetLineStatus = "suggested" | "confirmed" | "edited" | "removed";
 
 export interface TimesheetLine {
@@ -329,8 +329,8 @@ export type EvidenceMatchStatus = "matched" | "needs_project" | "ambiguous" | "d
 export interface Evidence {
   id: string;
   external_event_id: string;
-  source: "github" | "jira" | "calendar";
-  event_type: "commit" | "pull_request" | "review" | "issue_transition" | "meeting";
+  source: "github" | "jira" | "calendar" | "app";
+  event_type: "commit" | "pull_request" | "review" | "issue_transition" | "meeting" | "app_action";
   external_actor: string;
   resource_ref: string;
   occurred_at: string;
@@ -346,7 +346,7 @@ export interface Evidence {
 
 // GET /api/integrations/sources/me: the employee's own view of each source.
 export interface SourceInfo {
-  source: Evidence["source"];
+  source: Exclude<Evidence["source"], "app">; // app activity has no source switch of its own
   enabled: boolean;
   fields_collected: string[];
   purpose: string;

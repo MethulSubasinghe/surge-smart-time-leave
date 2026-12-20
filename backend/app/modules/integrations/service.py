@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import re
 from collections import Counter
 from collections.abc import Callable, Mapping
@@ -14,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.dates import BUSINESS_TZ, business_date, business_today
+from app.core.events import DomainEvent, event_bus
 from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
 from app.modules.integrations import connect
@@ -471,8 +473,6 @@ class IntegrationsService:
     def _add_row(self, db: Session, row: ActivityLog) -> int:
         """1 if stored, 0 if a concurrent delivery stored the same row first."""
         # Savepoint: a commit stored concurrently by another delivery skips only that commit.
-        # shortcut: pysqlite's legacy mode commits a savepoint opened before the first write on
-        # release; harmless (rows dedupe on external_event_id), and production runs Postgres.
         try:
             with db.begin_nested():
                 integrations_repo.add_activity(db, row)
@@ -790,3 +790,77 @@ class IntegrationsService:
 
 
 integrations_service = IntegrationsService()
+
+
+# ---------- In-app work as evidence (US35) ----------
+
+logger = logging.getLogger(__name__)
+
+# Audit event -> evidence title: the allow-list of in-app work. Titles are neutral (the audit detail holds emails).
+# Not counted: sign-ins, password and privacy changes, refusals, the person's own timesheet edits and
+# submission, and connecting their own tool account (sprint-1 finish-plan, US35).
+APP_ACTIONS = {
+    "account_request.onboarding_submitted": "Onboarding request submitted",
+    "account_request.deactivation_submitted": "Deactivation request submitted",
+    "account_request.reactivation_submitted": "Reactivation request submitted",
+    "account_request.cancelled": "Account request cancelled",
+    "account_request.rejected": "Account request rejected",
+    "user.created": "Account created",
+    "user.deactivated": "Account deactivated",
+    "user.activated": "Account reactivated",
+    "user.updated": "Account details updated",
+    "user.unlocked": "Account unlocked",
+    "user.sessions_force_revoked": "Sessions revoked",
+    "external_identity.linked": "Tool account linked",
+    "external_identity.corrected": "Tool account corrected",
+    "access_request.created": "Access requested",
+    "access_request.approved": "Access request approved",
+    "access_request.rejected": "Access request rejected",
+    "project.creation_requested": "Project requested",
+    "project.approved": "Project confirmed",
+    "project.rejected": "Project rejected",
+    "project.cancelled": "Project request cancelled",
+    "project.closed": "Project closed",
+    "project.pm_reassigned": "Project manager changed",
+    "project.member_added": "Project member added",
+    "project.member_removed": "Project member removed",
+    "project.resource_registered": "Project resource registered",
+    "project.resource_retired": "Project resource retired",
+    "timesheet.group_approved": "Timesheet approved",
+    "timesheet.approved": "Timesheet approved",
+    "timesheet.returned": "Timesheet returned",
+    "timesheet.reopened": "Timesheet reopened",
+}
+
+
+def _on_audit_recorded(e: DomainEvent) -> None:
+    """Copy an allow-listed successful action into the actor's evidence, inside the audit row's transaction."""
+    p, db = e.payload, e.db
+    actor_id = p["actor_user_id"]
+    if p["status"] != "success" or not actor_id or p["event_type"] not in APP_ACTIONS:
+        return
+    try:
+        if not identity_contract.get_privacy_flags(db, actor_id).timesheet_suggestions_enabled:
+            return  # suggestions switched off: nothing to suggest from
+        # Only a project the person manages; any other named project (or none) is Internal work.
+        project = p["metadata"].get("project_id") and projects_contract.get_project_summary(db, p["metadata"]["project_id"])
+        manages = bool(project) and project.project_manager_id == actor_id
+        # Plain add, no savepoint: begin_nested() would flush the caller's half-finished work, and
+        # app:<audit id> is a fresh uuid per audit row, so there is nothing to dedupe.
+        db.add(ActivityLog(
+            source=EvidenceSource.APP.value,
+            external_event_id=f"app:{p['audit_id']}",
+            event_type=EvidenceEventType.APP_ACTION.value,
+            occurred_at=p["occurred_at"],
+            detail=APP_ACTIONS[p["event_type"]],
+            user_id=actor_id,
+            project_id=project.id if manages else None,
+            match_status=(MatchStatus.MATCHED if manages else MatchStatus.INTERNAL).value,
+        ))
+    except Exception:
+        # Never raise: the bus would roll back the caller's still-open transaction (identity_repo.add_audit_log).
+        logger.exception("app activity evidence failed", extra={"audit_id": p["audit_id"]})
+
+
+# Module import runs once per process, so this never doubles up (never subscribe in create_app()).
+event_bus.subscribe("identity.audit_recorded", _on_audit_recorded)

@@ -78,6 +78,8 @@ const sourceLabel = (ln: TimesheetLine) =>
     ? "manual"
     : ln.status === "edited" && ln.was_hours != null
     ? `edited (was ${ln.was_hours}h)`
+    : ln.source === "app"
+    ? "from app activity"
     : "from activity";
 
 const smallButton =

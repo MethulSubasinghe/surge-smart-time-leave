@@ -17,8 +17,12 @@ Reviewer time comes from activity, never from queue time: other status changes a
 commit or PR review. Every move a person made on someone else's issue (role actor) is a point, a
 hand-back to In Progress or a move out of it included; a move made by someone else on the person's
 own issue (role assignee) is never a point. Points on the same project join a session while the
-gap is under 2h; a session runs from 30 min before its first point to its last. A session is
-labelled "github" if it holds any GitHub event, else "jira".
+gap is under 2h; a session runs from 30 min before its first point to its last.
+
+In-app actions (US35, kind "app_action": onboarding, account and access decisions, project set-up, member
+changes, timesheet approvals) are points too, on the project the person manages or on Internal. A session
+is labelled "github" if it holds any GitHub event, else "jira" if it holds any Jira move, else "app"
+(only in-app actions, type "admin"); mixed sessions keep the tool label, the stronger evidence.
 """
 
 from dataclasses import dataclass
@@ -31,6 +35,7 @@ QUARTER = 15 * 60  # seconds in 0.25h
 SESSION_GAP = timedelta(hours=2)
 SESSION_LEAD = timedelta(minutes=30)
 GITHUB_KINDS = {"commit", "pull_request", "review"}
+APP_KIND = "app_action"
 IN_PROGRESS_STATUSES = {"in progress"}
 
 
@@ -44,7 +49,7 @@ class EvidenceItem:
     """
 
     id: str
-    kind: str  # commit | pull_request | review | issue_transition | meeting
+    kind: str  # commit | pull_request | review | issue_transition | meeting | app_action
     project_id: str | None  # None = Internal (the employee placed it there)
     start: datetime  # ActivityLog.occurred_at
     end: datetime | None = None  # meetings only
@@ -59,8 +64,8 @@ class EvidenceItem:
 class SuggestedLine:
     day: date
     project_id: str | None  # None = Internal
-    type: str  # client meeting | development
-    source: str  # calendar | jira | github
+    type: str  # client meeting | development | admin
+    source: str  # calendar | jira | github | app
     hours: Decimal
     flags: tuple[str, ...]  # did_you_attend | overlap | weak | estimate
     evidence_ids: tuple[str, ...]
@@ -101,7 +106,7 @@ def _in_progress(status: str | None) -> bool:
 
 
 def _is_point(i: EvidenceItem) -> bool:
-    if i.kind in GITHUB_KINDS or (i.kind == "issue_transition" and i.role == "actor"):
+    if i.kind in GITHUB_KINDS or i.kind == APP_KIND or (i.kind == "issue_transition" and i.role == "actor"):
         return True
     # The owner's openers and closers make blocks; the assignee row of someone else's move is not their activity.
     return (i.kind == "issue_transition" and i.role != "assignee"
@@ -192,8 +197,10 @@ def build_suggestions(
                 sessions.append([p])
         for sess in sessions:
             s, e = _local(sess[0].start) - SESSION_LEAD, _local(sess[-1].start)
-            source = "github" if any(p.kind in GITHUB_KINDS for p in sess) else "jira"
-            candidates.append((_local(sess[0].start).date(), 2, s, project_id, "development", source,
+            kinds = {p.kind for p in sess}
+            source = "github" if kinds & GITHUB_KINDS else "app" if kinds == {APP_KIND} else "jira"
+            candidates.append((_local(sess[0].start).date(), 2, s, project_id,
+                               "admin" if source == "app" else "development", source,
                                [(s, e)], ("estimate",), tuple(p.id for p in sess)))
 
     result: dict[date, DaySuggestion] = {}

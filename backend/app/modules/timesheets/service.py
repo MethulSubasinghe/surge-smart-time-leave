@@ -125,7 +125,7 @@ def _source_label(ln: TimesheetLine) -> str:
         return "manual"
     if ln.status == LineStatus.EDITED.value:
         return f"edited (was {float(ln.was_hours):g}h)"
-    return "from activity"
+    return "from app activity" if ln.source == LineSource.APP.value else "from activity"
 
 
 def _group_label(db: Session, project_id: str | None) -> str:
