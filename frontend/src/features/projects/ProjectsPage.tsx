@@ -1136,7 +1136,7 @@ const ProjectTeamModal: React.FC<{
   const [newRef, setNewRef] = useState("");
   const [accessRequests, setAccessRequests] = useState<AccessRequest[]>([]);
   const [reqUserId, setReqUserId] = useState("");
-  const [reqResourceId, setReqResourceId] = useState("");
+  const [picked, setPicked] = useState<string[]>([]);
   const [reqReason, setReqReason] = useState("");
 
   const base = `/api/projects/${project.id}`;
@@ -1205,22 +1205,45 @@ const ProjectTeamModal: React.FC<{
     }
   };
 
+  // Latest request per resource for the chosen member decides the badge.
+  const accessState = (resourceId: string) => {
+    const latest = accessRequests
+      .filter((r) => r.target_user_id === reqUserId && r.resource_id === resourceId)
+      .sort((x, y) => y.created_at.localeCompare(x.created_at))[0];
+    if (!latest) return "none";
+    if (latest.status === "pending") return "pending";
+    if (latest.type === "grant" && latest.status === "approved") return "approved";
+    if (latest.type === "grant" && latest.status === "rejected") return "rejected";
+    return "none";
+  };
+  const BADGES = {
+    none: "no access",
+    pending: "pending",
+    approved: "approved",
+    rejected: "rejected \u2014 request again",
+  } as const;
+
   const handleRequestAccess = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (
-      await run(`${base}/access-requests`, {
-        method: "POST",
-        body: JSON.stringify({
-          target_user_id: reqUserId,
-          resource_id: reqResourceId,
-          reason: reqReason.trim(),
-        }),
-      })
-    ) {
-      setReqUserId("");
-      setReqResourceId("");
-      setReqReason("");
+    setBusy(true);
+    setError(null);
+    const failures: string[] = [];
+    for (const id of picked) {
+      try {
+        await apiRequest<unknown>(`${base}/access-requests`, {
+          method: "POST",
+          body: JSON.stringify({ resource_id: id, target_user_id: reqUserId, reason: reqReason.trim() }),
+        });
+      } catch (err) {
+        const ref = resources.find((r) => r.id === id)?.ref ?? id;
+        failures.push(`${ref}: ${err instanceof ApiError ? err.detail : "Request failed."}`);
+      }
     }
+    setPicked([]);
+    setReqReason("");
+    await load();
+    if (failures.length) setError(failures.join("; "));
+    setBusy(false);
   };
 
   const selectClass =
@@ -1387,7 +1410,10 @@ const ProjectTeamModal: React.FC<{
                 <select
                   required
                   value={reqUserId}
-                  onChange={(e) => setReqUserId(e.target.value)}
+                  onChange={(e) => {
+                    setReqUserId(e.target.value);
+                    setPicked([]);
+                  }}
                   className={`${selectClass} mt-1 font-normal`}
                 >
                   <option value="">Select a member...</option>
@@ -1400,24 +1426,40 @@ const ProjectTeamModal: React.FC<{
                     ))}
                 </select>
               </label>
-              <label className="text-xs font-semibold text-neutral-700">
-                Resource
-                <select
-                  required
-                  value={reqResourceId}
-                  onChange={(e) => setReqResourceId(e.target.value)}
-                  className={`${selectClass} mt-1 font-normal`}
-                >
-                  <option value="">Select a resource...</option>
-                  {resources
-                    .filter((r) => r.status === "active")
-                    .map((r) => (
-                      <option key={r.id} value={r.id}>
-                        {RESOURCE_KIND_LABELS[r.kind]}: {r.ref}
-                      </option>
-                    ))}
-                </select>
-              </label>
+              <fieldset className="col-span-2">
+                <legend className="text-xs font-semibold text-neutral-700">Resources</legend>
+                {!reqUserId ? (
+                  <p className="text-xs text-neutral-500 mt-1">Select a member to see their access.</p>
+                ) : (
+                  <ul className="mt-1 divide-y divide-neutral-100 rounded-xl border border-neutral-200">
+                    {resources
+                      .filter((r) => r.status === "active")
+                      .map((r) => {
+                        const st = accessState(r.id);
+                        const locked = st === "pending" || st === "approved";
+                        return (
+                          <li key={r.id}>
+                            <label className="flex items-center gap-2 px-3 py-2 text-xs">
+                              <input
+                                type="checkbox"
+                                disabled={locked || busy}
+                                checked={picked.includes(r.id)}
+                                onChange={(e) =>
+                                  setPicked((p) => (e.target.checked ? [...p, r.id] : p.filter((x) => x !== r.id)))
+                                }
+                              />
+                              <span className="text-neutral-500">{RESOURCE_KIND_LABELS[r.kind]}</span>
+                              <span className="font-mono font-semibold text-[#171717]">{r.ref}</span>
+                              <span className="ml-auto rounded-full border border-neutral-200 px-2 py-0.5 text-neutral-600">
+                                {BADGES[st]}
+                              </span>
+                            </label>
+                          </li>
+                        );
+                      })}
+                  </ul>
+                )}
+              </fieldset>
               <label className="col-span-2 text-xs font-semibold text-neutral-700">
                 Reason (optional)
                 <input
@@ -1431,10 +1473,10 @@ const ProjectTeamModal: React.FC<{
               <div className="col-span-2 flex justify-end">
                 <button
                   type="submit"
-                  disabled={busy || !reqUserId || !reqResourceId}
+                  disabled={busy || picked.length === 0}
                   className="rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-4 py-2 transition cursor-pointer disabled:opacity-50"
                 >
-                  Request access
+                  Request access ({picked.length})
                 </button>
               </div>
             </form>
