@@ -96,3 +96,11 @@ class SourceInfoOut(BaseModel):
     purpose: str
     last_import_at: datetime | None
     has_demo_data: bool
+    # "Connect GitHub / Jira" (always false / None for the calendar, which is imported, not connected)
+    connect_available: bool = False  # the server has OAuth credentials for this tool
+    connected: bool = False
+    handle: str | None = None  # the person's own linked login / account ID
+
+
+class ConnectStartOut(BaseModel):
+    authorize_url: str

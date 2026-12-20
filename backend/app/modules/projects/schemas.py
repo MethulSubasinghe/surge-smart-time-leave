@@ -141,6 +141,9 @@ class AccessRequestOut(BaseModel):
     expires_at: date | None = None
     created_at: datetime
     reviewed_at: datetime | None = None
+    # Live: does the person have a linked tool account for this resource's tool? Always true for kinds
+    # that need none (e.g. test_environment). False on an approved grant = "waiting for them to connect".
+    account_linked: bool = True
 
 
 class ProjectCloseRequest(BaseModel):

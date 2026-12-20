@@ -120,6 +120,17 @@ def _on_access_decided(e: DomainEvent) -> None:
     )
 
 
+def _on_account_connect_needed(e: DomainEvent) -> None:
+    tool = {"github": "GitHub", "jira": "Jira"}[e.payload["provider"]]
+    notification_service.notify(
+        e.db, event=e.name, recipient_user_ids=[e.payload["target_user_id"]],
+        ref_type="access_request", ref_id=e.payload["access_request_id"],
+        message=f"IT approved your access to {_resource(e)} on {_project_code(e.db, e.payload['project_id'])}. "
+        f"Connect your {tool} account on your account page so your {tool} work is recognised.",
+        link="account",
+    )
+
+
 def _on_timesheet_awaiting(e: DomainEvent) -> None:
     """timesheets.submitted / pm_approved: payload approvals maps each approver to their approval row."""
     employee = identity_contract.get_user_summary(e.db, e.payload["user_id"])
@@ -154,6 +165,7 @@ _SUBSCRIBERS = {
     "projects.access_requested": _on_access_requested,
     "projects.access_granted": _on_access_decided,
     "projects.access_rejected": _on_access_decided,
+    "projects.account_connect_needed": _on_account_connect_needed,
     "timesheets.submitted": _on_timesheet_awaiting,
     "timesheets.pm_approved": _on_timesheet_awaiting,
     "timesheets.approved": _on_timesheet_decided,

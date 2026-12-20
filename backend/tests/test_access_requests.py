@@ -75,14 +75,13 @@ def test_tc11_tc12_request_review_identities_and_events(test_env):
     try:
         review = lambda ref, body: client.post(f"/api/access-requests/{ids[ref]}/review", headers=it_hdrs, json=body)
 
-        # TC-12: first Jira and first GitHub approval need the tool account
-        assert review("NOVA", {"decision": "approve"}).status_code == 400
-        assert review("NOVA", {"decision": "approve", "handle": " 5b10ac8d82e05b22cc7d4ef5 "}).status_code == 200
-        assert review("surge-global-pppm/nova", {"decision": "approve"}).status_code == 400
+        # TC-12: IT may still type the tool account on a first Jira / GitHub approval (fallback to self-connect)
+        nova = review("NOVA", {"decision": "approve", "handle": " 5b10ac8d82e05b22cc7d4ef5 "})
+        assert (nova.status_code, nova.json()["account_linked"]) == (200, True)
         gh = review("surge-global-pppm/nova", {"decision": "approve", "handle": "DOkafor", "email": "Daniel.Okafor@example.com"})
         assert gh.status_code == 200, gh.text
         # Second GitHub approval for Daniel needs no handle
-        assert review("surge-global-pppm/shared-ui", {"decision": "approve"}).status_code == 200
+        assert review("surge-global-pppm/shared-ui", {"decision": "approve"}).json()["account_linked"] is True
 
         # Reject needs a note
         assert review("nova-staging", {"decision": "reject"}).status_code == 400
@@ -94,6 +93,9 @@ def test_tc11_tc12_request_review_identities_and_events(test_env):
         event_bus.unsubscribe("projects.access_rejected", captured.append)
 
     assert [e.name for e in captured] == ["projects.access_granted"] * 3 + ["projects.access_rejected"]
+    # IT typed the accounts, so Daniel is never asked to connect them himself
+    events = {n["event"] for n in client.get("/api/notifications", headers=_auth(daniel["access_token"])).json()}
+    assert "projects.account_connect_needed" not in events
     assert captured[-1].payload == {
         "access_request_id": ids["nova-staging"],
         "project_id": atlas["id"],

@@ -105,6 +105,8 @@ As sections 5 and 6 below, with these URLs:
 
 The secrets are the `GITHUB_WEBHOOK_SECRET` and `JIRA_WEBHOOK_SECRET` config vars (`heroku config:get GITHUB_WEBHOOK_SECRET -a <app-name>`), passed only through a private channel.
 
+**Connect GitHub / Jira.** Employees link their own tool accounts, so IT never types a login or account ID. Register a GitHub OAuth App (under the org, no scopes) and an Atlassian developer-console app with the User Identity API and the `read:me` scope. Their callback URLs are `{APP_BASE_URL}/api/integrations/github/connect/callback` and `{APP_BASE_URL}/api/integrations/jira/connect/callback` (here `https://app.nutechsolutions.online/...`). Set `APP_BASE_URL` and the four `GITHUB_OAUTH_CLIENT_ID` / `_SECRET` and `ATLASSIAN_OAUTH_CLIENT_ID` / `_SECRET` config vars, passed only through a private channel. A tool whose id or secret is empty is simply not offered.
+
 ### H6. Check from outside
 
 ```bash
@@ -186,6 +188,8 @@ GitHub / Jira ─https─> api.<team-domain> ─┤ Caddy (HTTPS) ──> nginx 
 | `GITHUB_WEBHOOK_SECRET` | `<openssl rand -hex 32>` | Give the same value to Methul for step 5, privately |
 | `JIRA_WEBHOOK_SECRET` | `<openssl rand -hex 32>` | Give the same value to Methul for step 6, privately |
 | `CORS_ORIGINS` | `https://app.<team-domain>` | Comma-separated if more than one |
+| `APP_BASE_URL` | `https://app.<team-domain>` | Origin used for the "Connect GitHub / Jira" OAuth callbacks (see H5) |
+| `GITHUB_OAUTH_CLIENT_ID` / `_SECRET`, `ATLASSIAN_OAUTH_CLIENT_ID` / `_SECRET` | From the two OAuth apps (see H5) | Private; a tool with an empty id or secret is not offered |
 | `COOKIE_SECURE` | `true` | Refresh cookie only over HTTPS |
 | `ENABLE_DEMO_LOGIN` | `false` | One-click login without a password; the backend refuses to start with `true` when `ENVIRONMENT=production` |
 | `SEED_DEMO_DATA` | `true` for the demo, `false` afterwards | Seeds the fictional Surge organisation at start-up |

@@ -18,7 +18,7 @@ const EVENT_TYPES = [
   "project.pm_reassigned", "project.member_added", "project.member_removed",
   "project.resource_registered", "project.resource_retired", "project.closed",
   "access_request.created", "access_request.approved", "access_request.rejected",
-  "external_identity.linked", "external_identity.corrected",
+  "external_identity.linked", "external_identity.corrected", "external_identity.self_connected", "external_identity.self_connect_refused",
   "timesheet.line_added", "timesheet.line_edited", "timesheet.submitted", "timesheet.group_approved",
   "timesheet.approved", "timesheet.returned", "timesheet.reopened",
 ];

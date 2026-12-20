@@ -16,11 +16,21 @@ const HANDLE_LABELS: Partial<Record<AccessRequest["resource_kind"], string>> = {
   jira_project: "Jira account ID",
 };
 
+const TOOL_FOR_KIND: Partial<Record<AccessRequest["resource_kind"], string>> = {
+  github_repo: "GitHub",
+  jira_project: "Jira",
+};
+
+// An approved grant whose person has not linked their tool account yet.
+const isWaitingToConnect = (r: AccessRequest) =>
+  r.type === "grant" && r.status === "approved" && !r.account_linked && Boolean(TOOL_FOR_KIND[r.resource_kind]);
+
 const inputClass =
   "w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs focus:outline-none focus:border-[#171717]";
 
 export const AccessRequestsPage: React.FC = () => {
   const [requests, setRequests] = useState<AccessRequest[]>([]);
+  const [waiting, setWaiting] = useState<AccessRequest[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -34,7 +44,12 @@ export const AccessRequestsPage: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      setRequests(await apiRequest<AccessRequest[]>("/api/access-requests?status=pending"));
+      const [pending, approved] = await Promise.all([
+        apiRequest<AccessRequest[]>("/api/access-requests?status=pending"),
+        apiRequest<AccessRequest[]>("/api/access-requests?status=approved"),
+      ]);
+      setRequests(pending);
+      setWaiting(approved.filter(isWaitingToConnect));
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : "Unable to load access requests.");
     } finally {
@@ -60,18 +75,21 @@ export const AccessRequestsPage: React.FC = () => {
     setBusy(true);
     setError(null);
     try {
-      await apiRequest<AccessRequest>(`/api/access-requests/${modal.request.id}/review`, {
+      const reviewed = await apiRequest<AccessRequest>(`/api/access-requests/${modal.request.id}/review`, {
         method: "POST",
         body: JSON.stringify({
           decision: modal.decision,
           review_note: note.trim(),
-          // Blank means "already linked"; the backend returns 400 if a handle is still needed.
+          // Blank: already linked, or the person connects their own account after approval.
           handle: handle.trim() || undefined,
           email: email.trim() || undefined,
         }),
       });
       setNotice(
-        `${modal.decision === "approve" ? "Approved" : "Rejected"} access to ${modal.request.resource_ref} for ${modal.request.target_user_name}.`
+        `${modal.decision === "approve" ? "Approved" : "Rejected"} access to ${modal.request.resource_ref} for ${modal.request.target_user_name}.` +
+          (isWaitingToConnect(reviewed)
+            ? ` Waiting for ${reviewed.target_user_name} to connect ${TOOL_FOR_KIND[reviewed.resource_kind]}.`
+            : "")
       );
       setModal(null);
       await loadData();
@@ -181,6 +199,32 @@ export const AccessRequestsPage: React.FC = () => {
         </table>
       </div>
 
+      {waiting.length > 0 && (
+        <section aria-labelledby="waiting-connect-title" className="bg-white rounded-2xl border border-neutral-200/90">
+          <div className="p-4 border-b border-neutral-200">
+            <h2 id="waiting-connect-title" className="font-display text-base font-bold text-[#171717]">
+              Waiting for people to connect
+            </h2>
+            <p className="text-xs text-neutral-500 mt-0.5">
+              Approved access where the person has not connected their tool account yet. They were asked to.
+            </p>
+          </div>
+          <ul className="divide-y divide-neutral-100">
+            {waiting.map((r) => (
+              <li key={r.id} className="px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  <span className="font-semibold text-[#171717]">{r.project_code}</span> &bull;{" "}
+                  <span className="font-mono">{r.resource_ref}</span>
+                </span>
+                <span className="rounded-full bg-amber-50 border border-amber-200 text-amber-800 font-semibold px-2.5 py-0.5">
+                  Waiting for {r.target_user_name} to connect {TOOL_FOR_KIND[r.resource_kind]}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       <UnknownAccountsPanel />
       <ToolAccountsPanel />
 
@@ -238,7 +282,7 @@ export const AccessRequestsPage: React.FC = () => {
                       className={`${inputClass} mt-1 font-normal font-mono`}
                     />
                     <span className="block font-normal text-neutral-500 mt-1">
-                      Needed the first time this person gets access to this tool.
+                      Optional. Leave blank: the person connects their own account.
                     </span>
                   </label>
                   <label className="block text-xs font-semibold text-neutral-700">
@@ -249,6 +293,9 @@ export const AccessRequestsPage: React.FC = () => {
                       onChange={(e) => setEmail(e.target.value)}
                       className={`${inputClass} mt-1 font-normal`}
                     />
+                    <span className="block font-normal text-neutral-500 mt-1">
+                      Only together with the {handleLabel} above.
+                    </span>
                   </label>
                 </>
               )}

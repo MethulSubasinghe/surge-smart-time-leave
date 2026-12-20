@@ -16,6 +16,7 @@ from app.core.config import get_settings
 from app.core.dates import BUSINESS_TZ, business_date, business_today
 from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
+from app.modules.integrations import connect
 from app.modules.integrations.models import (
     ActivityLog,
     EvidenceEventType,
@@ -712,17 +713,22 @@ class IntegrationsService:
     def list_my_sources(self, db: Session, actor_user_id: str) -> list[SourceInfoOut]:
         actor = self._get_actor_summary(db, actor_user_id)
         flags = identity_contract.get_privacy_flags(db, actor.id)
-        return [
-            SourceInfoOut(
+        out = []
+        for source, (flag, fields, purpose) in _SOURCE_INFO.items():
+            connectable = source in _SOURCE_RULES  # github / jira, named like the projects providers
+            handle = projects_contract.get_linked_handle(db, user_id=actor.id, provider=source) if connectable else None
+            out.append(SourceInfoOut(
                 source=source,
                 enabled=getattr(flags, flag),
                 fields_collected=fields,
                 purpose=purpose + _SOURCE_PURPOSE_NOTE,
                 last_import_at=_as_utc(integrations_repo.last_import_at(db, user_id=actor.id, source=source)),
                 has_demo_data=integrations_repo.has_demo_activity(db, user_id=actor.id, source=source),
-            )
-            for source, (flag, fields, purpose) in _SOURCE_INFO.items()
-        ]
+                connect_available=connectable and connect.is_available(source),
+                connected=handle is not None,
+                handle=handle,
+            ))
+        return out
 
     # ---------- IT: events from unknown tool accounts (US17-07) ----------
 

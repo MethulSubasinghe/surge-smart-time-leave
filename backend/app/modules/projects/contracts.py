@@ -10,6 +10,7 @@ from datetime import date
 
 from sqlalchemy.orm import Session
 
+from app.modules.identity.service import RequestContext
 from app.modules.projects.models import (
     ExternalIdentityStatus,
     Project,
@@ -17,6 +18,7 @@ from app.modules.projects.models import (
     ProjectStatus,
 )
 from app.modules.projects.repository import project_repo
+from app.modules.projects.service import project_service
 
 
 @dataclass(frozen=True)
@@ -106,6 +108,18 @@ class ProjectsContract:
             if identity is not None:
                 return identity.user_id
         return None
+
+    def get_linked_handle(self, db: Session, *, user_id: str, provider: str) -> str | None:
+        identity = project_repo.get_linked_identity(db, user_id=user_id, provider=provider)
+        return identity.handle if identity else None
+
+    def link_self_connected_identity(
+        self, db: Session, *, user_id: str, provider: str, handle: str, email: str | None, ctx: RequestContext
+    ) -> str | None:
+        """Link a tool account the person proved they own (OAuth). None if linked, else "taken" / "mismatch"."""
+        return project_service.link_self_connected(
+            db, user_id=user_id, provider=provider, handle=handle, email=email, ctx=ctx
+        )
 
     def list_active_projects(
         self, db: Session, *, department_code: str | None = None

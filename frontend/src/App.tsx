@@ -16,7 +16,9 @@ const AuthenticatedShell: React.FC = () => {
   const [activeTab, setActiveTab] = useState<NavTab>("overview");
 
   useEffect(() => {
-    setActiveTab("overview");
+    // Back from "Connect GitHub / Jira": the account page reads and clears the result.
+    const search = new URLSearchParams(window.location.search);
+    setActiveTab(search.has("connected") || search.has("connect_error") ? "account" : "overview");
   }, [user?.id]);
 
   if (loading) {

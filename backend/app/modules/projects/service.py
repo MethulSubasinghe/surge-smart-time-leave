@@ -2,6 +2,7 @@ import re
 from datetime import date, datetime, timezone
 
 from fastapi import HTTPException, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.dates import business_today
@@ -1033,6 +1034,7 @@ class ProjectService:
         resource = project_repo.get_resource(db, r.resource_id)
         target = identity_contract.get_user_summary(db, r.target_user_id)
         requester = identity_contract.get_user_summary(db, r.requested_by_user_id)
+        provider = _PROVIDER_FOR_KIND.get(resource.kind)
         return AccessRequestOut(
             id=r.id,
             type=AccessRequestType(r.type),
@@ -1052,6 +1054,8 @@ class ProjectService:
             expires_at=r.expires_at,
             created_at=_as_utc(r.created_at) or _utcnow(),
             reviewed_at=_as_utc(r.reviewed_at),
+            account_linked=provider is None
+            or project_repo.get_linked_identity(db, user_id=r.target_user_id, provider=provider) is not None,
         )
 
     def create_access_request(
@@ -1241,9 +1245,10 @@ class ProjectService:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT, detail=f"Request is stale: {stale}."
                 )
-            provider = _PROVIDER_FOR_KIND.get(resource.kind)
-            if provider:
-                self._link_identity(db, actor, request, provider, payload, ctx)
+        granting = approve and request.type == AccessRequestType.GRANT.value
+        provider = _PROVIDER_FOR_KIND.get(resource.kind) if granting else None
+        # No account yet and IT typed none: approve anyway; the person connects it themselves.
+        connect_needed = bool(provider) and not self._link_identity(db, actor, request, provider, payload, ctx)
 
         request.status = (
             AccessRequestStatus.APPROVED.value if approve else AccessRequestStatus.REJECTED.value
@@ -1286,6 +1291,21 @@ class ProjectService:
                 db=db,
             )
         )
+        if connect_needed:
+            event_bus.publish(
+                DomainEvent(
+                    name="projects.account_connect_needed",
+                    payload={
+                        "access_request_id": request.id,
+                        "project_id": request.project_id,
+                        "provider": provider,
+                        "resource_kind": resource.kind,
+                        "resource_ref": resource.ref,
+                        "target_user_id": request.target_user_id,
+                    },
+                    db=db,
+                )
+            )
         return self._serialize_access_request(db, request)
 
     # ---------- Tool accounts: IT views and corrects (US30) ----------
@@ -1368,6 +1388,22 @@ class ProjectService:
         db.refresh(identity)
         return self._serialize_identity(identity)
 
+    def _email_taken(self, db: Session, *, provider: str, email: str, user_id: str) -> bool:
+        owner = project_repo.get_linked_identity_by_email(db, provider=provider, email=email)
+        return owner is not None and owner.user_id != user_id
+
+    def _identity_clash(
+        self, db: Session, *, user_id: str, provider: str, handle: str
+    ) -> tuple[ExternalIdentity | None, str | None]:
+        """(the person's linked account, refusal): "mismatch" = they have a different one, "taken" = someone else's."""
+        identity = project_repo.get_linked_identity(db, user_id=user_id, provider=provider)
+        if identity is not None:
+            return identity, ("mismatch" if handle and handle != identity.handle else None)
+        # Any status: (provider, handle) is unique, so checked before insert to refuse rather than fail.
+        if handle and project_repo.find_identity_by_handle(db, provider=provider, handle=handle) is not None:
+            return None, "taken"
+        return None, None
+
     def _link_identity(
         self,
         db: Session,
@@ -1376,40 +1412,39 @@ class ProjectService:
         provider: str,
         payload: AccessRequestReviewRequest,
         ctx: RequestContext,
-    ) -> None:
+    ) -> bool:
+        """True when the person has (or now has) a linked account for provider."""
         handle = normalize_handle(provider, payload.handle or "")
         email = payload.email.lower() if payload.email else None
-        if email:
-            owner = project_repo.get_linked_identity_by_email(db, provider=provider, email=email)
-            if owner is not None and owner.user_id != request.target_user_id:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="This email is already linked to another person.",
-                )
-        identity = project_repo.get_linked_identity(
-            db, user_id=request.target_user_id, provider=provider
-        )
-        if identity is not None:
-            # Already linked: no handle needed; an email fills a gap, a different handle is refused.
-            if handle and handle != identity.handle:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=f"A different {provider} account ('{identity.handle}') is already linked to this person.",
-                )
-            if email and identity.email is None:
-                identity.email = email
-            return
-        if not handle:
+        if email and self._email_taken(db, provider=provider, email=email, user_id=request.target_user_id):
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Enter the person's {provider} account to approve their first {provider} request.",
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This email is already linked to another person.",
             )
-        # Checked before insert so a clash is a 409, not an IntegrityError.
-        if project_repo.find_identity_by_handle(db, provider=provider, handle=handle) is not None:
+        identity, refusal = self._identity_clash(db, user_id=request.target_user_id, provider=provider, handle=handle)
+        if refusal == "mismatch":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"A different {provider} account ('{identity.handle}') is already linked to this person.",
+            )
+        if refusal == "taken":
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"The {provider} account '{handle}' is already linked to another person.",
             )
+        if identity is not None:
+            # Already linked: no handle needed; an email fills a gap.
+            if email and identity.email is None:
+                identity.email = email
+            return True
+        if not handle:
+            if email:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Enter the person's {provider} account with the email, or leave both blank "
+                    f"so they connect it themselves.",
+                )
+            return False
         identity = ExternalIdentity(
             user_id=request.target_user_id, provider=provider, handle=handle, email=email
         )
@@ -1432,6 +1467,50 @@ class ProjectService:
                 "handle": handle,
             },
         )
+        return True
+
+    def link_self_connected(
+        self, db: Session, *, user_id: str, provider: str, handle: str, email: str | None, ctx: RequestContext
+    ) -> str | None:
+        """Link an account the person proved they own (OAuth). None when linked, else "taken" / "mismatch"."""
+        handle = normalize_handle(provider, handle)
+        email = email.strip().lower() if email else None
+        if email and self._email_taken(db, provider=provider, email=email, user_id=user_id):
+            email = None  # the proven account id wins; someone else's recorded email is left for IT to correct
+        identity, refusal = self._identity_clash(db, user_id=user_id, provider=provider, handle=handle)
+        if identity is not None and refusal is None:
+            # The same account again: nothing to audit; only fill a missing email.
+            if email and identity.email is None:
+                identity.email = email
+                db.commit()
+            return None
+        if refusal is None:
+            identity = ExternalIdentity(user_id=user_id, provider=provider, handle=handle, email=email)
+            db.add(identity)
+            try:
+                db.flush()
+            except IntegrityError:  # a concurrent link of the same account won the race
+                db.rollback()
+                refusal = "taken"
+        user = identity_contract.get_user_summary(db, user_id)
+        identity_contract.record_audit_log(
+            db,
+            event_type="external_identity.self_connect_refused" if refusal else "external_identity.self_connected",
+            status="denied" if refusal else "success",
+            detail=f"Refused own {provider} account '{handle}': {refusal}"
+            if refusal
+            else f"Connected own {provider} account '{handle}'",
+            actor_user_id=user_id,
+            actor_email=user.email if user else None,
+            target_user_id=user_id,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={"source": "self_connect", "provider": provider, "handle": handle, "reason": refusal}
+            if refusal
+            else {"external_identity_id": identity.id, "source": "self_connect", "provider": provider, "handle": handle},
+        )
+        db.commit()
+        return refusal
 
 
 project_service = ProjectService()

@@ -116,6 +116,10 @@ class IdentityContract:
                 result.append(summary)
         return result
 
+    def session_is_active(self, db: Session, session_id: str, user_id: str) -> bool:
+        """The login session (access token `sid`) is not logged out, revoked or expired."""
+        return identity_repo.session_is_active(db, session_id, user_id)
+
     def record_audit_log(
         self,
         db: Session,

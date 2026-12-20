@@ -35,6 +35,14 @@ class Settings(BaseSettings):
     jira_webhook_secret: str = ""
     demo_replay_base_url: str = "http://localhost:8000"
 
+    # Public origin of the app (dev: Vite proxies /api to :8000); OAuth callbacks and post-connect redirects use it.
+    app_base_url: str = "http://localhost:5173"
+    # "Connect GitHub / Jira": a provider is offered only when both its id and secret are set.
+    github_oauth_client_id: str = ""
+    github_oauth_client_secret: str = ""
+    atlassian_oauth_client_id: str = ""
+    atlassian_oauth_client_secret: str = ""
+
     # Hosting (Heroku): hosts that only accept the two signed webhook POSTs, and the built React app to serve.
     webhook_hosts: str = ""
     frontend_dist_dir: str = ""

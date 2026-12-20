@@ -269,6 +269,7 @@ export interface AccessRequest {
   expires_at?: string | null;
   created_at: string;
   reviewed_at?: string | null;
+  account_linked: boolean; // false on an approved GitHub/Jira grant = waiting for the person to connect
 }
 
 // ---------- Timesheets (backend/app/modules/timesheets/schemas.py) ----------
@@ -351,6 +352,9 @@ export interface SourceInfo {
   purpose: string;
   last_import_at: string | null;
   has_demo_data: boolean;
+  connect_available: boolean; // always false for the calendar, which is imported, not connected
+  connected: boolean;
+  handle: string | null;
 }
 
 // GET /api/integrations/unknown-accounts (IT only): counts, nothing else.
