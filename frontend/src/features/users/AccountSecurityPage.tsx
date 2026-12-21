@@ -298,7 +298,7 @@ export const AccountSecurityPage: React.FC = () => {
                     [
                       "timesheet_suggestions_enabled",
                       "Enable Pre-filled Timesheet Suggestions",
-                      "Master switch for Part 2 Worktool activity suggestions.",
+                      "Master switch for suggested timesheet lines from your work tools and in-app work.",
                     ],
                     [
                       "calendar_enabled",

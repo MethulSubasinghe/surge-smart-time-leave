@@ -95,7 +95,7 @@ export const LoginPage: React.FC = () => {
 
         <div className="relative z-10 flex items-center justify-between text-xs text-white/50 pt-6 border-t border-white/10">
           <span>Surge Global &bull; Modular Monolith</span>
-          <span>Part 1 &mdash; Identity &amp; Account Portals</span>
+          <span>Sprint 1 &mdash; Time, Access &amp; Approvals</span>
         </div>
       </div>
 
