@@ -38,8 +38,13 @@ const CONNECT_ERRORS: Record<string, (tool: string) => string> = {
 };
 
 // The backend sends the browser back to /?connected=<tool> or /?connect_error=<code> after "Connect".
+// Captured at load and shown once: a later re-render or remount must not lose or repeat it.
+const LOAD_SEARCH = window.location.search;
+let connectResultShown = false;
+
 function readConnectResult(): { message: string | null; error: string | null } {
-  const search = new URLSearchParams(window.location.search);
+  if (connectResultShown) return { message: null, error: null };
+  const search = new URLSearchParams(LOAD_SEARCH);
   const connected = search.get("connected");
   const failed = search.get("connect_error");
   if (connected && Object.hasOwn(TOOL_NAMES, connected)) {
@@ -67,11 +72,13 @@ export const AccountSecurityPage: React.FC = () => {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [pwSaving, setPwSaving] = useState(false);
 
-  const [message, setMessage] = useState<string | null>(() => readConnectResult().message);
-  const [error, setError] = useState<string | null>(() => readConnectResult().error);
+  const [connectResult] = useState(readConnectResult);
+  const [message, setMessage] = useState<string | null>(connectResult.message);
+  const [error, setError] = useState<string | null>(connectResult.error);
 
   useEffect(() => {
     // Show the connect result once: drop it from the address bar so a reload does not repeat it.
+    connectResultShown = true;
     const url = new URL(window.location.href);
     if (!url.searchParams.has("connected") && !url.searchParams.has("connect_error")) return;
     url.searchParams.delete("connected");

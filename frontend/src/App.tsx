@@ -11,14 +11,17 @@ import { AccountSecurityPage } from "./features/users/AccountSecurityPage";
 import { UserManagementPage } from "./features/users/UserManagementPage";
 import { Layout, type NavTab } from "./shared/components/Layout";
 
+// Back from "Connect GitHub / Jira": read once at load, because the account page clears the address bar.
+let connectReturnPending = /[?&](connected|connect_error)=/.test(window.location.search);
+
 const AuthenticatedShell: React.FC = () => {
   const { user, loading } = useAuth();
   const [activeTab, setActiveTab] = useState<NavTab>("overview");
 
   useEffect(() => {
-    // Back from "Connect GitHub / Jira": the account page reads and clears the result.
-    const search = new URLSearchParams(window.location.search);
-    setActiveTab(search.has("connected") || search.has("connect_error") ? "account" : "overview");
+    if (!user?.id) return;
+    setActiveTab(connectReturnPending ? "account" : "overview");
+    connectReturnPending = false;
   }, [user?.id]);
 
   if (loading) {
