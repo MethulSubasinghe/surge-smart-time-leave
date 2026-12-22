@@ -345,6 +345,7 @@ def test_new_pm_never_approves_their_own_hours(test_env, maya):
     assert approvals(client, maya_hdrs) == []
     (final,) = approvals(client, login(client, SARAH))  # nothing is left waiting for a PM
     assert (final["timesheet_id"], final["stage"]) == (sheet["id"], "final")
+    assert len(notes(client, login(client, SARAH), "timesheets.pm_approved")) == 1
 
 
 def test_final_approver_leaving_moves_the_step_to_leadership(test_env, maya):
@@ -366,6 +367,7 @@ def test_final_approver_leaving_moves_the_step_to_leadership(test_env, maya):
 
     (final,) = approvals(client, elena)
     assert final["timesheet_id"] == sheet["id"]
+    assert len(notes(client, elena, "timesheets.pm_approved")) == 1
     assert decide(client, elena, final["id"]).json()["timesheet_status"] == "approved"
 
 
