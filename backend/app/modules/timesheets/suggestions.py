@@ -77,6 +77,9 @@ class DaySuggestion:
     cap_hours: Decimal
     lines: tuple[SuggestedLine, ...]
     unassigned_hours: Decimal
+    # (evidence ids, reason) for time that became no line, so the page can say why:
+    # weekend | outside_hours | overlap | in_block | day_full | too_short
+    dropped: tuple[tuple[tuple[str, ...], str], ...] = ()
 
 
 Interval = tuple[datetime, datetime]
@@ -185,9 +188,12 @@ def build_suggestions(
             day += timedelta(days=1)
 
     points: dict[str, list[EvidenceItem]] = {}
+    in_block: dict[date, list[str]] = {}
     for p in sorted(filter(_is_point, items), key=lambda i: _local(i.start)):
         if not any(s <= _local(p.start) < e and pid == p.project_id for s, e, pid in blocks):
             points.setdefault(p.project_id, []).append(p)
+        else:
+            in_block.setdefault(_local(p.start).date(), []).append(p.id)
     for project_id, seq in points.items():
         sessions: list[list[EvidenceItem]] = []
         for p in seq:
@@ -206,10 +212,15 @@ def build_suggestions(
     result: dict[date, DaySuggestion] = {}
     for day in days:
         cap = weekday_cap if day.weekday() < 5 else 0
-        left, taken, lines = cap, [], []
+        left, taken, lines, dropped = cap, [], [], []
+        if in_block.get(day):
+            dropped.append((tuple(in_block[day]), "in_block"))
         for _, _, _, project_id, type_, source, pieces, flags, ids in sorted(
-            (c for c in candidates if c[0] == day and cap), key=lambda c: (c[1], c[2])
+            (c for c in candidates if c[0] == day), key=lambda c: (c[1], c[2])
         ):
+            if not cap:
+                dropped.append((ids, "weekend"))
+                continue
             free = _subtract(pieces, taken)
             taken += free
             if _seconds(free) < _seconds(pieces):  # lost time to an earlier-placed line
@@ -219,5 +230,11 @@ def build_suggestions(
             if quarters or "did_you_attend" in flags or (source == "calendar" and "overlap" in flags):
                 left -= quarters
                 lines.append(SuggestedLine(day, project_id, type_, source, Decimal(quarters) / 4, flags, ids))
-        result[day] = DaySuggestion(day, Decimal(cap) / 4, tuple(lines), Decimal(left) / 4)
+            elif not pieces:
+                dropped.append((ids, "outside_hours"))
+            elif _seconds(free) >= QUARTER // 2:
+                dropped.append((ids, "day_full"))
+            else:
+                dropped.append((ids, "overlap" if "overlap" in flags else "too_short"))
+        result[day] = DaySuggestion(day, Decimal(cap) / 4, tuple(lines), Decimal(left) / 4, tuple(dropped))
     return result

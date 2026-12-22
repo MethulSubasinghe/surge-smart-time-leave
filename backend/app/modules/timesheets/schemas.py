@@ -67,6 +67,9 @@ class TimesheetOut(BaseModel):
     return_reason: str
     days: list[DayOut]
     groups: list[GroupOut]
+    # Evidence id -> why it is on no line: too_short | outside_hours | overlap | in_block | day_full | weekend |
+    # not_attending | covered | locked. Employee view only.
+    evidence_notes: dict[str, str]
 
 
 # Approver view (TC-24): hours, notes and source labels only. Never evidence ids or `detail`
