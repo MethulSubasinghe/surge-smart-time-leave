@@ -10,7 +10,7 @@ The production stack (Postgres, the app image and the Cloudflare tunnel) runs on
 4. EC2 → Launch instance:
    - Name `surge-prod`, image **Ubuntu Server 24.04 LTS, 64-bit (Arm)**, type **t4g.small**.
    - Key pair `surge-aws`.
-   - Security group: SSH (22) from **My IP** only. No HTTP or HTTPS rules.
+   - Security group: SSH (22) from **My IP** for the first set-up only; remove the rule once Session Manager works (section 4). No HTTP or HTTPS rules.
    - Storage: 20 GB gp3.
    - If AWS reports no `t4g.small` capacity, pick a subnet in another Availability Zone.
 5. Note the instance's public IPv4 address.
@@ -48,9 +48,18 @@ curl -s https://app.nutechsolutions.online/api/health
 
 Then check a sign-in, a GitHub push and a Jira move end to end. To roll back: `docker compose stop cloudflared` on AWS, then `docker start surge-prod-db surge-prod-app` and `systemctl --user enable --now surge-tunnel` on the laptop. Data written on AWS since the switch must be copied back first.
 
-## 4. Redeploying a new commit
+## 4. Day-to-day use (people and coding agents)
 
-```bash
-git archive sprint-1-plan | $SSH 'rm -rf /opt/surge/src && mkdir -p /opt/surge/src && tar -x -C /opt/surge/src'
-$SSH 'cd /opt/surge && docker compose build app && docker compose up -d app'
-```
+Access goes through AWS Session Manager, so it works from any network. The server has no open inbound ports, port 22 included. If a command cannot connect, sign in again with `aws login --profile surge`.
+
+| Task | Command |
+|---|---|
+| Deploy the last commit | `deploy/aws/deploy.sh [branch]` (goes back to the previous image if the new one is unhealthy) |
+| Shell on the server | `ssh surge-aws` |
+| App logs | `ssh surge-aws 'cd /opt/surge && docker compose logs --tail 100 app'` |
+| Status | `ssh surge-aws 'cd /opt/surge && docker compose ps'` |
+| Database backup to this machine | `ssh surge-aws 'cd /opt/surge && docker compose exec -T surge-prod-db pg_dump -U surge -Fc surge' > ~/.config/surge/backups/surge-$(date +%F).dump` |
+
+`surge-aws` is defined in `~/.ssh/config` on the deployment laptop: host name = the instance ID, key = `~/.ssh/surge_aws`, and `ProxyCommand aws ssm start-session --target %h --document-name AWS-StartSSHSession --parameters portNumber=%p --profile surge --region ap-south-1`. It needs the `session-manager-plugin`, and an instance profile with `AmazonSSMManagedInstanceCore` (`surge-prod-ssm`) on the instance.
+
+Rules: never print or commit `/opt/surge/production.env`; never run the laptop's `surge-tunnel` while AWS is live, or requests split between two databases; take a database backup before anything that changes data.
