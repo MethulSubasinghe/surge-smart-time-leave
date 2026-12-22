@@ -12,6 +12,7 @@ The production stack (Postgres, the app image and the Cloudflare tunnel) runs on
    - Key pair `surge-aws`.
    - Security group: SSH (22) from **My IP** only. No HTTP or HTTPS rules.
    - Storage: 20 GB gp3.
+   - If AWS reports no `t4g.small` capacity, pick a subnet in another Availability Zone.
 5. Note the instance's public IPv4 address.
 
 ## 2. Server set-up (from the laptop, repo root)
@@ -29,6 +30,7 @@ Secrets (never committed):
 
 - `/opt/surge/production.env`: the laptop's `~/.config/surge/production.env`, plus `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB` matching the user, password and database in its `DATABASE_URL`. Mode 600.
 - `/opt/surge/cloudflared/`: the tunnel credentials JSON from `~/.cloudflared/`, and a `config.yml` copied from `~/.cloudflared/surge.yml` with `credentials-file: /etc/cloudflared/<tunnel-id>.json` and both ingress services set to `http://app:8095`.
+  The container runs as uid 65532, so finish with `sudo chown -R 65532:65532 /opt/surge/cloudflared`.
 
 ## 3. Move the data and switch over (a few minutes of downtime)
 
@@ -39,12 +41,12 @@ $SSH 'cd /opt/surge && docker compose build app && docker compose up -d surge-pr
 docker stop surge-prod-app                     # laptop: no more writes
 docker exec surge-prod-db pg_dump -U surge -Fc surge \
   | $SSH 'cd /opt/surge && docker compose exec -T surge-prod-db pg_restore -U surge -d surge --clean --if-exists --no-owner'
-systemctl --user stop surge-tunnel             # laptop tunnel off
+systemctl --user disable --now surge-tunnel    # laptop tunnel off, also after a reboot
 $SSH 'cd /opt/surge && docker compose up -d'   # AWS app and tunnel on
 curl -s https://app.nutechsolutions.online/api/health
 ```
 
-Then check a sign-in, a GitHub push and a Jira move end to end. To roll back: `docker compose stop cloudflared` on AWS, then `systemctl --user start surge-tunnel` and `docker start surge-prod-app` on the laptop.
+Then check a sign-in, a GitHub push and a Jira move end to end. To roll back: `docker compose stop cloudflared` on AWS, then `docker start surge-prod-db surge-prod-app` and `systemctl --user enable --now surge-tunnel` on the laptop. Data written on AWS since the switch must be copied back first.
 
 ## 4. Redeploying a new commit
 
