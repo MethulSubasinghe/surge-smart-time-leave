@@ -15,7 +15,7 @@ from app.modules.projects.models import (
 
 
 class ProjectCreateRequest(BaseModel):
-    code: str = Field(..., min_length=2, max_length=32, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{1,31}$")
+    code: str = Field(..., min_length=2, max_length=32, pattern=r"^[A-Za-z][A-Za-z0-9_-]{1,31}$")
     name: str = Field(..., min_length=3, max_length=160)
     client_name: str = Field(default="", max_length=160)
     description: str = Field(default="", max_length=2000)

@@ -3,6 +3,7 @@ from datetime import date
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.dates import business_today
 from app.modules.projects.models import (
     AccessRequest,
     AccessRequestStatus,
@@ -150,7 +151,7 @@ class ProjectRepository:
     def find_open_access_request(
         self, db: Session, *, resource_id: str, target_user_id: str, type: str
     ) -> AccessRequest | None:
-        """A pending or approved request of this type for (resource, person)."""
+        """A pending request, or an approved one that has not expired, of this type for (resource, person)."""
         return db.scalar(
             select(AccessRequest).where(
                 AccessRequest.resource_id == resource_id,
@@ -158,6 +159,11 @@ class ProjectRepository:
                 AccessRequest.type == type,
                 AccessRequest.status.in_(
                     [AccessRequestStatus.PENDING.value, AccessRequestStatus.APPROVED.value]
+                ),
+                or_(
+                    AccessRequest.status == AccessRequestStatus.PENDING.value,
+                    AccessRequest.expires_at.is_(None),
+                    AccessRequest.expires_at >= business_today(),
                 ),
             )
         )

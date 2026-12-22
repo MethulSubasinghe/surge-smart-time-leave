@@ -43,7 +43,7 @@ class Settings(BaseSettings):
     atlassian_oauth_client_id: str = ""
     atlassian_oauth_client_secret: str = ""
 
-    # Hosting (Heroku): hosts that only accept the two signed webhook POSTs, and the built React app to serve.
+    # Hosting: hosts that only accept the two signed webhook POSTs, and the built React app to serve.
     webhook_hosts: str = ""
     frontend_dist_dir: str = ""
 
@@ -59,7 +59,9 @@ def check_production_settings(settings: Settings) -> None:
     problems = [
         f"{name.upper()} must be set to a fresh secret of at least 32 characters"
         for name in ("jwt_secret_key", "token_encryption_key")
-        if getattr(settings, name) == Settings.model_fields[name].default or len(getattr(settings, name)) < 32
+        if getattr(settings, name) == Settings.model_fields[name].default
+        or getattr(settings, name).startswith("replace-with")  # the .env.example placeholders
+        or len(getattr(settings, name)) < 32
     ]
     if settings.enable_demo_login:
         problems.append("ENABLE_DEMO_LOGIN must be false")

@@ -88,7 +88,7 @@ Set in `backend/.env` (copy `backend/.env.example`). Never commit real values; `
 | `JWT_ALGORITHM` | `HS256` | JWT signing algorithm |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | Access token lifetime |
 | `REFRESH_TOKEN_EXPIRE_DAYS` | `7` | Refresh token lifetime |
-| `TOKEN_ENCRYPTION_KEY` | dev placeholder | Encrypts stored integration tokens; separate from `JWT_SECRET_KEY` |
+| `TOKEN_ENCRYPTION_KEY` | dev placeholder | Reserved for stored integration tokens (none are stored yet); still required in production, separate from `JWT_SECRET_KEY` |
 | `MAX_FAILED_LOGIN_ATTEMPTS` | `5` | Failed logins before lockout |
 | `ACCOUNT_LOCKOUT_MINUTES` | `15` | Lockout length |
 | `ENABLE_DEMO_LOGIN` | `true` | One-click demo accounts; must be `false` in production |
@@ -123,4 +123,4 @@ Set in `backend/.env` (copy `backend/.env.example`). Never commit real values; `
 ## Deployment
 Run the whole stack (PostgreSQL, backend, frontend on `http://localhost:8080`) with `docker compose up -d --build`. For hosting under the team domain with HTTPS, environment variables, the GitHub and Jira webhooks, the database reset and the demo replay fallback, follow [docs/deployment.md](docs/deployment.md).
 
-Hosted (Heroku): the root `Dockerfile` builds one image that serves the React app and `/api` from FastAPI on `$PORT`; `heroku.yml` points Heroku at it. With `ENVIRONMENT=production` the app redirects `http` to `https` (from `X-Forwarded-Proto`) and sends HSTS. See the Heroku section of [docs/deployment.md](docs/deployment.md).
+Hosted: the root `Dockerfile` builds one image that serves the React app and `/api`. The live site runs it on AWS EC2; see [deploy/aws/README.md](deploy/aws/README.md). With `ENVIRONMENT=production` the app redirects `http` to `https` (from `X-Forwarded-Proto`) and sends HSTS.

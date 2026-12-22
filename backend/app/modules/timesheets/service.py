@@ -196,7 +196,8 @@ class TimesheetService:
         )
 
     def _editable_sheet(self, db: Session, actor: UserSummaryDTO, timesheet_id: str) -> Timesheet:
-        sheet = timesheet_repo.get(db, timesheet_id)
+        # Locked: a second submit, or an edit racing it, waits here and then gets the 409 below.
+        sheet = timesheet_repo.get(db, timesheet_id, for_update=True)
         if sheet is None or sheet.user_id != actor.id:
             # Someone else's timesheet looks exactly like a missing one.
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Timesheet not found.")
@@ -399,6 +400,8 @@ class TimesheetService:
     ) -> TimesheetOut:
         actor = self._get_actor_summary(db, actor_user_id)
         sheet = self._editable_sheet(db, actor, timesheet_id)
+        if sheet.week_start > business_today():
+            raise _unprocessable("This week has not started yet.")
         lines = timesheet_repo.list_lines(db, timesheet_id=sheet.id)
         totals = _day_totals(lines)
 
@@ -614,9 +617,22 @@ def _on_pm_reassigned(e: DomainEvent) -> None:
     """projects.pm_reassigned: the new PM takes over the project's undecided steps."""
     for step in timesheet_repo.list_pending_for_approver(e.db, approver_user_id=e.payload["old_pm_id"]):
         if step.project_id == e.payload["project_id"]:
-            step.approver_user_id = e.payload["new_pm_id"]
+            if timesheet_repo.get(e.db, step.timesheet_id).user_id == e.payload["new_pm_id"]:
+                step.decision = ApprovalDecision.SUPERSEDED.value  # own hours go to the final step, as in submit
+            else:
+                step.approver_user_id = e.payload["new_pm_id"]
+    e.db.commit()
+
+
+def _on_user_deactivated(e: DomainEvent) -> None:
+    """identity.user_deactivated: final steps move on, or the sheets could never be decided. PM steps follow Change PM."""
+    for step in timesheet_repo.list_pending_for_approver(e.db, approver_user_id=e.payload["user_id"]):
+        if step.project_id is None:
+            employee = identity_contract.get_user_summary(e.db, timesheet_repo.get(e.db, step.timesheet_id).user_id)
+            step.approver_user_id = timesheet_service._final_approver_id(e.db, employee) or step.approver_user_id
     e.db.commit()
 
 
 # Module import runs once per process, so this never doubles up (never subscribe in create_app()).
 event_bus.subscribe("projects.pm_reassigned", _on_pm_reassigned)
+event_bus.subscribe("identity.user_deactivated", _on_user_deactivated)

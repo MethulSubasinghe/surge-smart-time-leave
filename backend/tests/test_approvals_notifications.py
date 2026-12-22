@@ -333,6 +333,42 @@ def test_pm_reassignment_moves_pending_project_steps(test_env, maya):
     assert event_bus._handlers["projects.pm_reassigned"].count(_on_pm_reassigned) == 1
 
 
+def test_new_pm_never_approves_their_own_hours(test_env, maya):
+    client, maya_hdrs, ids = maya
+    sheet = submit(client, maya_hdrs, open_week(client, maya_hdrs))
+    db = test_env[1]()
+    maya_id = db.query(User).filter_by(email=MAYA).one().id
+    event_bus.publish(DomainEvent(name="projects.pm_reassigned", db=db, payload={
+        "project_id": ids["TECH-NOVA"], "new_pm_id": maya_id,
+        "old_pm_id": db.query(User).filter_by(email=ALEX).one().id}))
+    db.close()
+    assert approvals(client, maya_hdrs) == []
+    (final,) = approvals(client, login(client, SARAH))  # nothing is left waiting for a PM
+    assert (final["timesheet_id"], final["stage"]) == (sheet["id"], "final")
+
+
+def test_final_approver_leaving_moves_the_step_to_leadership(test_env, maya):
+    client, maya_hdrs, _ = maya
+    sheet = submit(client, maya_hdrs, open_week(client, maya_hdrs))
+    alex, elena = login(client, ALEX), login(client, "elena.vance@surge.global")
+    (item,) = approvals(client, alex)
+    assert decide(client, alex, item["id"]).status_code == 200
+
+    hr, it = login(client, "hr.manager@surge.global"), login(client, "it.manager@surge.global")
+    db = test_env[1]()
+    sarah_id = db.query(User).filter_by(email=SARAH).one().id
+    db.close()
+    req = client.post("/api/account-requests/lifecycle", headers=hr, json={
+        "target_user_id": sarah_id, "request_type": "deactivation", "reason": "Left the company"})
+    assert req.status_code in (200, 201), req.text
+    done = client.post(f"/api/account-requests/{req.json()['id']}/review", headers=it, json={"decision": "approve"})
+    assert done.status_code == 200, done.text
+
+    (final,) = approvals(client, elena)
+    assert final["timesheet_id"] == sheet["id"]
+    assert decide(client, elena, final["id"]).json()["timesheet_status"] == "approved"
+
+
 def test_leadership_own_sheet_has_no_approver(test_env):
     client, _ = test_env
     elena = login(client, "elena.vance@surge.global")

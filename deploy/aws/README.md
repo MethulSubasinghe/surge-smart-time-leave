@@ -23,12 +23,12 @@ SSH="ssh -i ~/.ssh/surge_aws ubuntu@$IP"
 
 $SSH 'bash -s' < deploy/aws/bootstrap.sh
 scp -i ~/.ssh/surge_aws deploy/aws/docker-compose.yml ubuntu@$IP:/opt/surge/
-git archive sprint-1-plan | $SSH 'mkdir -p /opt/surge/src && tar -x -C /opt/surge/src'
+git archive main | $SSH 'mkdir -p /opt/surge/src && tar -x -C /opt/surge/src'
 ```
 
 Secrets (never committed):
 
-- `/opt/surge/production.env`: the laptop's `~/.config/surge/production.env`, plus `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB` matching the user, password and database in its `DATABASE_URL`. Mode 600.
+- `/opt/surge/production.env`: the laptop's `~/.config/surge/production.env`, plus `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB` matching the user, password and database in its `DATABASE_URL`. That URL must point to `surge-prod-db:5432` and end in `?sslmode=disable`. Mode 600.
 - `/opt/surge/cloudflared/`: the tunnel credentials JSON from `~/.cloudflared/`, and a `config.yml` copied from `~/.cloudflared/surge.yml` with `credentials-file: /etc/cloudflared/<tunnel-id>.json` and both ingress services set to `http://app:8095`.
   The container runs as uid 65532, so finish with `sudo chown -R 65532:65532 /opt/surge/cloudflared`.
 
@@ -54,7 +54,7 @@ Access goes through AWS Session Manager, so it works from any network. The serve
 
 | Task | Command |
 |---|---|
-| Deploy the last commit | `deploy/aws/deploy.sh [branch]` (goes back to the previous image if the new one is unhealthy) |
+| Deploy the checked-out commit | `deploy/aws/deploy.sh`, or name a branch or commit (goes back to the previous image if the new one is unhealthy) |
 | Shell on the server | `ssh surge-aws` |
 | App logs | `ssh surge-aws 'cd /opt/surge && docker compose logs --tail 100 app'` |
 | Status | `ssh surge-aws 'cd /opt/surge && docker compose ps'` |

@@ -158,7 +158,7 @@ class RefreshToken(Base):
 
 
 class UserPrivacySetting(Base):
-    """Per-user consent toggles for Part 2 Worktool integrations & visibility."""
+    """Per-user consent toggles for work evidence."""
 
     __tablename__ = "identity_privacy_settings"
 
@@ -169,6 +169,7 @@ class UserPrivacySetting(Base):
     calendar_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     github_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     jira_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    # Unused: titles never reach an approver. Kept because there is no migration tool to drop it.
     share_activity_titles_with_manager: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False

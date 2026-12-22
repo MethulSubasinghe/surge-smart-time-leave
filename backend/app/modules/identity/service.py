@@ -592,7 +592,6 @@ class IdentityService:
             "calendar_enabled",
             "github_enabled",
             "jira_enabled",
-            "share_activity_titles_with_manager",
         ):
             value = getattr(payload, field_name)
             if value is not None:
@@ -1356,6 +1355,7 @@ class IdentityService:
                 DomainEvent(
                     name="identity.user_deactivated",
                     payload={"user_id": target.id, "department_code": target.department.code},
+                    db=db,
                 )
             )
 
