@@ -613,24 +613,41 @@ class TimesheetService:
 timesheet_service = TimesheetService()
 
 
+def _tell_final_approver(db: Session, sheets: list[Timesheet]) -> None:
+    """After steps moved: the final approver hears about each sheet that now waits for them (notify() dedupes)."""
+    for sheet in sheets:
+        steps = timesheet_repo.list_approvals(db, timesheet_id=sheet.id)
+        final = next((s for s in steps if s.project_id is None and s.decision == ApprovalDecision.PENDING.value), None)
+        if final and not _pm_pending(steps):
+            _publish(db, "timesheets.pm_approved", sheet, approvals={final.approver_user_id: final.id})
+
+
 def _on_pm_reassigned(e: DomainEvent) -> None:
     """projects.pm_reassigned: the new PM takes over the project's undecided steps."""
+    skipped = []
     for step in timesheet_repo.list_pending_for_approver(e.db, approver_user_id=e.payload["old_pm_id"]):
         if step.project_id == e.payload["project_id"]:
-            if timesheet_repo.get(e.db, step.timesheet_id).user_id == e.payload["new_pm_id"]:
+            sheet = timesheet_repo.get(e.db, step.timesheet_id)
+            if sheet.user_id == e.payload["new_pm_id"]:
                 step.decision = ApprovalDecision.SUPERSEDED.value  # own hours go to the final step, as in submit
+                skipped.append(sheet)
             else:
                 step.approver_user_id = e.payload["new_pm_id"]
     e.db.commit()
+    _tell_final_approver(e.db, skipped)
 
 
 def _on_user_deactivated(e: DomainEvent) -> None:
     """identity.user_deactivated: final steps move on, or the sheets could never be decided. PM steps follow Change PM."""
+    moved = []
     for step in timesheet_repo.list_pending_for_approver(e.db, approver_user_id=e.payload["user_id"]):
         if step.project_id is None:
-            employee = identity_contract.get_user_summary(e.db, timesheet_repo.get(e.db, step.timesheet_id).user_id)
+            sheet = timesheet_repo.get(e.db, step.timesheet_id)
+            employee = identity_contract.get_user_summary(e.db, sheet.user_id)
             step.approver_user_id = timesheet_service._final_approver_id(e.db, employee) or step.approver_user_id
+            moved.append(sheet)
     e.db.commit()
+    _tell_final_approver(e.db, moved)
 
 
 # Module import runs once per process, so this never doubles up (never subscribe in create_app()).

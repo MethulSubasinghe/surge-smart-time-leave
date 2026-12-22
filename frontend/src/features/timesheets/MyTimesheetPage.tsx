@@ -258,6 +258,8 @@ export const MyTimesheetPage: React.FC = () => {
     [...projectOptions, ...sheetProjects].find((p) => p.id === id)?.name ?? "a project";
   const days = sheet?.days ?? [];
   const weekTotal = days.reduce((sum, d) => sum + d.total_hours, 0);
+  const weeksAgo = Math.round((Date.parse(currentWeek) - Date.parse(weekStart)) / (7 * DAY_MS));
+  const weekName = ["This week", "Last week"][weeksAgo] ?? `${weeksAgo} weeks ago`;
 
   // Weekends (cap 0) and future days cannot take hours.
   const canLog = (d: { day: string; cap_hours: number }) => d.day <= today && d.cap_hours > 0;
@@ -283,7 +285,7 @@ export const MyTimesheetPage: React.FC = () => {
             <h1 className="font-display text-2xl font-extrabold text-[#171717]">My timesheet</h1>
             <p className="text-sm text-neutral-500 mt-1 max-w-2xl">
               Check the hours suggested from your activity, add anything missing, then submit the week
-              (Saturday to Friday).
+              (Saturday to Friday). Today is {dayLabel(today)}.
             </p>
           </div>
         </div>
@@ -298,7 +300,8 @@ export const MyTimesheetPage: React.FC = () => {
             <ChevronLeft className="w-4 h-4" />
           </button>
           <div className="text-sm font-semibold text-[#171717] tabular-nums min-w-52 text-center" aria-live="polite">
-            {dayLabel(weekStart)} – {dateLabel(addDays(weekStart, 6))}
+            <div className="text-[11px] font-bold uppercase tracking-wider text-[#E91D27]">{weekName}</div>
+            {dayLabel(weekStart)} – {dayLabel(addDays(weekStart, 6))} {dateLabel(addDays(weekStart, 6)).replace(/^\d+ /, "")}
           </div>
           <button
             type="button"
@@ -309,11 +312,14 @@ export const MyTimesheetPage: React.FC = () => {
           >
             <ChevronRight className="w-4 h-4" />
           </button>
-          {weekStart !== currentWeek && (
-            <button type="button" onClick={() => setWeekStart(currentWeek)} className={smallButton}>
-              This week
-            </button>
-          )}
+          {/* One jump each way: last week is often still open after a new week starts on Saturday. */}
+          <button
+            type="button"
+            onClick={() => setWeekStart(weeksAgo === 0 ? addDays(currentWeek, -7) : currentWeek)}
+            className={smallButton}
+          >
+            {weeksAgo === 0 ? "Go to last week" : "Back to this week"}
+          </button>
         </div>
       </div>
 
@@ -392,6 +398,7 @@ export const MyTimesheetPage: React.FC = () => {
                       }`}
                     >
                       {dayLabel(d.day)}
+                      {d.day === today && <div className="mt-1 text-[10px] font-bold uppercase text-[#E91D27]">Today</div>}
                       {dayProblems[d.day]?.map((f) => (
                         <div key={f} className="mt-1 text-[10px] font-semibold leading-tight">
                           {DAY_PROBLEM_LABELS[f] ?? f}
