@@ -1,0 +1,37 @@
+# Production stack for one EC2 host: Postgres, the app image and the Cloudflare tunnel.
+# Run from /opt/surge (this file, production.env and cloudflared/ live there; the code in ./src).
+services:
+  surge-prod-db:  # same name as on the laptop, so DATABASE_URL in production.env works unchanged
+    image: postgres:16
+    env_file: production.env  # needs POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB matching DATABASE_URL
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  app:
+    build: ./src
+    image: surge-prod:latest
+    env_file: production.env
+    depends_on:
+      surge-prod-db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8095:8095"  # for health checks on the host only; the internet reaches it through the tunnel
+    restart: unless-stopped
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.2
+    command: tunnel --no-autoupdate --config /etc/cloudflared/config.yml run
+    volumes:
+      - ./cloudflared:/etc/cloudflared:ro
+    depends_on:
+      - app
+    restart: unless-stopped
+
+volumes:
+  pgdata:
