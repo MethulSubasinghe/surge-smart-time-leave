@@ -1,12 +1,43 @@
-from sqlalchemy import func, select
+from datetime import date
+
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.modules.projects.models import (
+    AccessRequest,
+    AccessRequestStatus,
+    ExternalIdentity,
+    ExternalIdentityStatus,
+    ExternalProvider,
     Project,
-    ProjectMember,
-    ProjectResourceAccessRequest,
-    ResourceAccessStatus,
+    ProjectMembership,
+    ProjectResource,
+    ResourceKind,
+    ResourceStatus,
 )
+
+
+def normalize_ref(kind: str, ref: str) -> str:
+    """Jira keys upper-case, GitHub repos (owner/name) lower-case without a trailing .git, everything stripped."""
+    ref = ref.strip()
+    if kind == ResourceKind.JIRA_PROJECT.value:
+        return ref.upper()
+    if kind == ResourceKind.GITHUB_REPO.value:
+        return ref.lower().removesuffix(".git")
+    return ref
+
+
+def normalize_handle(provider: str, handle: str) -> str:
+    """GitHub logins are case-insensitive, so lower-case; Jira account IDs kept as given."""
+    handle = handle.strip()
+    return handle.lstrip("@").lower() if provider == ExternalProvider.GITHUB.value else handle
+
+
+def _covers(on_date: date):
+    # end_date is inclusive: a member removed on day X is still a member on X.
+    return (ProjectMembership.start_date <= on_date) & or_(
+        ProjectMembership.end_date.is_(None), ProjectMembership.end_date >= on_date
+    )
 
 
 class ProjectRepository:
@@ -44,93 +75,139 @@ class ProjectRepository:
             )
         return list(db.scalars(stmt).all())
 
-    # ---------- Project Members ----------
+    # ---------- Memberships ----------
 
-    def list_members(
-        self, db: Session, project_id: str, *, active_only: bool = True
-    ) -> list[ProjectMember]:
+    def get_membership(self, db: Session, membership_id: str) -> ProjectMembership | None:
+        return db.scalar(select(ProjectMembership).where(ProjectMembership.id == membership_id))
+
+    def list_memberships(self, db: Session, *, project_id: str) -> list[ProjectMembership]:
         stmt = (
-            select(ProjectMember)
-            .where(ProjectMember.project_id == project_id)
-            .order_by(ProjectMember.assigned_at.asc())
+            select(ProjectMembership)
+            .where(ProjectMembership.project_id == project_id)
+            .order_by(ProjectMembership.created_at.asc())
         )
-        if active_only:
-            stmt = stmt.where(ProjectMember.is_active.is_(True))
         return list(db.scalars(stmt).all())
 
-    def get_active_member(self, db: Session, project_id: str, user_id: str) -> ProjectMember | None:
+    def list_memberships_on(
+        self, db: Session, *, user_id: str, on_date: date, project_id: str | None = None
+    ) -> list[ProjectMembership]:
+        stmt = select(ProjectMembership).where(
+            ProjectMembership.user_id == user_id, _covers(on_date)
+        )
+        if project_id:
+            stmt = stmt.where(ProjectMembership.project_id == project_id)
+        return list(db.scalars(stmt).all())
+
+    # ---------- Resources ----------
+
+    def get_resource(self, db: Session, resource_id: str) -> ProjectResource | None:
+        return db.scalar(select(ProjectResource).where(ProjectResource.id == resource_id))
+
+    def find_resource(
+        self, db: Session, *, project_id: str, kind: str, ref: str
+    ) -> ProjectResource | None:
         return db.scalar(
-            select(ProjectMember).where(
-                ProjectMember.project_id == project_id,
-                ProjectMember.user_id == user_id,
-                ProjectMember.is_active.is_(True),
+            select(ProjectResource).where(
+                ProjectResource.project_id == project_id,
+                ProjectResource.kind == kind,
+                ProjectResource.ref == normalize_ref(kind, ref),
             )
         )
 
-    def get_member_by_id(self, db: Session, member_id: str) -> ProjectMember | None:
-        return db.scalar(select(ProjectMember).where(ProjectMember.id == member_id))
-
-    def list_user_active_project_ids(self, db: Session, user_id: str) -> list[str]:
-        stmt = select(ProjectMember.project_id).where(
-            ProjectMember.user_id == user_id,
-            ProjectMember.is_active.is_(True),
+    def list_resources(self, db: Session, *, project_id: str) -> list[ProjectResource]:
+        stmt = (
+            select(ProjectResource)
+            .where(ProjectResource.project_id == project_id)
+            .order_by(ProjectResource.created_at.asc())
         )
         return list(db.scalars(stmt).all())
 
-    # ---------- Resource Access Requests ----------
-
-    def get_resource_request(self, db: Session, request_id: str) -> ProjectResourceAccessRequest | None:
-        return db.scalar(
-            select(ProjectResourceAccessRequest).where(ProjectResourceAccessRequest.id == request_id)
+    def list_active_resources_by_ref(
+        self, db: Session, *, kind: str, ref: str
+    ) -> list[ProjectResource]:
+        stmt = select(ProjectResource).where(
+            ProjectResource.kind == kind,
+            ProjectResource.ref == normalize_ref(kind, ref),
+            ProjectResource.status == ResourceStatus.ACTIVE.value,
         )
+        return list(db.scalars(stmt).all())
 
-    def list_resource_requests(
-        self,
-        db: Session,
-        *,
-        project_id: str | None = None,
-        project_ids: list[str] | None = None,
-        target_user_id: str | None = None,
-        status: str | None = None,
-        provider: str | None = None,
-    ) -> list[ProjectResourceAccessRequest]:
-        stmt = select(ProjectResourceAccessRequest).order_by(
-            ProjectResourceAccessRequest.created_at.desc()
-        )
+    # ---------- Access requests ----------
+
+    def get_access_request(self, db: Session, request_id: str) -> AccessRequest | None:
+        return db.scalar(select(AccessRequest).where(AccessRequest.id == request_id))
+
+    def list_access_requests(
+        self, db: Session, *, project_id: str | None = None, status: str | None = None
+    ) -> list[AccessRequest]:
+        stmt = select(AccessRequest).order_by(AccessRequest.created_at.asc())
         if project_id:
-            stmt = stmt.where(ProjectResourceAccessRequest.project_id == project_id)
-        if project_ids is not None:
-            if not project_ids:
-                return []
-            stmt = stmt.where(ProjectResourceAccessRequest.project_id.in_(project_ids))
-        if target_user_id:
-            stmt = stmt.where(ProjectResourceAccessRequest.target_user_id == target_user_id)
+            stmt = stmt.where(AccessRequest.project_id == project_id)
         if status:
-            stmt = stmt.where(ProjectResourceAccessRequest.status == status)
-        if provider:
-            stmt = stmt.where(ProjectResourceAccessRequest.provider == provider)
+            stmt = stmt.where(AccessRequest.status == status)
         return list(db.scalars(stmt).all())
 
-    def find_duplicate_resource_request(
-        self,
-        db: Session,
-        *,
-        project_id: str,
-        target_user_id: str,
-        provider: str,
-        resource_identifier: str,
-    ) -> ProjectResourceAccessRequest | None:
-        norm_res = resource_identifier.strip().lower()
-        existing = self.list_resource_requests(
-            db, project_id=project_id, target_user_id=target_user_id, provider=provider
+    def find_open_access_request(
+        self, db: Session, *, resource_id: str, target_user_id: str, type: str
+    ) -> AccessRequest | None:
+        """A pending or approved request of this type for (resource, person)."""
+        return db.scalar(
+            select(AccessRequest).where(
+                AccessRequest.resource_id == resource_id,
+                AccessRequest.target_user_id == target_user_id,
+                AccessRequest.type == type,
+                AccessRequest.status.in_(
+                    [AccessRequestStatus.PENDING.value, AccessRequestStatus.APPROVED.value]
+                ),
+            )
         )
-        for req in existing:
-            if (
-                req.status in (ResourceAccessStatus.PENDING.value, ResourceAccessStatus.GRANTED.value)
-                and req.resource_identifier.strip().lower() == norm_res
-            ):
-                return req
-        return None
+
+    # ---------- External identities ----------
+
+    def get_identity(self, db: Session, identity_id: str) -> ExternalIdentity | None:
+        return db.get(ExternalIdentity, identity_id)
+
+    def list_identities(self, db: Session, *, user_id: str) -> list[ExternalIdentity]:
+        stmt = (
+            select(ExternalIdentity)
+            .where(ExternalIdentity.user_id == user_id)
+            .order_by(ExternalIdentity.provider.asc(), ExternalIdentity.created_at.asc())
+        )
+        return list(db.scalars(stmt).all())
+
+    def get_linked_identity(
+        self, db: Session, *, user_id: str, provider: str
+    ) -> ExternalIdentity | None:
+        return db.scalar(
+            select(ExternalIdentity).where(
+                ExternalIdentity.user_id == user_id,
+                ExternalIdentity.provider == provider,
+                ExternalIdentity.status == ExternalIdentityStatus.LINKED.value,
+            )
+        )
+
+    def find_identity_by_handle(
+        self, db: Session, *, provider: str, handle: str
+    ) -> ExternalIdentity | None:
+        """Any status: (provider, handle) is unique across linked and revoked rows."""
+        return db.scalar(
+            select(ExternalIdentity).where(
+                ExternalIdentity.provider == provider,
+                ExternalIdentity.handle == normalize_handle(provider, handle),
+            )
+        )
+
+    def get_linked_identity_by_email(
+        self, db: Session, *, provider: str, email: str
+    ) -> ExternalIdentity | None:
+        """At most one: the service refuses linking an email already linked to another person."""
+        return db.scalar(
+            select(ExternalIdentity).where(
+                ExternalIdentity.provider == provider,
+                ExternalIdentity.email == email.strip().lower(),
+                ExternalIdentity.status == ExternalIdentityStatus.LINKED.value,
+            )
+        )
 
 
 project_repo = ProjectRepository()

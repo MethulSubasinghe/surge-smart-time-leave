@@ -1,8 +1,10 @@
+import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
+from app.core.events import DomainEvent, event_bus
 from app.modules.identity.models import (
     AccountRequest,
     AccountRequestStatus,
@@ -12,6 +14,13 @@ from app.modules.identity.models import (
     User,
     UserPrivacySetting,
     UserRole,
+)
+
+
+# Metadata keys that name a record; the audit viewer's record filter searches these.
+AUDIT_RECORD_KEYS = (
+    "project_id", "timesheet_id", "approval_id", "line_id", "access_request_id", "resource_id",
+    "membership_id", "external_identity_id", "request_id", "activity_id",
 )
 
 
@@ -134,6 +143,16 @@ class IdentityRepository:
             )
         )
 
+    def session_is_active(self, db: Session, token_family_id: str, user_id: str) -> bool:
+        return db.scalar(
+            select(RefreshToken.id).where(
+                RefreshToken.token_family_id == token_family_id,
+                RefreshToken.user_id == user_id,
+                RefreshToken.revoked_at.is_(None),
+                RefreshToken.expires_at > datetime.now(timezone.utc),
+            ).limit(1)
+        ) is not None
+
     def revoke_all_user_tokens(self, db: Session, user_id: str) -> int:
         now = datetime.now(timezone.utc)
         tokens = list(
@@ -177,6 +196,8 @@ class IdentityRepository:
         metadata_json: dict | None = None,
     ) -> SecurityAuditLog:
         record = SecurityAuditLog(
+            id=str(uuid.uuid4()),  # set now, not at flush: the event below names this row
+            created_at=datetime.now(timezone.utc),
             event_type=event_type,
             actor_user_id=actor_user_id,
             actor_email=actor_email,
@@ -188,6 +209,12 @@ class IdentityRepository:
             metadata_json=metadata_json or {},
         )
         db.add(record)
+        # Fires inside the caller's open transaction (unlike other events), so what subscribers write commits or
+        # rolls back with this row; a subscriber must therefore never raise (the bus would roll the caller back).
+        event_bus.publish(DomainEvent("identity.audit_recorded", payload={
+            "audit_id": record.id, "event_type": event_type, "status": status, "actor_user_id": actor_user_id,
+            "metadata": dict(record.metadata_json), "occurred_at": record.created_at,
+        }, db=db))
         return record
 
     def list_audit_logs(
@@ -197,8 +224,13 @@ class IdentityRepository:
         event_type: str | None = None,
         status: str | None = None,
         actor_email: str | None = None,
+        target_user_id: str | None = None,
+        record_id: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
         limit: int = 100,
     ) -> list[SecurityAuditLog]:
+        """since inclusive, until exclusive; record_id matches the target or any record id in the metadata."""
         stmt = select(SecurityAuditLog).order_by(SecurityAuditLog.created_at.desc()).limit(limit)
         if event_type:
             stmt = stmt.where(SecurityAuditLog.event_type == event_type)
@@ -206,6 +238,18 @@ class IdentityRepository:
             stmt = stmt.where(SecurityAuditLog.status == status)
         if actor_email:
             stmt = stmt.where(func.lower(SecurityAuditLog.actor_email).like(f"%{actor_email.strip().lower()}%"))
+        if target_user_id:
+            stmt = stmt.where(SecurityAuditLog.target_user_id == target_user_id)
+        if record_id:
+            meta = SecurityAuditLog.metadata_json
+            stmt = stmt.where(or_(
+                SecurityAuditLog.target_user_id == record_id,
+                *(meta[key].as_string() == record_id for key in AUDIT_RECORD_KEYS),
+            ))
+        if since:
+            stmt = stmt.where(SecurityAuditLog.created_at >= since)
+        if until:
+            stmt = stmt.where(SecurityAuditLog.created_at < until)
         return list(db.scalars(stmt).all())
 
     def list_account_requests(

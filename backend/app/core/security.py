@@ -79,7 +79,8 @@ def create_access_token(
     return token, ttl_minutes * 60
 
 
-def decode_access_token(token: str) -> dict[str, Any]:
+def decode_access_token(token: str, token_type: str = "access") -> dict[str, Any]:
+    """token_type lets other short-lived tokens (e.g. the OAuth connect cookie) share the signing key safely."""
     settings = get_settings()
     payload = jwt.decode(
         token,
@@ -87,8 +88,8 @@ def decode_access_token(token: str) -> dict[str, Any]:
         algorithms=[settings.jwt_algorithm],
         issuer="surge-time-leave",
     )
-    if payload.get("type") != "access":
-        raise jwt.InvalidTokenError("Token is not an access token.")
+    if payload.get("type") != token_type:
+        raise jwt.InvalidTokenError(f"Token is not a {token_type} token.")
     return payload
 
 

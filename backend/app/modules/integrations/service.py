@@ -1,30 +1,77 @@
-import base64
+import hashlib
+import hmac
+import json
+import logging
+import re
+from collections import Counter
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
-import httpx
 from fastapi import HTTPException, status
+from icalendar import Calendar, Event, vCalAddress
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.security import decrypt_secret, encrypt_secret
+from app.core.config import get_settings
+from app.core.dates import BUSINESS_TZ, business_date, business_today
+from app.core.events import DomainEvent, event_bus
 from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
+from app.modules.integrations import connect
 from app.modules.integrations.models import (
-    ConnectionStatus,
-    OrgWorktoolConnection,
-    WorktoolProvider,
+    ActivityLog,
+    EvidenceEventType,
+    EvidenceSource,
+    MatchStatus,
 )
 from app.modules.integrations.repository import integrations_repo
 from app.modules.integrations.schemas import (
-    ConnectionTestResult,
-    OrgConnectionOut,
-    OrgConnectionPublicStatusOut,
-    OrgConnectionUpsertRequest,
+    CalendarImportOut,
+    DayPresenceOut,
+    DiscardedCountOut,
+    EvidenceAssignRequest,
+    EvidenceOut,
+    EvidencePresenceOut,
+    ProjectPresenceOut,
+    SourceInfoOut,
 )
+from app.modules.projects.contracts import ProjectSummaryDTO, projects_contract
 
+_DETAIL_MAX = 1000
+_STATUS_MAX = 100
+CALENDAR_MAX_BYTES = 1024 * 1024
+_UID_MAX = 150  # keeps calendar:<user id>:<UID>:<start> inside the 255-char external_event_id
+_KEPT_PARTSTATS = {"ACCEPTED", "TENTATIVE", "NEEDS-ACTION"}
 
-def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+# Jira sends X-Hub-Signature as "<method>=<hex>"; anything but sha256 is refused.
+_JIRA_DIGESTS = {"sha256": hashlib.sha256}
+
+# What each source keeps and why, for the employee's privacy screen (US15-01); matches what _store / _import_event save.
+_SOURCE_INFO = {
+    EvidenceSource.CALENDAR.value: (
+        "calendar_enabled",
+        ["meeting start and end", "your response", "your email", "meeting title (private to you)"],
+        "Suggest meeting lines on your timesheet.",
+    ),
+    EvidenceSource.GITHUB.value: (
+        "github_enabled",
+        ["repository", "commit, pull request or review time", "your GitHub username or commit email", "commit or pull request title (private to you)"],
+        "Suggest development lines on your timesheet.",
+    ),
+    EvidenceSource.JIRA.value: (
+        "jira_enabled",
+        ["Jira project and issue key", "status change and its time", "your Jira account ID", "issue title (private to you)"],
+        "Suggest development lines on your timesheet.",
+    ),
+}
+_SOURCE_PURPOSE_NOTE = " Managers only see whether a project had evidence on a day, never titles or counts."
+
+# source -> (projects resource kind, privacy flag that must be on)
+_SOURCE_RULES = {
+    EvidenceSource.GITHUB.value: ("github_repo", "github_enabled"),
+    EvidenceSource.JIRA.value: ("jira_project", "jira_enabled"),
+}
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -35,67 +82,581 @@ def _as_utc(dt: datetime | None) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def _mask_secret(raw: str) -> str:
-    cleaned = raw.strip()
-    if not cleaned:
-        return ""
-    if len(cleaned) <= 4:
-        return "••••"
-    return f"••••••••{cleaned[-4:]}"
+# ---------- Signatures (pure, so the documented test vectors can be checked directly) ----------
 
 
-PROVIDER_DEFAULTS: dict[WorktoolProvider, dict[str, str]] = {
-    WorktoolProvider.JIRA: {
-        "display_name": "Surge Jira Cloud",
-        "auth_mode": "api_token",
-    },
-    WorktoolProvider.GITHUB: {
-        "display_name": "Surge GitHub Organization",
-        "auth_mode": "api_token",
-    },
-    WorktoolProvider.GOOGLE_CALENDAR: {
-        "display_name": "Google Calendar (Workspace)",
-        "auth_mode": "oauth2",
-    },
-    WorktoolProvider.OUTLOOK_CALENDAR: {
-        "display_name": "Microsoft Outlook / 365 Calendar",
-        "auth_mode": "oauth2",
-    },
-}
+def github_signature_ok(secret: str, raw: bytes, header: str) -> bool:
+    """X-Hub-Signature-256 must equal 'sha256=' + hex HMAC-SHA256 of the raw body."""
+    if not secret or not header:
+        return False
+    expected = "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    # Compare bytes: compare_digest raises TypeError for non-ASCII str, which would be a 500.
+    return hmac.compare_digest(expected.encode(), header.encode())
+
+
+def jira_signature_ok(secret: str, raw: bytes, header: str) -> bool:
+    """X-Hub-Signature is '<method>=<hex>'; unknown methods are rejected."""
+    if not secret or not header:
+        return False
+    method, _, given = header.partition("=")
+    digestmod = _JIRA_DIGESTS.get(method)
+    if digestmod is None:
+        return False
+    expected = hmac.new(secret.encode(), raw, digestmod).hexdigest()
+    return hmac.compare_digest(expected.encode(), given.encode())
+
+
+# ---------- Payload extraction (only after the signature check) ----------
 
 
 @dataclass(frozen=True)
-class ProvisioningOutcome:
-    sync_status: str  # synced_live | manual_verified | sync_failed
+class _Event:
+    external_event_id: str
+    event_type: str
+    handle: str | None
+    email: str | None
+    resource_ref: str
+    occurred_at: datetime
     detail: str
+    status_from: str | None = None
+    status_to: str | None = None
+    assignee: str | None = None  # Jira assignee account id, only when it differs from the actor
+    role: str | None = None  # set: one row for `handle` with this role, no actor row (Jira reassignment)
+
+
+def _dig(obj, *keys):
+    for key in keys:
+        if not isinstance(obj, dict):
+            return None
+        obj = obj.get(key)
+    return obj
+
+
+def _text(value, limit: int = _DETAIL_MAX) -> str:
+    return value[:limit] if isinstance(value, str) else ""
+
+
+def _parse_iso(value) -> datetime | None:
+    """GitHub ISO-8601 timestamp -> aware UTC; None when missing or malformed."""
+    if not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return _as_utc(dt)
+
+
+def _parse_json(raw: bytes) -> dict:
+    try:
+        payload = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Body is not JSON.")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Body is not a JSON object.")
+    return payload
+
+
+def _github_events(kind: str, p: dict) -> list[_Event]:
+    repo = _text(_dig(p, "repository", "full_name")).lower()
+    if not repo:
+        return []
+
+    if kind == "push":
+        commits = _dig(p, "commits")
+        events = []
+        for c in commits if isinstance(commits, list) else []:
+            sha, when = _dig(c, "id"), _parse_iso(_dig(c, "timestamp"))
+            if not isinstance(sha, str) or when is None:
+                continue
+            # Each commit is matched to its own author: GitHub username first, then commit email.
+            events.append(
+                _Event(
+                    external_event_id=f"{repo}:{sha}",
+                    event_type=EvidenceEventType.COMMIT.value,
+                    handle=_text(_dig(c, "author", "username")) or None,
+                    email=_text(_dig(c, "author", "email")) or None,
+                    resource_ref=repo,
+                    occurred_at=when,
+                    detail=_text(_dig(c, "message")),
+                )
+            )
+        return events
+
+    action = _dig(p, "action")
+    if kind == "pull_request":
+        pr = _dig(p, "pull_request")
+        if action == "opened":
+            suffix, when, actor = "opened", _dig(pr, "created_at"), _dig(p, "sender", "login")
+        elif action == "closed" and _dig(pr, "merged") is True:
+            suffix, when, actor = "merged", _dig(pr, "merged_at"), _dig(p, "sender", "login")
+        else:
+            return []
+        number = _dig(pr, "number")
+        if not isinstance(number, int):
+            return []
+        return _single(repo, f"pr:{number}:{suffix}", EvidenceEventType.PULL_REQUEST, actor, when, _dig(pr, "title"))
+
+    if kind == "pull_request_review" and action == "submitted":
+        review = _dig(p, "review")
+        review_id = _dig(review, "id")
+        if not isinstance(review_id, int):
+            return []
+        # submitted_at is nullable: _single skips a review without it.
+        return _single(
+            repo,
+            f"review:{review_id}",
+            EvidenceEventType.REVIEW,
+            _dig(review, "user", "login"),
+            _dig(review, "submitted_at"),
+            _dig(p, "pull_request", "title"),
+        )
+    return []
+
+
+def _single(repo: str, key: str, event_type: EvidenceEventType, actor, when, title) -> list[_Event]:
+    occurred_at = _parse_iso(when)
+    if not isinstance(actor, str) or not actor or occurred_at is None:
+        return []
+    return [
+        _Event(
+            external_event_id=f"{repo}:{key}",
+            event_type=event_type.value,
+            handle=actor,
+            email=None,
+            resource_ref=repo,
+            occurred_at=occurred_at,
+            detail=_text(title),
+        )
+    ]
+
+
+def _jira_events(p: dict) -> list[_Event]:
+    if _dig(p, "webhookEvent") != "jira:issue_updated":
+        return []
+    items = _dig(p, "changelog", "items")
+    items = items if isinstance(items, list) else []
+    item = next((i for i in items if _dig(i, "field") == "status"), None)
+    # Changelog items for user fields carry account ids in from / to (fromString / toString are display names).
+    reassigned = next((i for i in items if _dig(i, "field") == "assignee"), None)
+    issue_key, account_id, ts = _dig(p, "issue", "key"), _dig(p, "user", "accountId"), _dig(p, "timestamp")
+    if (item is None and reassigned is None) or not isinstance(issue_key, str) or type(ts) is not int:
+        return []
+    # timestamp: epoch MILLISECONDS. Atlassian's webhook docs show "timestamp": 1606480436302
+    # (13 digits = 2020-11-27T12:33:56Z). Confirmed by a live Jira Cloud delivery on 2026-12-18.
+    try:
+        when = datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return []
+    # issue.fields.project.key is not in Atlassian's sample payload, so fall back to the key prefix.
+    project_key = _dig(p, "issue", "fields", "project", "key")
+    if not isinstance(project_key, str) or not project_key:
+        project_key = issue_key.split("-", 1)[0]
+    change_id = _dig(p, "changelog", "id")
+    event_id = f"jira:{issue_key}:{change_id if change_id is not None else ts}"
+    detail = _text(f"{issue_key} {_text(_dig(p, 'issue', 'fields', 'summary'))}".strip())
+    if item is None:
+        # Reassigned with no status change while In Progress: the old assignee's window closes and the new
+        # one's opens here. Both are assignee rows (never points); the person who reassigned gets nothing.
+        status_name = _text(_dig(p, "issue", "fields", "status", "name"), _STATUS_MAX)
+        if status_name.casefold() != "in progress":
+            return []
+        handover = [(":from", reassigned.get("from"), status_name, None), (":to", reassigned.get("to"), None, status_name)]
+        return [
+            _Event(
+                external_event_id=event_id + suffix,
+                event_type=EvidenceEventType.ISSUE_TRANSITION.value,
+                handle=account,
+                email=None,
+                resource_ref=project_key.upper(),
+                occurred_at=when,
+                detail=detail,
+                status_from=status_from,
+                status_to=status_to,
+                role="assignee",
+            )
+            for suffix, account, status_from, status_to in handover
+            if isinstance(account, str) and account
+        ]
+    if not isinstance(account_id, str):
+        return []
+    # issue.fields.assignee is a user object, or null when the issue is unassigned.
+    assignee = _dig(p, "issue", "fields", "assignee", "accountId")
+    return [
+        _Event(
+            external_event_id=event_id,
+            event_type=EvidenceEventType.ISSUE_TRANSITION.value,
+            handle=account_id,
+            email=None,
+            resource_ref=project_key.upper(),
+            occurred_at=when,
+            detail=detail,
+            status_from=_text(item.get("fromString"), _STATUS_MAX) or None,
+            status_to=_text(item.get("toString"), _STATUS_MAX) or None,
+            assignee=assignee if isinstance(assignee, str) and assignee and assignee != account_id else None,
+        )
+    ]
+
+
+def _calendar_utc(value: datetime) -> datetime:
+    """
+    Calendar instant -> aware UTC. Floating (naive) times are the employee's local time; users have
+    no timezone field yet, so every employee is assumed to be in Asia/Colombo (BUSINESS_TZ).
+    An unknown TZID also parses as naive and is read the same way.
+    """
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=BUSINESS_TZ)
+    return value.astimezone(timezone.utc)
+
+
+def _first(value):
+    """icalendar returns a list when a property is repeated (two SUMMARY lines): use the first."""
+    return value[0] if isinstance(value, list) and value else value
+
+
+def _mentions(text: str, term: str) -> bool:
+    """Case-insensitive whole-word match ('TECH-NOVA' does not match 'TECH-NOVAX')."""
+    return bool(term) and re.search(rf"(?<!\w){re.escape(term)}(?!\w)", text, re.IGNORECASE) is not None
+
+
+def _week_bounds(week_start: date) -> tuple[list[date], datetime, datetime]:
+    """Saturday-Friday business week: its days and the UTC instants [start, end)."""
+    if week_start.weekday() != 5:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="week_start must be a Saturday (weeks run Saturday to Friday).",
+        )
+    start = datetime.combine(week_start, time.min, tzinfo=BUSINESS_TZ).astimezone(timezone.utc)
+    return [week_start + timedelta(days=i) for i in range(7)], start, start + timedelta(days=7)
+
+
+def _manages(actor: UserSummaryDTO, project: ProjectSummaryDTO) -> bool:
+    return (
+        actor.is_leadership
+        or project.project_manager_id == actor.id
+        or (actor.is_sector_manager and project.department_code == actor.department_code)
+    )
+
+
+def _evidence_out(row: ActivityLog) -> EvidenceOut:
+    return EvidenceOut(
+        id=row.id,
+        external_event_id=row.external_event_id,
+        source=EvidenceSource(row.source),
+        event_type=EvidenceEventType(row.event_type),
+        external_actor=row.external_actor,
+        resource_ref=row.resource_ref,
+        occurred_at=_as_utc(row.occurred_at),
+        ends_at=_as_utc(row.ends_at),
+        response=row.response,
+        status_from=row.status_from,
+        status_to=row.status_to,
+        role=row.role,
+        detail=row.detail,
+        project_id=row.project_id,
+        match_status=MatchStatus(row.match_status),
+    )
 
 
 class IntegrationsService:
-    """
-    IT-managed company-wide Worktool connections (Jira Cloud, GitHub Org, Company Calendar).
-    Credentials are encrypted at rest with Fernet and never returned in API responses.
-    """
+    """Signed webhook ingestion, evidence matching and the employee / manager evidence views."""
 
-    def _require_actor(self, db: Session, actor_user_id: str) -> UserSummaryDTO:
-        actor = identity_contract.get_user_summary(db, actor_user_id)
-        if actor is None or not actor.is_active:
+    # ---------- Webhooks ----------
+
+    def ingest_github(self, db: Session, *, raw: bytes, headers: Mapping[str, str]) -> dict:
+        self._verify(get_settings().github_webhook_secret, github_signature_ok, raw, headers.get("x-hub-signature-256", ""))
+        delivery_id = self._delivery_id(headers.get("x-github-delivery"))
+        if integrations_repo.delivery_exists(db, source=EvidenceSource.GITHUB.value, delivery_id=delivery_id):
+            return {"status": "duplicate"}
+        kind = headers.get("x-github-event", "")
+        if kind == "ping":
+            return {"status": "pong"}  # sent when the hook is created: store nothing
+        events = _github_events(kind, _parse_json(raw))
+        return self._store(db, source=EvidenceSource.GITHUB.value, delivery_id=delivery_id, events=events)
+
+    def ingest_jira(self, db: Session, *, raw: bytes, headers: Mapping[str, str]) -> dict:
+        self._verify(get_settings().jira_webhook_secret, jira_signature_ok, raw, headers.get("x-hub-signature", ""))
+        delivery_id = self._delivery_id(headers.get("x-atlassian-webhook-identifier"))
+        if integrations_repo.delivery_exists(db, source=EvidenceSource.JIRA.value, delivery_id=delivery_id):
+            return {"status": "duplicate"}
+        events = _jira_events(_parse_json(raw))
+        return self._store(db, source=EvidenceSource.JIRA.value, delivery_id=delivery_id, events=events)
+
+    def _verify(self, secret: str, check: Callable[[str, bytes, str], bool], raw: bytes, header: str) -> None:
+        # An empty secret would make HMAC forgeable by anyone: refuse everything instead.
+        if not secret:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Webhook secret is not configured.",
+            )
+        if not check(secret, raw, header):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing signature."
+            )
+
+    def _delivery_id(self, value: str | None) -> str:
+        if not value or len(value) > 255:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="Missing or invalid delivery id."
+            )
+        return value
+
+    def _store(self, db: Session, *, source: str, delivery_id: str, events: list[_Event]) -> dict:
+        kind, flag = _SOURCE_RULES[source]
+        stored = 0
+        try:
+            for ev in events:
+                event_id = ev.external_event_id
+                # US32-02: replayed PR / review ids are ints, so the replay's delivery id marks them as demo instead.
+                if delivery_id.startswith("demo-") and ":demo-" not in event_id:
+                    event_id += ":demo-replay"
+                assignee_event_id = f"{event_id}:assignee"
+                # The same commit arrives again when a branch is pushed elsewhere.
+                # shortcut: redelivery under a new id after a privacy change is ignored; revisit if Jira retries with fresh identifiers
+                if integrations_repo.activity_exists(db, external_event_id=event_id) or (
+                    ev.assignee and integrations_repo.activity_exists(db, external_event_id=assignee_event_id)
+                ):
+                    continue
+                day = business_date(ev.occurred_at)
+                user_id = projects_contract.find_user_by_external_handle(
+                    db, provider=source, handle=ev.handle, email=ev.email
+                )
+                assignee_id = ev.assignee and projects_contract.find_user_by_external_handle(
+                    db, provider=source, handle=ev.assignee, email=None
+                )
+                if user_id is None and ev.role is None:
+                    integrations_repo.increment_discarded(db, day=day, source=source)  # an unknown assignee is not counted
+                # Jira In Progress time belongs to the issue's assignee: when that is another linked person, the
+                # actor's row is only activity and the assignee gets their own row. Otherwise one row as before.
+                # (external_event_id, user, role, tool account); GitHub rows have no role.
+                split = bool(assignee_id) and assignee_id != user_id
+                role = ev.role or ("actor" if split else "both")
+                rows = [(event_id, user_id, role, ev.handle or ev.email or "")]
+                if split:
+                    rows.append((assignee_event_id, assignee_id, "assignee", ev.assignee))
+                for external_event_id, person_id, role, account in rows:
+                    if person_id is None:
+                        continue
+                    if not getattr(identity_contract.get_privacy_flags(db, person_id), flag):
+                        continue  # access is not consent: discard without counting
+                    project_id, match_status = self._match(db, user_id=person_id, kind=kind, ref=ev.resource_ref, day=day)
+                    stored += self._add_row(
+                        db,
+                        ActivityLog(
+                            source=source,
+                            external_event_id=external_event_id,
+                            event_type=ev.event_type,
+                            external_actor=account,  # the person's own account, never the other party's
+                            resource_ref=ev.resource_ref,
+                            occurred_at=ev.occurred_at,
+                            status_from=ev.status_from,
+                            status_to=ev.status_to,
+                            role=role if source == EvidenceSource.JIRA.value else None,
+                            detail=ev.detail,
+                            user_id=person_id,
+                            project_id=project_id,
+                            match_status=match_status,
+                        ),
+                    )
+            integrations_repo.add_delivery(
+                db, source=source, delivery_id=delivery_id, outcome="stored" if stored else "nothing_stored"
+            )
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            if integrations_repo.delivery_exists(db, source=source, delivery_id=delivery_id):
+                return {"status": "duplicate"}  # a concurrent copy of this delivery won
+            # Any other race: fail so the sender (Jira) retries; delivery dedupe makes that safe.
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Retry later.")
+        return {"status": "ok"}
+
+    def _add_row(self, db: Session, row: ActivityLog) -> int:
+        """1 if stored, 0 if a concurrent delivery stored the same row first."""
+        # Savepoint: a commit stored concurrently by another delivery skips only that commit.
+        try:
+            with db.begin_nested():
+                integrations_repo.add_activity(db, row)
+        except IntegrityError:
+            if not integrations_repo.activity_exists(db, external_event_id=row.external_event_id):
+                raise  # not a duplicate: outer handler answers 503 so the sender retries
+            return 0
+        return 1
+
+    def _match(self, db: Session, *, user_id: str, kind: str, ref: str, day: date) -> tuple[str | None, str]:
+        """Resource projects the person belonged to on that day: one = matched, none / several = employee picks."""
+        resource_projects = {p.id for p in projects_contract.find_projects_for_resource(db, kind=kind, ref=ref)}
+        # A person can hold several membership rows for one project: compare project ids.
+        member_projects = {
+            m.project_id for m in projects_contract.list_active_memberships(db, user_id=user_id, on_date=day)
+        }
+        candidates = resource_projects & member_projects
+        if len(candidates) == 1:
+            return next(iter(candidates)), MatchStatus.MATCHED.value
+        return None, (MatchStatus.AMBIGUOUS if candidates else MatchStatus.NEEDS_PROJECT).value
+
+    # ---------- Calendar import (US16) ----------
+
+    def import_calendar(self, db: Session, actor_user_id: str, data: bytes) -> CalendarImportOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        # The employee's own switch, not an access violation: plain 409, no rbac.denied audit row.
+        if not identity_contract.get_privacy_flags(db, actor.id).calendar_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Calendar collection is switched off in your privacy settings. Turn it on to import.",
+            )
+        if len(data) > CALENDAR_MAX_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="Calendar file is larger than 1 MB."
+            )
+        try:
+            cal = Calendar.from_ical(data)
+        except Exception:  # untrusted bytes: any parser failure is a bad file (400), never a 500
+            cal = None
+        if not isinstance(cal, Calendar):  # a bare VEVENT parses as an Event
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="File is not an iCalendar (.ics) calendar."
+            )
+        try:
+            # add_activity flushes per event, so a row a concurrent import stored first fails here, not at commit.
+            counts = Counter(self._import_event(db, actor, ev) for ev in cal.events)
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Another import is running; try again.")
+        return CalendarImportOut(**counts)
+
+    def _import_event(self, db: Session, actor: UserSummaryDTO, ev: Event) -> str:
+        """Store or refresh one VEVENT; returns the CalendarImportOut counter it falls under."""
+        email = actor.email.lower()
+        # Everything read from the untrusted VEVENT stays inside this try: one bad event never aborts the file.
+        try:
+            cancelled = str(_first(ev.get("STATUS", ""))).upper() == "CANCELLED"
+            start = ev.start
+            if not isinstance(start, datetime):  # datetime subclasses date: check datetime first
+                return "skipped_all_day"
+            # ev.end silently returns start when both DTEND and DURATION are missing.
+            if "DTEND" not in ev and ev.DURATION is None:
+                return "skipped_no_end"
+            end = ev.end
+            uid = str(_first(ev.get("UID", ""))).strip()
+            if not uid or not isinstance(end, datetime):
+                return "skipped_invalid"
+            start_utc, end_utc = _calendar_utc(start), _calendar_utc(end)
+            day = business_date(start_utc)
+            # ATTENDEE;VALUE=TEXT parses as vText, which iterates as characters: keep real addresses only.
+            partstat = next(
+                (
+                    str(a.params.get("PARTSTAT", "NEEDS-ACTION")).upper()
+                    for a in ev.attendees
+                    if isinstance(a, vCalAddress) and a.email.lower() == email
+                ),
+                None,
+            )
+            # The organizer of a meeting they did not list themselves in is taken as attending.
+            if partstat is None and str(getattr(ev.get("ORGANIZER"), "email", "")).lower() == email:
+                partstat = "ACCEPTED"
+            summary = _text(str(_first(ev.get("SUMMARY", ""))))
+            text = f"{summary}\n{_first(ev.get('DESCRIPTION', ''))}"
+        except (ValueError, ArithmeticError, AttributeError):
+            # icalendar's InvalidCalendar / IncompleteComponent, a year-1 or year-9999 time overflowing on
+            # conversion, or a property of an unexpected type.
+            return "skipped_invalid"
+        if end_utc < start_utc:
+            return "skipped_invalid"
+
+        uid_key = uid if len(uid) <= _UID_MAX else hashlib.sha256(uid.encode()).hexdigest()
+        # shortcut: start is part of the key, so a rescheduled meeting becomes a new row and the old one stays;
+        # match on UID alone (plus RECURRENCE-ID) if that shows up in timesheets.
+        # shortcut: RRULE is not expanded; one row per VEVENT; expand with dateutil.rrule if demo calendars need recurring meetings.
+        key = f"calendar:{actor.id}:{uid_key}:{start_utc.isoformat()}"
+        row = integrations_repo.get_activity_by_external_id(db, external_event_id=key)
+        # Unconfirmed = needs_project / ambiguous. matched may be the employee's own assignment
+        # (assign_evidence sets the same value) and dismissed is their decision: re-import keeps their project.
+        unconfirmed = row is not None and row.match_status in (MatchStatus.NEEDS_PROJECT.value, MatchStatus.AMBIGUOUS.value)
+
+        if cancelled:
+            skip = "skipped_cancelled"
+        elif partstat is None:
+            skip = "skipped_not_invited"
+        elif partstat not in _KEPT_PARTSTATS:
+            skip = "skipped_declined"  # DECLINED, or DELEGATED to someone else
+        else:
+            skip = None
+        if skip:
+            if row is None:
+                return skip
+            # Stored earlier (matched or not), now off for this employee: keep the row and its project but
+            # mark it, so the suggestion builder (which ignores declined/cancelled meetings) stops counting it.
+            return self._set_response(row, "cancelled" if cancelled else "declined")
+        hits: dict[str, str] = {}
+        for m in projects_contract.list_active_memberships(db, user_id=actor.id, on_date=day):
+            p = projects_contract.get_project_summary(db, m.project_id)
+            if p is not None and (_mentions(text, p.code) or _mentions(text, p.name)):
+                hits[p.id] = p.code
+        if len(hits) == 1:
+            (project_id, resource_ref), match_status = next(iter(hits.items())), MatchStatus.MATCHED.value
+        else:
+            project_id, resource_ref = None, ""
+            match_status = (MatchStatus.AMBIGUOUS if hits else MatchStatus.NEEDS_PROJECT).value
+
+        fields = dict(
+            ends_at=end_utc,
+            response=partstat.lower(),
+            detail=summary,
+            project_id=project_id,
+            resource_ref=resource_ref,
+            match_status=match_status,
+        )
+        if row is not None:
+            if not unconfirmed:
+                # The employee's project choice stands; only the answer follows the calendar (a cancelled meeting is back on).
+                return self._set_response(row, fields["response"])
+            # SQLite hands ends_at back naive: compare in UTC, or every re-import would count as "updated".
+            changed = {n: v for n, v in fields.items() if (_as_utc(row.ends_at) if n == "ends_at" else getattr(row, n)) != v}
+            for name, value in changed.items():
+                setattr(row, name, value)
+            return "updated" if changed else "unchanged"
+        integrations_repo.add_activity(
+            db,
+            ActivityLog(
+                source=EvidenceSource.CALENDAR.value,
+                external_event_id=key,
+                event_type=EvidenceEventType.MEETING.value,
+                external_actor=actor.email,
+                occurred_at=start_utc,
+                user_id=actor.id,
+                **fields,
+            ),
+        )
+        return "imported"
+
+    def _set_response(self, row: ActivityLog, response: str) -> str:
+        if row.response == response:
+            return "unchanged"
+        row.response = response
+        return "updated"
+
+    # ---------- Employee evidence ----------
+
+    def _get_actor_summary(self, db: Session, user_id: str) -> UserSummaryDTO:
+        summary = identity_contract.get_user_summary(db, user_id)
+        if summary is None or not summary.is_active:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Account is inactive or not found.",
+                detail="Account is inactive or no longer exists.",
             )
-        return actor
+        return summary
 
-    def _require_it(
+    def _deny(
         self,
         db: Session,
         actor: UserSummaryDTO,
         ctx: RequestContext,
         detail: str,
         *,
+        target_user_id: str | None = None,
         metadata: dict | None = None,
     ) -> None:
-        if actor.is_it:
-            return
         identity_contract.record_audit_log(
             db,
             event_type="rbac.denied",
@@ -103,6 +664,7 @@ class IntegrationsService:
             detail=detail,
             actor_user_id=actor.id,
             actor_email=actor.email,
+            target_user_id=target_user_id,
             ip_address=ctx.ip_address,
             user_agent=ctx.user_agent,
             metadata_json=metadata or {},
@@ -110,564 +672,195 @@ class IntegrationsService:
         db.commit()
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
 
-    def _serialize(self, db: Session, row: OrgWorktoolConnection) -> OrgConnectionOut:
-        connector_name = None
-        if row.connected_by_user_id:
-            u = identity_contract.get_user_summary(db, row.connected_by_user_id)
-            connector_name = u.full_name if u else None
-        return OrgConnectionOut(
-            provider=WorktoolProvider(row.provider),
-            display_name=row.display_name,
-            status=ConnectionStatus(row.status),
-            base_url=row.base_url,
-            organization_name=row.organization_name,
-            account_email=row.account_email,
-            auth_mode=row.auth_mode,
-            has_secret=bool(row.secret_encrypted),
-            secret_hint=row.secret_hint,
-            has_secondary_secret=bool(row.secondary_secret_encrypted),
-            secondary_secret_hint=row.secondary_secret_hint,
-            config_json=row.config_json or {},
-            connected_by_user_id=row.connected_by_user_id,
-            connected_by_name=connector_name,
-            last_tested_at=_as_utc(row.last_tested_at),
-            last_test_status=row.last_test_status,
-            last_test_message=row.last_test_message,
-            updated_at=_as_utc(row.updated_at),
-        )
+    def list_my_evidence(self, db: Session, actor_user_id: str, week_start: date) -> list[EvidenceOut]:
+        actor = self._get_actor_summary(db, actor_user_id)
+        _, start, end = _week_bounds(week_start)
+        rows = integrations_repo.list_user_activity(db, user_id=actor.id, start=start, end=end)
+        return [_evidence_out(r) for r in rows]
 
-    def _default_disconnected_out(self, provider: WorktoolProvider) -> OrgConnectionOut:
-        meta = PROVIDER_DEFAULTS[provider]
-        return OrgConnectionOut(
-            provider=provider,
-            display_name=meta["display_name"],
-            status=ConnectionStatus.DISCONNECTED,
-            base_url="",
-            organization_name="",
-            account_email="",
-            auth_mode=meta["auth_mode"],
-            has_secret=False,
-            secret_hint="",
-            has_secondary_secret=False,
-            secondary_secret_hint="",
-            config_json={},
-            connected_by_user_id=None,
-            connected_by_name=None,
-            last_tested_at=None,
-            last_test_status="",
-            last_test_message="",
-            updated_at=None,
-        )
-
-    def _target_label(self, row: OrgWorktoolConnection | None, provider: WorktoolProvider) -> str:
-        if row is None or row.status == ConnectionStatus.DISCONNECTED.value:
-            return "Not connected"
-        if provider == WorktoolProvider.JIRA:
-            return row.base_url or "Jira Cloud"
-        if provider == WorktoolProvider.GITHUB:
-            return f"github.com/{row.organization_name}" if row.organization_name else "GitHub Org"
-        if provider == WorktoolProvider.OUTLOOK_CALENDAR:
-            return row.organization_name or row.account_email or row.base_url or "Microsoft 365"
-        return row.base_url or row.organization_name or "Google Calendar"
-
-    # ---------- Read Endpoints ----------
-
-    def list_public_status(self, db: Session, actor_user_id: str) -> list[OrgConnectionPublicStatusOut]:
-        """Non-sensitive connection status readable by any authenticated Surge employee."""
-        self._require_actor(db, actor_user_id)
-        existing = {row.provider: row for row in integrations_repo.list_connections(db)}
-        result: list[OrgConnectionPublicStatusOut] = []
-        for provider in WorktoolProvider:
-            row = existing.get(provider.value)
-            discovered = []
-            if row and isinstance((row.config_json or {}).get("discovered_resources"), list):
-                discovered = [str(item) for item in row.config_json["discovered_resources"]]
-            result.append(
-                OrgConnectionPublicStatusOut(
-                    provider=provider,
-                    display_name=row.display_name if row else PROVIDER_DEFAULTS[provider]["display_name"],
-                    status=ConnectionStatus(row.status) if row else ConnectionStatus.DISCONNECTED,
-                    target_label=self._target_label(row, provider),
-                    discovered_resources=discovered,
-                )
-            )
-        return result
-
-    def list_it_connections(
-        self, db: Session, actor_user_id: str, ctx: RequestContext
-    ) -> list[OrgConnectionOut]:
-        actor = self._require_actor(db, actor_user_id)
-        self._require_it(
-            db,
-            actor,
-            ctx,
-            "Only IT staff may inspect organization worktool integration settings.",
-        )
-        existing = {row.provider: row for row in integrations_repo.list_connections(db)}
-        output: list[OrgConnectionOut] = []
-        for provider in WorktoolProvider:
-            row = existing.get(provider.value)
-            output.append(
-                self._serialize(db, row) if row is not None else self._default_disconnected_out(provider)
-            )
-        return output
-
-    # ---------- IT-Only Write Operations ----------
-
-    def upsert_connection(
+    def assign_evidence(
         self,
         db: Session,
         actor_user_id: str,
-        provider: WorktoolProvider,
-        payload: OrgConnectionUpsertRequest,
+        activity_id: str,
+        payload: EvidenceAssignRequest,
         ctx: RequestContext,
-    ) -> OrgConnectionOut:
-        actor = self._require_actor(db, actor_user_id)
-        self._require_it(
-            db,
-            actor,
-            ctx,
-            "Only IT staff may connect or update company Jira, GitHub, or Calendar integrations.",
-            metadata={"provider": provider.value},
-        )
-
-        row = integrations_repo.get_by_provider(db, provider.value)
-        base_url = payload.base_url.strip().rstrip("/")
-        org_name = payload.organization_name.strip()
-        account_email = payload.account_email.strip().lower()
-        new_secret = (payload.api_token or "").strip()
-        new_secondary = (payload.secondary_secret or "").strip()
-
-        has_existing_secret = bool(row and row.secret_encrypted)
-
-        # Provider-specific validation
-        if provider == WorktoolProvider.JIRA:
-            if not base_url.startswith("https://"):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Jira Cloud site URL must start with https:// (e.g. https://surgeglobal.atlassian.net).",
+    ) -> EvidenceOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        row = integrations_repo.get_activity(db, activity_id)
+        if row is None or row.user_id != actor.id:
+            # Someone else's evidence looks exactly like missing evidence.
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Evidence not found.")
+        if payload.dismiss:
+            row.project_id, row.match_status = None, MatchStatus.DISMISSED.value
+        elif payload.internal:
+            row.project_id, row.match_status = None, MatchStatus.INTERNAL.value
+        else:
+            day = business_date(row.occurred_at)
+            if not projects_contract.is_member(db, user_id=actor.id, project_id=payload.project_id, on_date=day):
+                self._deny(
+                    db,
+                    actor,
+                    ctx,
+                    f"You can only assign evidence to a project you were a member of on {day.isoformat()}.",
+                    metadata={"activity_id": row.id, "project_id": payload.project_id},
                 )
-            if "@" not in account_email:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="A valid Atlassian admin email address is required for Jira Cloud.",
-                )
-            if not new_secret and not has_existing_secret:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="A Jira Cloud API token is required to connect.",
-                )
-        elif provider == WorktoolProvider.GITHUB:
-            if not org_name:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="GitHub organization name (e.g. surge-global) is required.",
-                )
-            if not new_secret and not has_existing_secret:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="A GitHub Personal Access Token or fine-grained org token is required.",
-                )
-            base_url = base_url or "https://api.github.com"
-        elif provider == WorktoolProvider.GOOGLE_CALENDAR:
-            if not base_url and not org_name:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Provide the company Google Workspace domain (e.g. surge.global) or Calendar ID.",
-                )
-            if not new_secret and not has_existing_secret:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Provide a Google Calendar OAuth access token or OAuth Client ID credential.",
-                )
-        elif provider == WorktoolProvider.OUTLOOK_CALENDAR:
-            if not org_name and not base_url:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Provide the Microsoft Entra Tenant ID (or 'common') / company domain.",
-                )
-            if not new_secret and not has_existing_secret:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Provide a Microsoft Graph access token or Azure App Client ID credential.",
-                )
-
-        if row is None:
-            row = OrgWorktoolConnection(
-                provider=provider.value,
-                display_name=(payload.display_name or PROVIDER_DEFAULTS[provider]["display_name"]).strip(),
-            )
-            db.add(row)
-
-        if payload.display_name:
-            row.display_name = payload.display_name.strip()
-        row.base_url = base_url
-        row.organization_name = org_name
-        row.account_email = account_email
-        row.auth_mode = payload.auth_mode
-        row.status = ConnectionStatus.CONNECTED.value
-        row.connected_by_user_id = actor.id
-
-        if new_secret:
-            row.secret_encrypted = encrypt_secret(new_secret)
-            row.secret_hint = _mask_secret(new_secret)
-        if new_secondary:
-            row.secondary_secret_encrypted = encrypt_secret(new_secondary)
-            row.secondary_secret_hint = _mask_secret(new_secondary)
-
-        cfg = dict(row.config_json or {})
-        if provider == WorktoolProvider.JIRA and payload.default_project_key.strip():
-            cfg["default_project_key"] = payload.default_project_key.strip().upper()
-        if provider in (WorktoolProvider.GOOGLE_CALENDAR, WorktoolProvider.OUTLOOK_CALENDAR):
-            cfg["calendar_filter_keyword"] = payload.calendar_filter_keyword.strip() or "surge"
-        row.config_json = cfg
-
-        identity_contract.record_audit_log(
-            db,
-            event_type="integrations.org_connected",
-            status="success",
-            detail=f"IT configured company {provider.value} integration ({self._target_label(row, provider)})",
-            actor_user_id=actor.id,
-            actor_email=actor.email,
-            ip_address=ctx.ip_address,
-            user_agent=ctx.user_agent,
-            metadata_json={
-                "provider": provider.value,
-                "base_url": row.base_url,
-                "organization_name": row.organization_name,
-                "auth_mode": row.auth_mode,
-            },
-        )
+            row.project_id, row.match_status = payload.project_id, MatchStatus.MATCHED.value
         db.commit()
         db.refresh(row)
-        return self._serialize(db, row)
+        return _evidence_out(row)
 
-    def disconnect_connection(
-        self,
-        db: Session,
-        actor_user_id: str,
-        provider: WorktoolProvider,
-        ctx: RequestContext,
-    ) -> OrgConnectionOut:
-        actor = self._require_actor(db, actor_user_id)
-        self._require_it(
-            db,
-            actor,
-            ctx,
-            "Only IT staff may disconnect company worktool integrations.",
-            metadata={"provider": provider.value},
-        )
+    def list_my_sources(self, db: Session, actor_user_id: str) -> list[SourceInfoOut]:
+        actor = self._get_actor_summary(db, actor_user_id)
+        flags = identity_contract.get_privacy_flags(db, actor.id)
+        out = []
+        for source, (flag, fields, purpose) in _SOURCE_INFO.items():
+            connectable = source in _SOURCE_RULES  # github / jira, named like the projects providers
+            handle = projects_contract.get_linked_handle(db, user_id=actor.id, provider=source) if connectable else None
+            out.append(SourceInfoOut(
+                source=source,
+                enabled=getattr(flags, flag),
+                fields_collected=fields,
+                purpose=purpose + _SOURCE_PURPOSE_NOTE,
+                last_import_at=_as_utc(integrations_repo.last_import_at(db, user_id=actor.id, source=source)),
+                has_demo_data=integrations_repo.has_demo_activity(db, user_id=actor.id, source=source),
+                connect_available=connectable and connect.is_available(source),
+                connected=handle is not None,
+                handle=handle,
+            ))
+        return out
 
-        row = integrations_repo.get_by_provider(db, provider.value)
-        if row is None:
-            return self._default_disconnected_out(provider)
+    # ---------- IT: events from unknown tool accounts (US17-07) ----------
 
-        row.status = ConnectionStatus.DISCONNECTED.value
-        row.secret_encrypted = ""
-        row.secret_hint = ""
-        row.secondary_secret_encrypted = ""
-        row.secondary_secret_hint = ""
-        row.last_test_status = "disconnected"
-        row.last_test_message = f"Disconnected by {actor.full_name}"
-        row.last_tested_at = _utcnow()
+    def list_unknown_account_counts(
+        self, db: Session, actor_user_id: str, since: date | None, ctx: RequestContext
+    ) -> list[DiscardedCountOut]:
+        actor = self._get_actor_summary(db, actor_user_id)
+        if not actor.is_it:
+            self._deny(db, actor, ctx, "Only IT may view unknown tool account counts.")
+        rows = integrations_repo.list_discarded(db, since=since or business_today() - timedelta(days=30))
+        return [DiscardedCountOut(day=r.day, source=r.source, count=r.count) for r in rows]
 
-        identity_contract.record_audit_log(
-            db,
-            event_type="integrations.org_disconnected",
-            status="success",
-            detail=f"IT disconnected company {provider.value} integration",
-            actor_user_id=actor.id,
-            actor_email=actor.email,
-            ip_address=ctx.ip_address,
-            user_agent=ctx.user_agent,
-            metadata_json={"provider": provider.value},
-        )
-        db.commit()
-        db.refresh(row)
-        return self._serialize(db, row)
+    # ---------- Manager-safe presence ----------
 
-    def test_connection(
-        self,
-        db: Session,
-        actor_user_id: str,
-        provider: WorktoolProvider,
-        ctx: RequestContext,
-    ) -> ConnectionTestResult:
-        actor = self._require_actor(db, actor_user_id)
-        self._require_it(
-            db,
-            actor,
-            ctx,
-            "Only IT staff may test company worktool integrations.",
-            metadata={"provider": provider.value},
-        )
+    def evidence_presence(
+        self, db: Session, actor_user_id: str, user_id: str, week_start: date, ctx: RequestContext
+    ) -> EvidencePresenceOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        days, start, end = _week_bounds(week_start)
+        denied = "Only Leadership, the sector Manager or a PM of this person's projects may view evidence presence."
+        target = identity_contract.get_user_summary(db, user_id)
+        if target is None:
+            if actor.is_leadership:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+            # An unknown id must look exactly like someone you may not see.
+            self._deny(db, actor, ctx, denied, target_user_id=user_id)
 
-        row = integrations_repo.get_by_provider(db, provider.value)
-        if row is None or not row.secret_encrypted:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"{provider.value} is not configured yet. Save credentials before testing.",
-            )
+        project_ids = {
+            m.project_id
+            for d in days
+            for m in projects_contract.list_active_memberships(db, user_id=target.id, on_date=d)
+        }
+        summaries = (projects_contract.get_project_summary(db, pid) for pid in sorted(project_ids))
+        projects = [p for p in summaries if p is not None and _manages(actor, p)]
+        if not projects and not (
+            actor.is_leadership
+            or (actor.is_sector_manager and actor.department_code == target.department_code)
+        ):
+            self._deny(db, actor, ctx, denied, target_user_id=target.id)
 
-        secret = decrypt_secret(row.secret_encrypted)
-        tested_at = _utcnow()
-        reachable = False
-        message = ""
-        discovered: list[str] = []
-
-        try:
-            with httpx.Client(timeout=8.0) as client:
-                if provider == WorktoolProvider.JIRA:
-                    basic = base64.b64encode(f"{row.account_email}:{secret}".encode("utf-8")).decode("ascii")
-                    headers = {"Authorization": f"Basic {basic}", "Accept": "application/json"}
-                    me_resp = client.get(f"{row.base_url}/rest/api/3/myself", headers=headers)
-                    if me_resp.status_code == 200:
-                        reachable = True
-                        acct_name = me_resp.json().get("displayName") or row.account_email
-                        proj_resp = client.get(
-                            f"{row.base_url}/rest/api/3/project/search?maxResults=25", headers=headers
-                        )
-                        if proj_resp.status_code == 200:
-                            values = proj_resp.json().get("values") or []
-                            discovered = [
-                                f"{p.get('key', '')}: {p.get('name', '')}".strip(": ")
-                                for p in values
-                                if p.get("key")
-                            ]
-                        message = f"Connected to Jira Cloud as {acct_name} ({len(discovered)} project(s) discovered)."
-                    else:
-                        message = f"Jira Cloud returned HTTP {me_resp.status_code}. Check site URL, email, and API token."
-
-                elif provider == WorktoolProvider.GITHUB:
-                    headers = {
-                        "Authorization": f"Bearer {secret}",
-                        "Accept": "application/vnd.github+json",
-                        "X-GitHub-Api-Version": "2022-11-28",
-                    }
-                    org_resp = client.get(
-                        f"https://api.github.com/orgs/{row.organization_name}", headers=headers
-                    )
-                    if org_resp.status_code == 200:
-                        reachable = True
-                        repos_resp = client.get(
-                            f"https://api.github.com/orgs/{row.organization_name}/repos?per_page=25",
-                            headers=headers,
-                        )
-                        if repos_resp.status_code == 200:
-                            discovered = [
-                                str(r.get("full_name"))
-                                for r in repos_resp.json()
-                                if r.get("full_name")
-                            ]
-                        message = f"Connected to GitHub org '{row.organization_name}' ({len(discovered)} repo(s) visible)."
-                    else:
-                        message = f"GitHub API returned HTTP {org_resp.status_code} for org '{row.organization_name}'."
-
-                elif provider == WorktoolProvider.GOOGLE_CALENDAR:
-                    if row.auth_mode == "api_token" or secret.startswith("ya29."):
-                        headers = {"Authorization": f"Bearer {secret}"}
-                        cal_resp = client.get(
-                            "https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=25",
-                            headers=headers,
-                        )
-                        if cal_resp.status_code == 200:
-                            reachable = True
-                            items = cal_resp.json().get("items") or []
-                            discovered = [
-                                str(c.get("summary") or c.get("id"))
-                                for c in items
-                                if c.get("id")
-                            ]
-                            message = f"Connected to Google Calendar ({len(discovered)} calendar(s) visible)."
-                        else:
-                            message = f"Google Calendar API returned HTTP {cal_resp.status_code}."
-                    else:
-                        # OAuth client credentials stored cleanly — ready for user OAuth consent in Part 2
-                        reachable = True
-                        discovered = [row.organization_name or "primary"]
-                        message = (
-                            f"Google Workspace OAuth configuration verified for {row.base_url or row.organization_name}."
-                        )
-
-                elif provider == WorktoolProvider.OUTLOOK_CALENDAR:
-                    if row.auth_mode == "api_token" or secret.startswith("eyJ"):
-                        headers = {"Authorization": f"Bearer {secret}", "Accept": "application/json"}
-                        cal_resp = client.get(
-                            "https://graph.microsoft.com/v1.0/me/calendars?$top=25",
-                            headers=headers,
-                        )
-                        if cal_resp.status_code == 200:
-                            reachable = True
-                            items = cal_resp.json().get("value") or []
-                            discovered = [
-                                str(c.get("name") or c.get("id"))
-                                for c in items
-                                if c.get("id")
-                            ]
-                            message = f"Connected to Microsoft Outlook / 365 ({len(discovered)} calendar(s) visible)."
-                        else:
-                            message = f"Microsoft Graph returned HTTP {cal_resp.status_code}. Check token and Calendars.ReadWrite permission."
-                    else:
-                        reachable = True
-                        discovered = [row.account_email or row.organization_name or "Default Outlook Calendar"]
-                        message = (
-                            f"Microsoft 365 / Entra OAuth app configuration saved for tenant '{row.organization_name or 'common'}'."
-                        )
-        except httpx.HTTPError as exc:
-            reachable = False
-            message = f"Network error reaching {provider.value}: {exc.__class__.__name__}"
-
-        new_status = ConnectionStatus.CONNECTED if reachable else ConnectionStatus.ERROR
-        row.status = new_status.value
-        row.last_tested_at = tested_at
-        row.last_test_status = "ok" if reachable else "error"
-        row.last_test_message = message[:500]
-        if discovered:
-            cfg = dict(row.config_json or {})
-            cfg["discovered_resources"] = discovered
-            row.config_json = cfg
-
-        identity_contract.record_audit_log(
-            db,
-            event_type="integrations.org_tested",
-            status="success" if reachable else "failure",
-            detail=message,
-            actor_user_id=actor.id,
-            actor_email=actor.email,
-            ip_address=ctx.ip_address,
-            user_agent=ctx.user_agent,
-            metadata_json={"provider": provider.value, "reachable": reachable},
-        )
-        db.commit()
-
-        return ConnectionTestResult(
-            provider=provider,
-            reachable=reachable,
-            status=new_status,
-            message=message,
-            discovered_resources=discovered,
-            tested_at=tested_at,
-        )
-
-    # ---------- Resource Access Provisioning Hook (called by modules/projects on IT Grant) ----------
-
-    def provision_resource_access(
-        self,
-        db: Session,
-        *,
-        provider: WorktoolProvider,
-        target_email: str,
-        resource_identifier: str,
-        access_level: str,
-        external_username: str = "",
-    ) -> ProvisioningOutcome:
-        """
-        Attempts to provision project resource access against the live company worktool
-        if IT has connected live credentials; otherwise records transparent IT-verified grant.
-        """
-        row = integrations_repo.get_by_provider(db, provider.value)
-        if row is None or row.status != ConnectionStatus.CONNECTED.value or not row.secret_encrypted:
-            return ProvisioningOutcome(
-                sync_status="manual_verified",
-                detail=f"Company {provider.value} is not live-connected; access grant recorded for manual IT fulfillment.",
-            )
-
-        secret = decrypt_secret(row.secret_encrypted)
-        try:
-            with httpx.Client(timeout=8.0) as client:
-                if provider == WorktoolProvider.GITHUB and external_username.strip():
-                    repo_path = resource_identifier.strip()
-                    if "/" not in repo_path and row.organization_name:
-                        repo_path = f"{row.organization_name}/{repo_path}"
-                    perm_map = {"read": "pull", "write": "push", "admin": "admin"}
-                    gh_perm = perm_map.get(access_level, "push")
-                    resp = client.put(
-                        f"https://api.github.com/repos/{repo_path}/collaborators/{external_username.strip()}",
-                        headers={
-                            "Authorization": f"Bearer {secret}",
-                            "Accept": "application/vnd.github+json",
-                            "X-GitHub-Api-Version": "2022-11-28",
-                        },
-                        json={"permission": gh_perm},
-                    )
-                    if resp.status_code in (201, 204):
-                        return ProvisioningOutcome(
-                            sync_status="synced_live",
-                            detail=f"Invited GitHub user '{external_username}' to {repo_path} with '{gh_perm}' access.",
-                        )
-                    return ProvisioningOutcome(
-                        sync_status="manual_verified",
-                        detail=f"GitHub API returned HTTP {resp.status_code} for {repo_path}; IT approval recorded.",
-                    )
-
-                if provider == WorktoolProvider.JIRA and row.base_url and row.account_email:
-                    basic = base64.b64encode(f"{row.account_email}:{secret}".encode("utf-8")).decode("ascii")
-                    resp = client.get(
-                        f"{row.base_url}/rest/api/3/user/search",
-                        params={"query": target_email},
-                        headers={"Authorization": f"Basic {basic}", "Accept": "application/json"},
-                    )
-                    if resp.status_code == 200 and resp.json():
-                        account_id = resp.json()[0].get("accountId", "")
-                        return ProvisioningOutcome(
-                            sync_status="synced_live",
-                            detail=f"Verified Jira user ({account_id}) for project '{resource_identifier}' ({access_level}).",
-                        )
-                    return ProvisioningOutcome(
-                        sync_status="manual_verified",
-                        detail=f"Jira Cloud lookup returned HTTP {resp.status_code}; IT approval recorded for '{resource_identifier}'.",
-                    )
-
-                if provider == WorktoolProvider.GOOGLE_CALENDAR and secret.startswith("ya29."):
-                    cal_id = resource_identifier.strip() or row.organization_name or "primary"
-                    role_map = {"read": "reader", "write": "writer", "admin": "owner"}
-                    resp = client.post(
-                        f"https://www.googleapis.com/calendar/v3/calendars/{cal_id}/acl",
-                        headers={"Authorization": f"Bearer {secret}"},
-                        json={
-                            "role": role_map.get(access_level, "reader"),
-                            "scope": {"type": "user", "value": target_email},
-                        },
-                    )
-                    if resp.status_code in (200, 201):
-                        return ProvisioningOutcome(
-                            sync_status="synced_live",
-                            detail=f"Shared Google Calendar '{cal_id}' with {target_email} ({access_level}).",
-                        )
-                    return ProvisioningOutcome(
-                        sync_status="manual_verified",
-                        detail=f"Google Calendar API returned HTTP {resp.status_code}; IT approval recorded.",
-                    )
-
-                if provider == WorktoolProvider.OUTLOOK_CALENDAR and secret.startswith("eyJ"):
-                    role_map = {"read": "read", "write": "write", "admin": "delegateWithoutPrivateEventAccess"}
-                    resp = client.post(
-                        "https://graph.microsoft.com/v1.0/me/calendar/calendarPermissions",
-                        headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json"},
-                        json={
-                            "emailAddress": {"address": target_email},
-                            "role": role_map.get(access_level, "read"),
-                        },
-                    )
-                    if resp.status_code in (200, 201):
-                        return ProvisioningOutcome(
-                            sync_status="synced_live",
-                            detail=f"Shared Outlook / 365 Calendar '{resource_identifier}' with {target_email} ({access_level}).",
-                        )
-                    return ProvisioningOutcome(
-                        sync_status="manual_verified",
-                        detail=f"Microsoft Graph returned HTTP {resp.status_code}; IT approval recorded.",
-                    )
-        except httpx.HTTPError as exc:
-            return ProvisioningOutcome(
-                sync_status="manual_verified",
-                detail=f"External API unreachable ({exc.__class__.__name__}); IT approval recorded locally.",
-            )
-
-        return ProvisioningOutcome(
-            sync_status="manual_verified",
-            detail=f"IT granted {access_level} access on connected {provider.value} ({resource_identifier}).",
+        seen = {
+            (r.project_id, business_date(r.occurred_at))
+            for r in integrations_repo.list_user_activity(db, user_id=target.id, start=start, end=end)
+            # An assignee row is someone else's move on the person's issue, not their activity.
+            if r.match_status == MatchStatus.MATCHED.value and r.role != "assignee"
+        }
+        return EvidencePresenceOut(
+            user_id=target.id,
+            week_start=week_start,
+            projects=[
+                ProjectPresenceOut(
+                    project_id=p.id,
+                    project_code=p.code,
+                    days=[DayPresenceOut(day=d, has_evidence=(p.id, d) in seen) for d in days],
+                )
+                for p in projects
+            ],
         )
 
 
 integrations_service = IntegrationsService()
+
+
+# ---------- In-app work as evidence (US35) ----------
+
+logger = logging.getLogger(__name__)
+
+# Audit event -> evidence title: the allow-list of in-app work. Titles are neutral (the audit detail holds emails).
+# Not counted: sign-ins, password and privacy changes, refusals, the person's own timesheet edits and
+# submission, and connecting their own tool account (sprint-1 finish-plan, US35).
+APP_ACTIONS = {
+    "account_request.onboarding_submitted": "Onboarding request submitted",
+    "account_request.deactivation_submitted": "Deactivation request submitted",
+    "account_request.reactivation_submitted": "Reactivation request submitted",
+    "account_request.cancelled": "Account request cancelled",
+    "account_request.rejected": "Account request rejected",
+    "user.created": "Account created",
+    "user.deactivated": "Account deactivated",
+    "user.activated": "Account reactivated",
+    "user.updated": "Account details updated",
+    "user.unlocked": "Account unlocked",
+    "user.sessions_force_revoked": "Sessions revoked",
+    "external_identity.linked": "Tool account linked",
+    "external_identity.corrected": "Tool account corrected",
+    "access_request.created": "Access requested",
+    "access_request.approved": "Access request approved",
+    "access_request.rejected": "Access request rejected",
+    "project.creation_requested": "Project requested",
+    "project.approved": "Project confirmed",
+    "project.rejected": "Project rejected",
+    "project.cancelled": "Project request cancelled",
+    "project.closed": "Project closed",
+    "project.pm_reassigned": "Project manager changed",
+    "project.member_added": "Project member added",
+    "project.member_removed": "Project member removed",
+    "project.resource_registered": "Project resource registered",
+    "project.resource_retired": "Project resource retired",
+    "timesheet.group_approved": "Timesheet approved",
+    "timesheet.approved": "Timesheet approved",
+    "timesheet.returned": "Timesheet returned",
+    "timesheet.reopened": "Timesheet reopened",
+}
+
+
+def _on_audit_recorded(e: DomainEvent) -> None:
+    """Copy an allow-listed successful action into the actor's evidence, inside the audit row's transaction."""
+    p, db = e.payload, e.db
+    actor_id = p["actor_user_id"]
+    if p["status"] != "success" or not actor_id or p["event_type"] not in APP_ACTIONS:
+        return
+    try:
+        if not identity_contract.get_privacy_flags(db, actor_id).timesheet_suggestions_enabled:
+            return  # suggestions switched off: nothing to suggest from
+        # Only a project the person manages; any other named project (or none) is Internal work.
+        project = p["metadata"].get("project_id") and projects_contract.get_project_summary(db, p["metadata"]["project_id"])
+        manages = bool(project) and project.project_manager_id == actor_id
+        # Plain add, no savepoint: begin_nested() would flush the caller's half-finished work, and
+        # app:<audit id> is a fresh uuid per audit row, so there is nothing to dedupe.
+        db.add(ActivityLog(
+            source=EvidenceSource.APP.value,
+            external_event_id=f"app:{p['audit_id']}",
+            event_type=EvidenceEventType.APP_ACTION.value,
+            occurred_at=p["occurred_at"],
+            detail=APP_ACTIONS[p["event_type"]],
+            user_id=actor_id,
+            project_id=project.id if manages else None,
+            match_status=(MatchStatus.MATCHED if manages else MatchStatus.INTERNAL).value,
+        ))
+    except Exception:
+        # Never raise: the bus would roll back the caller's still-open transaction (identity_repo.add_audit_log).
+        logger.exception("app activity evidence failed", extra={"audit_id": p["audit_id"]})
+
+
+# Module import runs once per process, so this never doubles up (never subscribe in create_app()).
+event_bus.subscribe("identity.audit_recorded", _on_audit_recorded)

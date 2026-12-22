@@ -1,7 +1,6 @@
 import React, { useState } from "react";
 
-const SURGE_LOGO_URL =
-  "https://surge.global/wp-content/uploads/2024/10/logo.svg";
+const SURGE_LOGO_URL = "/surge-logo.svg";
 
 interface SurgeLogoProps {
   variant?: "dark" | "light";
@@ -19,11 +18,11 @@ export const SurgeLogo: React.FC<SurgeLogoProps> = ({
 
   return (
     <div className={`inline-flex items-center gap-3 select-none ${className}`}>
-      {!imgFailed && !isLight ? (
+      {!imgFailed ? (
         <img
           src={SURGE_LOGO_URL}
           alt="Surge Global"
-          className="h-[22px] w-auto object-contain"
+          className={`h-[22px] w-auto object-contain ${isLight ? "brightness-0 invert" : ""}`}
           onError={() => setImgFailed(true)}
         />
       ) : (

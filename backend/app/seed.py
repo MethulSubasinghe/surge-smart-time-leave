@@ -1,7 +1,9 @@
+import logging
 from datetime import date, datetime, timezone
 
 from sqlalchemy.orm import Session
 
+from app.core.config import Settings, get_settings
 from app.core.security import hash_password
 from app.modules.identity.models import (
     AccountRequest,
@@ -18,13 +20,17 @@ from app.modules.identity.models import (
 )
 from app.modules.identity.repository import identity_repo
 from app.modules.projects.models import (
+    ExternalIdentity,
     Project,
-    ProjectMember,
+    ProjectMembership,
+    ProjectResource,
     ProjectStatus,
 )
-from app.modules.projects.repository import project_repo
+from app.modules.projects.repository import normalize_handle, normalize_ref, project_repo
 
-DEFAULT_DEMO_PASSWORD = "SurgeGlobal2026!"
+logger = logging.getLogger(__name__)
+
+DEFAULT_DEMO_PASSWORD = Settings.model_fields["demo_seed_password"].default  # local/test default
 
 SURGE_DEPARTMENTS = [
     (
@@ -96,7 +102,7 @@ def seed_surge_organization(db: Session) -> None:
             db.flush()
         dept_map[code.value] = dept
 
-    demo_pw_hash = hash_password(DEFAULT_DEMO_PASSWORD)
+    demo_pw_hash = hash_password(get_settings().demo_seed_password)
 
     def ensure_user(
         *,
@@ -228,7 +234,7 @@ def seed_surge_organization(db: Session) -> None:
         contract_start=date(2024, 1, 8),
         manager=tech_manager,
     )
-    maya_emp = ensure_user(
+    ensure_user(
         email="maya.fernando@surge.global",
         full_name="Maya Fernando",
         role=UserRole.EMPLOYEE,
@@ -239,7 +245,7 @@ def seed_surge_organization(db: Session) -> None:
         contract_end=date(2027, 3, 1),
         manager=tech_manager,
     )
-    daniel_emp = ensure_user(
+    ensure_user(
         email="daniel.okafor@surge.global",
         full_name="Daniel Okafor",
         role=UserRole.EMPLOYEE,
@@ -349,30 +355,31 @@ def seed_surge_organization(db: Session) -> None:
             )
         )
 
-    # 6. Company worktools (Jira, GitHub, Google Calendar, Outlook Calendar) intentionally start
-    # Disconnected until IT connects Surge's real credentials in Worktools & Access.
-
-    # 7. Seed sample projects (one Leadership-approved active project + one pending confirmation)
+    # 6. Seed sample projects (one Leadership-approved active project + one pending confirmation).
+    #    The rest of the demo world (Orbit, Lumen, Rover, members, resources) is in seed_demo_world.
     existing_projects = project_repo.list_projects(db)
     if not existing_projects:
-        atlas = Project(
-            code="TECH-ATLAS",
-            name="ATLAS Cloud Platform Modernization",
-            client_name="Surge Enterprise Client",
-            description="Core API modernization, zero-downtime Postgres migration, and telemetry rollout.",
-            department_code=DepartmentCode.TECHNOLOGY.value,
-            department_name="Technology",
-            status=ProjectStatus.ACTIVE.value,
-            created_by_user_id=tech_manager.id,
-            project_manager_id=alex_pm.id,
-            reviewed_by_user_id=leadership_user.id,
-            start_date=date(2026, 11, 1),
-            end_date=date(2027, 4, 30),
-            justification="Signed SOW for Q4–Q2 enterprise cloud delivery.",
-            review_note="Approved by Executive Leadership; budget and PM allocation confirmed.",
-            reviewed_at=datetime.now(timezone.utc),
+        db.add(
+            Project(
+                # Was TECH-ATLAS until Phase 6: the Jira key (NOVA) and repo (Surge-Global-PPPM/Nova) use Nova.
+                # The name stays exactly "Nova" so a meeting titled "NOVA client call" matches it.
+                code="TECH-NOVA",
+                name="Nova",
+                client_name="Nova Retail (fictional)",
+                description="Client portal: login, dashboard and account self-service.",
+                department_code=DepartmentCode.TECHNOLOGY.value,
+                department_name="Technology",
+                status=ProjectStatus.ACTIVE.value,
+                created_by_user_id=tech_manager.id,
+                project_manager_id=alex_pm.id,
+                reviewed_by_user_id=leadership_user.id,
+                start_date=date(2026, 11, 1),
+                end_date=date(2027, 4, 30),
+                justification="Signed SOW for Q4–Q2 enterprise cloud delivery.",
+                review_note="Approved by Executive Leadership; budget and PM allocation confirmed.",
+                reviewed_at=datetime.now(timezone.utc),
+            )
         )
-        db.add(atlas)
         db.add(
             Project(
                 code="DES-AURORA",
@@ -389,26 +396,121 @@ def seed_surge_organization(db: Session) -> None:
                 justification="New Q1 Design engagement requested by Aurora FinTech; Nina Kaur assigned to lead delivery.",
             )
         )
-        db.flush()
 
-        # Assign Daniel Okafor & Maya Fernando to active TECH-ATLAS project
-        db.add(
-            ProjectMember(
-                project_id=atlas.id,
-                user_id=daniel_emp.id,
-                role_on_project="Lead Backend Engineer",
-                assigned_by_user_id=tech_manager.id,
-                is_active=True,
+    db.commit()
+
+
+# ---------- Demo world (US32, sprint-1-flow-concept.md section 8.1) ----------
+
+# PLACEHOLDERS: replace with the real GitHub logins and Jira account IDs from Methul
+# (jira-setup-guide.md step 4), then reset the database. thiva2k (public GitHub login) plays Maya.
+# The replay fixtures use @github / @jira tokens, so this dict is the only place to edit.
+DEMO_TOOL_ACCOUNTS: dict[str, dict[str, str]] = {
+    "maya.fernando@surge.global": {"github": "thiva2k", "jira": "demo-jira-maya"},
+    "liam.perera@surge.global": {"jira": "demo-jira-liam"},
+    "priya.nair@surge.global": {"github": "demo-priya", "jira": "demo-jira-priya"},
+    "devon.silva@surge.global": {"github": "demo-devon", "jira": "demo-jira-devon"},
+}
+
+# (code, name, department, sector manager email, PM email, client, description, start date)
+_DEMO_PROJECTS = [
+    ("TECH-ORBIT", "Orbit", DepartmentCode.TECHNOLOGY, "tech.manager@surge.global", "alex.rivera@surge.global",
+     "Orbit Field Services (fictional)", "Field-service mobile app for technicians.", date(2026, 11, 1)),
+    ("DES-LUMEN", "Lumen", DepartmentCode.DESIGN, "design.manager@surge.global", "nina.kaur@surge.global",
+     "Lumen Studios (fictional)", "Brand refresh: identity, guidelines and templates.", date(2026, 11, 1)),
+    ("ROB-ROVER", "Rover", DepartmentCode.ROBOTICS, "robotics.manager@surge.global", "malik.fernando@surge.global",
+     "Rover Logistics (fictional)", "Warehouse robot: navigation firmware and simulation.", date(2026, 11, 1)),
+]
+
+# Daniel Okafor (Nova) and Zara Menon (Lumen) join live in the demo script (8.3), so they are not seeded.
+_DEMO_MEMBERS = {
+    "TECH-NOVA": ["maya.fernando@surge.global"],
+    "TECH-ORBIT": ["maya.fernando@surge.global"],
+    "DES-LUMEN": ["liam.perera@surge.global"],
+    "ROB-ROVER": ["devon.silva@surge.global", "priya.nair@surge.global"],
+}
+
+# shared-ui is on both Nova and Orbit on purpose: its commits are "ambiguous" (8.1).
+_DEMO_RESOURCES = {
+    "TECH-NOVA": [("jira_project", "NOVA"), ("github_repo", "Surge-Global-PPPM/Nova"),
+                  ("github_repo", "Surge-Global-PPPM/shared-ui"), ("test_environment", "nova-staging")],
+    "TECH-ORBIT": [("jira_project", "ORB"), ("github_repo", "Surge-Global-PPPM/orbit-app"),
+                   ("github_repo", "Surge-Global-PPPM/shared-ui")],
+    "DES-LUMEN": [("jira_project", "LUM")],
+    "ROB-ROVER": [("jira_project", "ROV"), ("github_repo", "Surge-Global-PPPM/rover-firmware")],
+}
+
+
+def seed_demo_world(db: Session) -> None:
+    """
+    Idempotently adds the demo projects, memberships, resources and tool accounts on top of
+    seed_surge_organization. Every row is added only if missing. A database seeded before the
+    TECH-ATLAS -> TECH-NOVA rename has no Nova: it is left alone and must be reset.
+    """
+    nova = project_repo.get_by_code(db, "TECH-NOVA")
+    if nova is None:
+        logger.warning("Demo world skipped: TECH-NOVA not found. Reset the database (docs/deployment.md section 8).")
+        return
+    user = lambda email: identity_repo.get_user_by_email(db, email)
+    leadership = user("elena.vance@surge.global")
+
+    projects = {"TECH-NOVA": nova}
+    for code, name, dept, manager_email, pm_email, client, description, start in _DEMO_PROJECTS:
+        project = project_repo.get_by_code(db, code)
+        if project is None:
+            project = Project(
+                code=code,
+                name=name,
+                client_name=client,
+                description=description,
+                department_code=dept.value,
+                department_name=dept.value.capitalize(),
+                status=ProjectStatus.ACTIVE.value,
+                created_by_user_id=user(manager_email).id,
+                project_manager_id=user(pm_email).id,
+                reviewed_by_user_id=leadership.id,
+                start_date=start,
+                end_date=date(2027, 6, 30),
+                justification="Fictional demo project (sprint-1-flow-concept.md 8.1).",
+                review_note="Approved for the Sprint 1 demo.",
+                reviewed_at=datetime.now(timezone.utc),
             )
-        )
-        db.add(
-            ProjectMember(
-                project_id=atlas.id,
-                user_id=maya_emp.id,
-                role_on_project="Backend Engineering Intern",
-                assigned_by_user_id=tech_manager.id,
-                is_active=True,
-            )
-        )
+            db.add(project)
+            db.flush()
+        projects[code] = project
+
+    for code, emails in _DEMO_MEMBERS.items():
+        project = projects[code]
+        member_ids = {m.user_id for m in project_repo.list_memberships(db, project_id=project.id)}
+        for email in emails:
+            member = user(email)
+            if member.id not in member_ids:
+                # Start on the project's start date so any replayed week is covered.
+                db.add(ProjectMembership(
+                    project_id=project.id,
+                    user_id=member.id,
+                    start_date=project.start_date,
+                    created_by_user_id=project.created_by_user_id,
+                ))
+
+    for code, resources in _DEMO_RESOURCES.items():
+        project = projects[code]
+        for kind, ref in resources:
+            if project_repo.find_resource(db, project_id=project.id, kind=kind, ref=ref) is None:
+                db.add(ProjectResource(
+                    project_id=project.id,
+                    kind=kind,
+                    ref=normalize_ref(kind, ref),
+                    created_by_user_id=project.project_manager_id,
+                ))
+
+    for email, accounts in DEMO_TOOL_ACCOUNTS.items():
+        person = user(email)
+        for provider, handle in accounts.items():
+            # One account per person per tool, and a handle belongs to one person.
+            if project_repo.get_linked_identity(db, user_id=person.id, provider=provider) is None and \
+                    project_repo.find_identity_by_handle(db, provider=provider, handle=handle) is None:
+                db.add(ExternalIdentity(user_id=person.id, provider=provider, handle=normalize_handle(provider, handle)))
+        db.flush()  # the next person's handle check must see this one
 
     db.commit()

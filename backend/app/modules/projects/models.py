@@ -2,7 +2,7 @@ import uuid
 from datetime import date, datetime, timezone
 from enum import Enum
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, String, Text
+from sqlalchemy import Date, DateTime, ForeignKey, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -21,20 +21,48 @@ class ProjectStatus(str, Enum):
     ACTIVE = "active"
     REJECTED = "rejected"
     CANCELLED = "cancelled"
+    CLOSED = "closed"  # was active; memberships ended on the closing day (US21)
 
 
-class ResourceAccessLevel(str, Enum):
-    READ = "read"
-    WRITE = "write"
-    ADMIN = "admin"
+class MembershipStatus(str, Enum):
+    ACTIVE = "active"
+    ENDED = "ended"
 
 
-class ResourceAccessStatus(str, Enum):
+class ResourceKind(str, Enum):
+    JIRA_PROJECT = "jira_project"
+    GITHUB_REPO = "github_repo"
+    SLACK_CHANNEL = "slack_channel"
+    WORKSPACE = "workspace"
+    TEST_ENVIRONMENT = "test_environment"
+    DESIGN_FILE = "design_file"
+
+
+class ResourceStatus(str, Enum):
+    ACTIVE = "active"
+    RETIRED = "retired"
+
+
+class AccessRequestType(str, Enum):
+    GRANT = "grant"
+    REVOKE = "revoke"
+
+
+class AccessRequestStatus(str, Enum):
     PENDING = "pending"
-    GRANTED = "granted"
+    APPROVED = "approved"
     REJECTED = "rejected"
-    REVOKED = "revoked"
     CANCELLED = "cancelled"
+
+
+class ExternalProvider(str, Enum):
+    GITHUB = "github"
+    JIRA = "jira"
+
+
+class ExternalIdentityStatus(str, Enum):
+    LINKED = "linked"
+    REVOKED = "revoked"
 
 
 class Project(Base):
@@ -88,12 +116,15 @@ class Project(Base):
     )
 
 
-class ProjectMember(Base):
+class ProjectMembership(Base):
     """
-    Sector Manager assignment of an active sector employee to an active project.
+    Dated assignment of a sector employee to a project (US21).
+
+    end_date is the last day of membership (inclusive). Rows are never deleted;
+    removal sets end_date and status='ended'.
     """
 
-    __tablename__ = "projects_members"
+    __tablename__ = "projects_memberships"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
     project_id: Mapped[str] = mapped_column(
@@ -102,57 +133,105 @@ class ProjectMember(Base):
     user_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("identity_users.id"), index=True, nullable=False
     )
-    role_on_project: Mapped[str] = mapped_column(String(120), default="Contributor", nullable=False)
-    assigned_by_user_id: Mapped[str] = mapped_column(
+    start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    end_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(16), default=MembershipStatus.ACTIVE.value, index=True, nullable=False
+    )
+    created_by_user_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("identity_users.id"), nullable=False
     )
-    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True, nullable=False)
-    assigned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
-    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    removed_by_user_id: Mapped[str | None] = mapped_column(
-        String(36), ForeignKey("identity_users.id"), nullable=True
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
     )
 
 
-class ProjectResourceAccessRequest(Base):
+class ProjectResource(Base):
     """
-    PM -> IT project resource access workflow (connected to company Jira, GitHub, or Calendar).
-    A Project Manager requests resource access for an employee assigned to their project;
-    IT reviews and grants/rejects/revokes access.
+    Work resource (Jira project, GitHub repo, ...) registered to a project by its PM (US29).
+
+    ref is stored normalised (see repository.normalize_ref).
     """
 
-    __tablename__ = "projects_resource_access_requests"
+    __tablename__ = "projects_resources"
+    __table_args__ = (UniqueConstraint("project_id", "kind", "ref", name="uq_project_resource"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
     project_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("projects_projects.id"), index=True, nullable=False
     )
+    kind: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    ref: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), default=ResourceStatus.ACTIVE.value, index=True, nullable=False
+    )
+    created_by_user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("identity_users.id"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+
+class AccessRequest(Base):
+    """
+    PM request for IT to grant (or revoke) a member's access to one project resource (US30).
+
+    expires_at is the last day of access, defaulting to the member's contract end date.
+    """
+
+    __tablename__ = "projects_access_requests"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    type: Mapped[str] = mapped_column(String(16), default=AccessRequestType.GRANT.value, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), default=AccessRequestStatus.PENDING.value, index=True, nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects_projects.id"), index=True, nullable=False
+    )
+    resource_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects_resources.id"), index=True, nullable=False
+    )
     target_user_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("identity_users.id"), index=True, nullable=False
     )
-    requested_by_pm_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("identity_users.id"), index=True, nullable=False
+    requested_by_user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("identity_users.id"), nullable=False
     )
-    reviewed_by_it_id: Mapped[str | None] = mapped_column(
+    reviewed_by_user_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("identity_users.id"), nullable=True
     )
-
-    provider: Mapped[str] = mapped_column(String(32), index=True, nullable=False)  # jira | github | google_calendar
-    resource_identifier: Mapped[str] = mapped_column(String(200), nullable=False)
-    access_level: Mapped[str] = mapped_column(
-        String(20), default=ResourceAccessLevel.WRITE.value, nullable=False
-    )
-    external_username: Mapped[str] = mapped_column(String(120), default="", nullable=False)
-    justification: Mapped[str] = mapped_column(String(500), nullable=False)
-
-    status: Mapped[str] = mapped_column(
-        String(24), default=ResourceAccessStatus.PENDING.value, index=True, nullable=False
-    )
-    worktool_sync_status: Mapped[str] = mapped_column(String(32), default="not_synced", nullable=False)
-    worktool_sync_detail: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    reason: Mapped[str] = mapped_column(String(500), default="", nullable=False)
     review_note: Mapped[str] = mapped_column(String(500), default="", nullable=False)
-
+    expires_at: Mapped[date | None] = mapped_column(Date, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, index=True, nullable=False
     )
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ExternalIdentity(Base):
+    """
+    A person's tool account (GitHub login, Jira account ID), one per person per tool (US30).
+
+    Recorded by IT on the first approved GitHub or Jira access request; handle is
+    stored normalised (see repository.normalize_handle).
+    """
+
+    __tablename__ = "projects_external_identities"
+    __table_args__ = (UniqueConstraint("provider", "handle", name="uq_external_identity_handle"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("identity_users.id"), index=True, nullable=False
+    )
+    provider: Mapped[str] = mapped_column(String(16), nullable=False)
+    handle: Mapped[str] = mapped_column(String(255), nullable=False)
+    email: Mapped[str | None] = mapped_column(String(255), index=True, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(16), default=ExternalIdentityStatus.LINKED.value, index=True, nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )

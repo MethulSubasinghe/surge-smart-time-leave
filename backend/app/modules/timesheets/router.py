@@ -1,0 +1,105 @@
+from datetime import date
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Query, status
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.modules.identity.models import User
+from app.modules.identity.router import get_current_user, get_request_context
+from app.modules.identity.service import RequestContext
+from app.modules.timesheets.schemas import (
+    ApprovalDecisionOut,
+    ApprovalOut,
+    LineUpdateRequest,
+    ManualLineRequest,
+    ReturnRequest,
+    SubmitRequest,
+    TimesheetOut,
+)
+from app.modules.timesheets.service import timesheet_service
+
+router = APIRouter(tags=["Timesheets"])
+
+
+@router.get("/api/timesheets/me", response_model=TimesheetOut)
+def get_my_timesheet(
+    week_start: date = Query(...),
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return timesheet_service.get_my_week(db, actor.id, week_start)
+
+
+@router.patch("/api/timesheets/lines/{line_id}", response_model=TimesheetOut)
+def update_line(
+    line_id: str,
+    payload: LineUpdateRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return timesheet_service.update_line(db, actor.id, line_id, payload, ctx)
+
+
+@router.post("/api/timesheets/{timesheet_id}/lines", response_model=TimesheetOut, status_code=status.HTTP_201_CREATED)
+def add_manual_line(
+    timesheet_id: str,
+    payload: ManualLineRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return timesheet_service.add_manual_line(db, actor.id, timesheet_id, payload, ctx)
+
+
+@router.post("/api/timesheets/{timesheet_id}/submit", response_model=TimesheetOut)
+def submit_timesheet(
+    timesheet_id: str,
+    payload: SubmitRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return timesheet_service.submit(db, actor.id, timesheet_id, payload, ctx)
+
+
+@router.get("/api/timesheets/approvals", response_model=list[ApprovalOut])
+def list_my_approvals(
+    status_filter: Literal["pending", "approved"] = Query("pending", alias="status"),
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return timesheet_service.list_approvals(db, actor.id, status_filter)
+
+
+@router.post("/api/timesheets/approvals/{approval_id}/approve", response_model=ApprovalDecisionOut)
+def approve_step(
+    approval_id: str,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return timesheet_service.approve(db, actor.id, approval_id, ctx)
+
+
+@router.post("/api/timesheets/approvals/{approval_id}/return", response_model=ApprovalDecisionOut)
+def return_timesheet(
+    approval_id: str,
+    payload: ReturnRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return timesheet_service.return_sheet(db, actor.id, approval_id, payload, ctx)
+
+
+@router.post("/api/timesheets/{timesheet_id}/reopen", response_model=ApprovalDecisionOut)
+def reopen_timesheet(
+    timesheet_id: str,
+    payload: ReturnRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return timesheet_service.reopen(db, actor.id, timesheet_id, payload, ctx)

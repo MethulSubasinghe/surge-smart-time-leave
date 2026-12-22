@@ -1,20 +1,27 @@
 import React, { useEffect, useState } from "react";
+import { AccessRequestsPage } from "./features/access/AccessRequestsPage";
+import { ApprovalsPage } from "./features/approvals/ApprovalsPage";
 import { AuthProvider, useAuth } from "./features/auth/AuthContext";
 import { LoginPage } from "./features/auth/LoginPage";
-import { WorktoolsPage } from "./features/integrations/WorktoolsPage";
 import { OverviewPage } from "./features/overview/OverviewPage";
 import { ProjectsPage } from "./features/projects/ProjectsPage";
+import { MyTimesheetPage } from "./features/timesheets/MyTimesheetPage";
 import { AuditLogPage } from "./features/security/AuditLogPage";
 import { AccountSecurityPage } from "./features/users/AccountSecurityPage";
 import { UserManagementPage } from "./features/users/UserManagementPage";
 import { Layout, type NavTab } from "./shared/components/Layout";
+
+// Back from "Connect GitHub / Jira": read once at load, because the account page clears the address bar.
+let connectReturnPending = /[?&](connected|connect_error)=/.test(window.location.search);
 
 const AuthenticatedShell: React.FC = () => {
   const { user, loading } = useAuth();
   const [activeTab, setActiveTab] = useState<NavTab>("overview");
 
   useEffect(() => {
-    setActiveTab("overview");
+    if (!user?.id) return;
+    setActiveTab(connectReturnPending ? "account" : "overview");
+    connectReturnPending = false;
   }, [user?.id]);
 
   if (loading) {
@@ -37,7 +44,9 @@ const AuthenticatedShell: React.FC = () => {
       {activeTab === "overview" && <OverviewPage onNavigate={setActiveTab} />}
       {activeTab === "users" && <UserManagementPage />}
       {activeTab === "projects" && <ProjectsPage />}
-      {activeTab === "worktools" && <WorktoolsPage />}
+      {activeTab === "timesheet" && <MyTimesheetPage />}
+      {activeTab === "approvals" && <ApprovalsPage />}
+      {activeTab === "access_requests" && <AccessRequestsPage />}
       {activeTab === "audit_logs" && <AuditLogPage />}
       {activeTab === "account" && <AccountSecurityPage />}
     </Layout>

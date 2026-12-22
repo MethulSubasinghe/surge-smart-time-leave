@@ -1,56 +1,106 @@
-from datetime import datetime
-from typing import Any
+from datetime import date, datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field, model_validator
 
-from app.modules.integrations.models import ConnectionStatus, WorktoolProvider
-
-
-class OrgConnectionUpsertRequest(BaseModel):
-    display_name: str | None = Field(default=None, max_length=120)
-    base_url: str = Field(default="", max_length=255)
-    organization_name: str = Field(default="", max_length=160)
-    account_email: str = Field(default="", max_length=255)
-    auth_mode: str = Field(default="api_token", pattern="^(api_token|oauth2|service_account)$")
-    api_token: str | None = Field(default=None, max_length=2000)
-    secondary_secret: str | None = Field(default=None, max_length=2000)
-    default_project_key: str = Field(default="", max_length=40)
-    calendar_filter_keyword: str = Field(default="surge", max_length=80)
+from app.modules.integrations.models import EvidenceEventType, EvidenceSource, MatchStatus
 
 
-class OrgConnectionOut(BaseModel):
-    provider: WorktoolProvider
-    display_name: str
-    status: ConnectionStatus
-    base_url: str
-    organization_name: str
-    account_email: str
-    auth_mode: str
-    has_secret: bool
-    secret_hint: str
-    has_secondary_secret: bool
-    secondary_secret_hint: str
-    config_json: dict[str, Any] = Field(default_factory=dict)
-    connected_by_user_id: str | None = None
-    connected_by_name: str | None = None
-    last_tested_at: datetime | None = None
-    last_test_status: str
-    last_test_message: str
-    updated_at: datetime | None = None
+class EvidenceOut(BaseModel):
+    """Employee's own evidence: includes the private detail."""
+
+    id: str
+    external_event_id: str
+    source: EvidenceSource
+    event_type: EvidenceEventType
+    external_actor: str
+    resource_ref: str
+    occurred_at: datetime
+    ends_at: datetime | None
+    response: str | None
+    status_from: str | None
+    status_to: str | None
+    role: str | None  # Jira only: actor | assignee | both
+    detail: str
+    project_id: str | None
+    match_status: MatchStatus
+
+    @computed_field
+    @property
+    def is_demo(self) -> bool:
+        # The replay gives commit / Jira ids and fixture UIDs a "demo-" segment ("repo:demo-<hex>").
+        # Matching ":demo-" keeps a real repo such as "acme/demo-app" from being labelled demo.
+        # shortcut: replayed PR / review rows (int ids) are not labelled; add a source marker if the demo shows them.
+        return ":demo-" in self.external_event_id
 
 
-class OrgConnectionPublicStatusOut(BaseModel):
-    provider: WorktoolProvider
-    display_name: str
-    status: ConnectionStatus
-    target_label: str
-    discovered_resources: list[str] = Field(default_factory=list)
+class EvidenceAssignRequest(BaseModel):
+    project_id: str | None = Field(default=None, min_length=1, max_length=36)
+    dismiss: bool = False
+    internal: bool = False
+
+    @model_validator(mode="after")
+    def _exactly_one(self):
+        if [self.project_id is not None, self.dismiss, self.internal].count(True) != 1:
+            raise ValueError("Send exactly one of project_id, dismiss=true or internal=true.")
+        return self
 
 
-class ConnectionTestResult(BaseModel):
-    provider: WorktoolProvider
-    reachable: bool
-    status: ConnectionStatus
-    message: str
-    discovered_resources: list[str] = Field(default_factory=list)
-    tested_at: datetime
+class CalendarImportOut(BaseModel):
+    """Per-event outcome counts of one .ics import (employee's own; no titles)."""
+
+    imported: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    skipped_cancelled: int = 0
+    skipped_all_day: int = 0
+    skipped_declined: int = 0
+    skipped_not_invited: int = 0
+    skipped_no_end: int = 0
+    skipped_invalid: int = 0
+
+
+# Manager-safe schemas: deliberately no detail, actor, resource or count fields.
+
+
+class DayPresenceOut(BaseModel):
+    day: date
+    has_evidence: bool
+
+
+class ProjectPresenceOut(BaseModel):
+    project_id: str
+    project_code: str
+    days: list[DayPresenceOut]
+
+
+class EvidencePresenceOut(BaseModel):
+    user_id: str
+    week_start: date
+    projects: list[ProjectPresenceOut]
+
+
+class DiscardedCountOut(BaseModel):
+    """Events from tool accounts nobody recorded, per day and source (IT only; nothing else is kept)."""
+
+    day: date
+    source: EvidenceSource
+    count: int
+
+
+class SourceInfoOut(BaseModel):
+    """The employee's own view of one evidence source (US15-01)."""
+
+    source: EvidenceSource
+    enabled: bool
+    fields_collected: list[str]
+    purpose: str
+    last_import_at: datetime | None
+    has_demo_data: bool
+    # "Connect GitHub / Jira" (always false / None for the calendar, which is imported, not connected)
+    connect_available: bool = False  # the server has OAuth credentials for this tool
+    connected: bool = False
+    handle: str | None = None  # the person's own linked login / account ID
+
+
+class ConnectStartOut(BaseModel):
+    authorize_url: str

@@ -1,7 +1,27 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { RefreshCw, Search, ShieldAlert } from "lucide-react";
 import { ApiError, apiRequest } from "../../shared/api/client";
-import type { AuditLogEntry } from "../../shared/types";
+import type { AuditLogEntry, User } from "../../shared/types";
+
+// Exact names the backend writes; the filter is an exact match, so free text must be a full name.
+// shortcut: hand-copied from the backend audit writers; drift only hides a suggestion, update when event names change
+const EVENT_TYPES = [
+  "auth.login_success", "auth.login_failed", "auth.login_blocked_locked", "auth.account_locked",
+  "auth.demo_login", "auth.logout", "auth.logout_all", "auth.password_changed", "auth.password_change_failed",
+  "auth.session_revoked", "auth.token_refreshed", "auth.token_reuse_detected",
+  "user.created", "user.updated", "user.activated", "user.deactivated", "user.unlocked",
+  "user.password_reset", "user.sessions_force_revoked",
+  "account_request.onboarding_submitted", "account_request.deactivation_submitted",
+  "account_request.reactivation_submitted", "account_request.cancelled", "account_request.rejected",
+  "privacy.updated", "rbac.denied",
+  "project.creation_requested", "project.approved", "project.rejected", "project.cancelled",
+  "project.pm_reassigned", "project.member_added", "project.member_removed",
+  "project.resource_registered", "project.resource_retired", "project.closed",
+  "access_request.created", "access_request.approved", "access_request.rejected",
+  "external_identity.linked", "external_identity.corrected", "external_identity.self_connected", "external_identity.self_connect_refused",
+  "timesheet.line_added", "timesheet.line_edited", "timesheet.submitted", "timesheet.group_approved",
+  "timesheet.approved", "timesheet.returned", "timesheet.reopened",
+];
 
 export const AuditLogPage: React.FC = () => {
   const [logs, setLogs] = useState<AuditLogEntry[]>([]);
@@ -10,29 +30,47 @@ export const AuditLogPage: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState("");
   const [eventFilter, setEventFilter] = useState("");
   const [actorSearch, setActorSearch] = useState("");
+  const [targetUserId, setTargetUserId] = useState("");
+  const [recordId, setRecordId] = useState("");
+  const [since, setSince] = useState("");
+  const [until, setUntil] = useState("");
+  const [people, setPeople] = useState<User[]>([]);
 
-  const loadLogs = useCallback(async () => {
+  useEffect(() => {
+    apiRequest<User[]>("/api/users").then(setPeople).catch(() => setPeople([]));
+  }, []);
+
+  // isLive drops a response that lands after a filter changed.
+  const loadLogs = useCallback(async (isLive: () => boolean = () => true) => {
     setLoading(true);
     setError(null);
     try {
       const params = new URLSearchParams();
       if (statusFilter) params.set("status", statusFilter);
-      if (eventFilter) params.set("event_type", eventFilter);
+      if (eventFilter.trim()) params.set("event_type", eventFilter.trim());
+      if (targetUserId) params.set("target_user_id", targetUserId);
+      if (recordId.trim()) params.set("record_id", recordId.trim());
+      if (since) params.set("since", since);
+      if (until) params.set("until", until);
       if (actorSearch.trim()) params.set("actor_email", actorSearch.trim());
       params.set("limit", "120");
       const data = await apiRequest<AuditLogEntry[]>(
         `/api/security/audit-logs?${params.toString()}`
       );
-      setLogs(data);
+      if (isLive()) setLogs(data);
     } catch (err) {
-      setError(err instanceof ApiError ? err.detail : "Unable to load security audit logs.");
+      if (isLive()) setError(err instanceof ApiError ? err.detail : "Unable to load security audit logs.");
     } finally {
-      setLoading(false);
+      if (isLive()) setLoading(false);
     }
-  }, [statusFilter, eventFilter, actorSearch]);
+  }, [statusFilter, eventFilter, actorSearch, targetUserId, recordId, since, until]);
 
   useEffect(() => {
-    void loadLogs();
+    let live = true;
+    void loadLogs(() => live);
+    return () => {
+      live = false;
+    };
   }, [loadLogs]);
 
   return (
@@ -78,41 +116,29 @@ export const AuditLogPage: React.FC = () => {
             type="text"
             value={actorSearch}
             onChange={(e) => setActorSearch(e.target.value)}
+            aria-label="Actor email"
             placeholder="Filter by actor email..."
             className="w-full pl-10 pr-4 py-2 rounded-xl border border-neutral-200 bg-[#FAFAFB] text-sm focus:outline-none focus:bg-white focus:border-[#171717]"
           />
         </div>
 
-        <select
+        <input
+          type="text"
+          list="audit-event-types"
+          aria-label="Event type"
           value={eventFilter}
           onChange={(e) => setEventFilter(e.target.value)}
+          placeholder="All event types"
           className="px-3.5 py-2 rounded-xl border border-neutral-200 bg-[#FAFAFB] text-sm focus:outline-none focus:border-[#171717]"
-        >
-          <option value="">All Event Types</option>
-          <option value="auth.login_success">auth.login_success</option>
-          <option value="auth.demo_login">auth.demo_login</option>
-          <option value="auth.login_failed">auth.login_failed</option>
-          <option value="auth.account_locked">auth.account_locked</option>
-          <option value="auth.token_reuse_detected">auth.token_reuse_detected</option>
-          <option value="rbac.denied">rbac.denied</option>
-          <option value="user.created">user.created</option>
-          <option value="user.deactivated">user.deactivated</option>
-          <option value="user.password_reset">user.password_reset</option>
-          <option value="account_request.onboarding_submitted">account_request.onboarding_submitted</option>
-          <option value="account_request.deactivation_submitted">account_request.deactivation_submitted</option>
-          <option value="account_request.rejected">account_request.rejected</option>
-          <option value="integrations.org_connected">integrations.org_connected</option>
-          <option value="integrations.org_tested">integrations.org_tested</option>
-          <option value="integrations.org_disconnected">integrations.org_disconnected</option>
-          <option value="project.member_assigned">project.member_assigned</option>
-          <option value="project.member_removed">project.member_removed</option>
-          <option value="project.resource_access_requested">project.resource_access_requested</option>
-          <option value="project.resource_access_granted">project.resource_access_granted</option>
-          <option value="project.resource_access_rejected">project.resource_access_rejected</option>
-          <option value="project.resource_access_revoked">project.resource_access_revoked</option>
-        </select>
+        />
+        <datalist id="audit-event-types">
+          {EVENT_TYPES.map((t) => (
+            <option key={t} value={t} />
+          ))}
+        </datalist>
 
         <select
+          aria-label="Outcome"
           value={statusFilter}
           onChange={(e) => setStatusFilter(e.target.value)}
           className="px-3.5 py-2 rounded-xl border border-neutral-200 bg-[#FAFAFB] text-sm focus:outline-none focus:border-[#171717]"
@@ -122,6 +148,54 @@ export const AuditLogPage: React.FC = () => {
           <option value="failure">Failure</option>
           <option value="denied">Denied</option>
         </select>
+      </div>
+
+      <div className="bg-white rounded-2xl border border-neutral-200/90 p-4 grid grid-cols-1 sm:grid-cols-4 gap-3">
+        <label className="block text-xs font-semibold text-neutral-600">
+          Employee
+          <select
+            value={targetUserId}
+            onChange={(e) => setTargetUserId(e.target.value)}
+            className="mt-1 w-full px-3.5 py-2 rounded-xl border border-neutral-200 bg-[#FAFAFB] text-sm font-normal focus:outline-none focus:border-[#171717]"
+          >
+            <option value="">Anyone</option>
+            {people.map((u) => (
+              <option key={u.id} value={u.id}>
+                {u.full_name} ({u.email})
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="block text-xs font-semibold text-neutral-600">
+          Record id
+          <input
+            type="text"
+            maxLength={36}
+            value={recordId}
+            onChange={(e) => setRecordId(e.target.value)}
+            placeholder="Project, timesheet or request id"
+            className="mt-1 w-full px-3.5 py-2 rounded-xl border border-neutral-200 bg-[#FAFAFB] text-sm font-normal focus:outline-none focus:border-[#171717]"
+          />
+        </label>
+        <label className="block text-xs font-semibold text-neutral-600">
+          From
+          <input
+            type="date"
+            value={since}
+            onChange={(e) => setSince(e.target.value)}
+            className="mt-1 w-full px-3.5 py-2 rounded-xl border border-neutral-200 bg-[#FAFAFB] text-sm font-normal focus:outline-none focus:border-[#171717]"
+          />
+        </label>
+        <label className="block text-xs font-semibold text-neutral-600">
+          To (inclusive)
+          <input
+            type="date"
+            value={until}
+            min={since || undefined}
+            onChange={(e) => setUntil(e.target.value)}
+            className="mt-1 w-full px-3.5 py-2 rounded-xl border border-neutral-200 bg-[#FAFAFB] text-sm font-normal focus:outline-none focus:border-[#171717]"
+          />
+        </label>
       </div>
 
       {/* Audit Table */}

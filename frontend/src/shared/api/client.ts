@@ -1,16 +1,18 @@
 import type { TokenResponse } from "../types";
 
 const ACCESS_TOKEN_KEY = "surge_access_token";
-const REFRESH_TOKEN_KEY = "surge_refresh_fallback";
+// The refresh token lives only in the httpOnly cookie the backend sets on /api/auth.
 
 export class ApiError extends Error {
   status: number;
   detail: string;
+  body: unknown; // raw `detail` from the server, e.g. the submit 422's per-day flags
 
-  constructor(status: number, detail: string) {
+  constructor(status: number, detail: string, body?: unknown) {
     super(detail);
     this.status = status;
     this.detail = detail;
+    this.body = body;
   }
 }
 
@@ -18,16 +20,12 @@ export function getStoredAccessToken(): string | null {
   return sessionStorage.getItem(ACCESS_TOKEN_KEY);
 }
 
-export function setSessionTokens(accessToken: string, refreshToken?: string): void {
+export function setSessionTokens(accessToken: string): void {
   sessionStorage.setItem(ACCESS_TOKEN_KEY, accessToken);
-  if (refreshToken) {
-    sessionStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
-  }
 }
 
 export function clearSessionTokens(): void {
   sessionStorage.removeItem(ACCESS_TOKEN_KEY);
-  sessionStorage.removeItem(REFRESH_TOKEN_KEY);
 }
 
 let inFlightRefresh: Promise<string | null> | null = null;
@@ -44,19 +42,13 @@ async function silentRefresh(): Promise<string | null> {
 
   inFlightRefresh = (async () => {
     try {
-      const fallback = sessionStorage.getItem(REFRESH_TOKEN_KEY);
-      const res = await fetch("/api/auth/refresh", {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(fallback ? { refresh_token: fallback } : {}),
-      });
+      const res = await fetch("/api/auth/refresh", { method: "POST", credentials: "include" });
       if (!res.ok) {
         clearSessionTokens();
         return null;
       }
       const data = (await res.json()) as TokenResponse;
-      setSessionTokens(data.access_token, data.refresh_token);
+      setSessionTokens(data.access_token);
       return data.access_token;
     } catch {
       clearSessionTokens();
@@ -75,7 +67,8 @@ export async function apiRequest<T>(
   { skipAuthRetry = false }: { skipAuthRetry?: boolean } = {}
 ): Promise<T> {
   const headers = new Headers(options.headers || {});
-  if (!headers.has("Content-Type") && options.body) {
+  // FormData needs the browser to set the multipart boundary itself.
+  if (!headers.has("Content-Type") && options.body && !(options.body instanceof FormData)) {
     headers.set("Content-Type", "application/json");
   }
 
@@ -106,7 +99,7 @@ export async function apiRequest<T>(
       if (retry.status === 401 && unauthorizedHandler) {
         unauthorizedHandler();
       }
-      throw new ApiError(retry.status, retryErr);
+      throw retryErr;
     }
     if (unauthorizedHandler) {
       unauthorizedHandler();
@@ -114,8 +107,7 @@ export async function apiRequest<T>(
   }
 
   if (!response.ok) {
-    const detail = await parseError(response);
-    throw new ApiError(response.status, detail);
+    throw await parseError(response);
   }
 
   if (response.status === 204) {
@@ -125,17 +117,26 @@ export async function apiRequest<T>(
   return (await response.json()) as T;
 }
 
-async function parseError(response: Response): Promise<string> {
+async function parseError(response: Response): Promise<ApiError> {
+  const fallback = `Request failed (${response.status})`;
+  let detail: unknown;
   try {
-    const body = await response.json();
-    if (typeof body?.detail === "string") {
-      return body.detail;
-    }
-    if (Array.isArray(body?.detail) && body.detail[0]?.msg) {
-      return String(body.detail[0].msg);
-    }
-    return `Request failed (${response.status})`;
+    detail = (await response.json())?.detail;
   } catch {
-    return `Request failed (${response.status})`;
+    return new ApiError(response.status, fallback);
   }
+  if (typeof detail === "string") {
+    return new ApiError(response.status, detail, detail);
+  }
+  if (Array.isArray(detail) && detail[0]?.msg) {
+    // FastAPI 422: one message per problem field; model-level checks have loc ["body"].
+    const messages = detail.map((d: { loc?: unknown[]; msg: unknown }) => {
+      const field = d.loc?.[d.loc.length - 1];
+      const msg = String(d.msg).replace(/^Value error, /, "");
+      return field && field !== "body" ? `${String(field).replace(/_/g, " ")}: ${msg}` : msg;
+    });
+    return new ApiError(response.status, messages.join(" "), detail);
+  }
+  const message = (detail as { message?: unknown } | null)?.message;
+  return new ApiError(response.status, typeof message === "string" ? message : fallback, detail);
 }

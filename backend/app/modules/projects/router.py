@@ -1,3 +1,5 @@
+from datetime import date
+
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
@@ -5,26 +7,28 @@ from app.core.database import get_db
 from app.modules.identity.models import User
 from app.modules.identity.router import get_current_user, get_request_context
 from app.modules.identity.service import RequestContext
+from app.modules.projects.models import AccessRequestStatus
 from app.modules.projects.schemas import (
+    AccessRequestCreateRequest,
+    AccessRequestOut,
+    AccessRequestReviewRequest,
+    ExternalIdentityOut,
+    ExternalIdentityUpdateRequest,
+    MemberAddRequest,
+    MembershipOut,
     ProjectAssignPMRequest,
+    ProjectBriefOut,
+    ProjectCloseRequest,
     ProjectCreateRequest,
     ProjectManagerOptionOut,
-    ProjectMemberCreateRequest,
-    ProjectMemberOut,
     ProjectOut,
     ProjectReviewRequest,
-    ResourceAccessRequestCreate,
-    ResourceAccessRequestOut,
-    ResourceAccessReviewRequest,
-    ResourceAccessRevokeRequest,
-    SectorEmployeeOptionOut,
+    ResourceOut,
+    ResourceRegisterRequest,
 )
 from app.modules.projects.service import project_service
 
-router = APIRouter(tags=["Projects, Staffing & Resource Access"])
-
-
-# ---------- Static sub-routes MUST precede /api/projects/{project_id} ----------
+router = APIRouter(tags=["Projects & Leadership Governance"])
 
 
 @router.get("/api/projects/sector-pms", response_model=list[ProjectManagerOptionOut])
@@ -36,81 +40,15 @@ def list_sector_pms(
     return project_service.list_sector_pms(db, actor.id, ctx)
 
 
-@router.get("/api/projects/sector-employees", response_model=list[SectorEmployeeOptionOut])
-def list_sector_employees(
+# Declared before /api/projects/{project_id} so "mine" is not read as an id.
+@router.get("/api/projects/mine", response_model=list[ProjectBriefOut])
+def list_my_projects(
+    on_date: date | None = Query(default=None),
     actor: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     ctx: RequestContext = Depends(get_request_context),
 ):
-    return project_service.list_sector_employees(db, actor.id, ctx)
-
-
-@router.get("/api/projects/my-assignments", response_model=list[ProjectOut])
-def list_my_assigned_projects(
-    actor: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    return project_service.list_my_assigned_projects(db, actor.id)
-
-
-@router.get("/api/projects/resource-requests", response_model=list[ResourceAccessRequestOut])
-def list_resource_access_requests(
-    project_id: str | None = Query(default=None),
-    status_filter: str | None = Query(default=None, alias="status"),
-    provider: str | None = Query(default=None),
-    actor: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-    ctx: RequestContext = Depends(get_request_context),
-):
-    return project_service.list_resource_access_requests(
-        db,
-        actor.id,
-        ctx,
-        project_id=project_id,
-        status_filter=status_filter,
-        provider=provider,
-    )
-
-
-@router.delete(
-    "/api/projects/resource-requests/{request_id}", response_model=ResourceAccessRequestOut
-)
-def cancel_resource_access_request(
-    request_id: str,
-    actor: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-    ctx: RequestContext = Depends(get_request_context),
-):
-    return project_service.cancel_resource_access_request(db, actor.id, request_id, ctx)
-
-
-@router.post(
-    "/api/projects/resource-requests/{request_id}/review", response_model=ResourceAccessRequestOut
-)
-def review_resource_access_request(
-    request_id: str,
-    payload: ResourceAccessReviewRequest,
-    actor: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-    ctx: RequestContext = Depends(get_request_context),
-):
-    return project_service.review_resource_access_request(db, actor.id, request_id, payload, ctx)
-
-
-@router.post(
-    "/api/projects/resource-requests/{request_id}/revoke", response_model=ResourceAccessRequestOut
-)
-def revoke_resource_access(
-    request_id: str,
-    payload: ResourceAccessRevokeRequest,
-    actor: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-    ctx: RequestContext = Depends(get_request_context),
-):
-    return project_service.revoke_resource_access(db, actor.id, request_id, payload, ctx)
-
-
-# ---------- Core Project Governance Routes ----------
+    return project_service.list_my_projects(db, actor.id, ctx, on_date=on_date)
 
 
 @router.get("/api/projects", response_model=list[ProjectOut])
@@ -184,55 +122,165 @@ def cancel_project_request(
     return project_service.cancel_project_request(db, actor.id, project_id, ctx)
 
 
-# ---------- Project Staffing & Resource Access per Project ----------
+# ---------- Project Members (Sector Manager) ----------
 
 
-@router.get("/api/projects/{project_id}/members", response_model=list[ProjectMemberOut])
+@router.get("/api/projects/{project_id}/members", response_model=list[MembershipOut])
 def list_project_members(
     project_id: str,
     actor: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     ctx: RequestContext = Depends(get_request_context),
 ):
-    return project_service.list_project_members(db, actor.id, project_id, ctx)
+    return project_service.list_members(db, actor.id, project_id, ctx)
 
 
 @router.post(
     "/api/projects/{project_id}/members",
-    response_model=ProjectMemberOut,
+    response_model=MembershipOut,
     status_code=status.HTTP_201_CREATED,
 )
-def assign_employee_to_project(
+def add_project_member(
     project_id: str,
-    payload: ProjectMemberCreateRequest,
+    payload: MemberAddRequest,
     actor: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     ctx: RequestContext = Depends(get_request_context),
 ):
-    return project_service.assign_employee_to_project(db, actor.id, project_id, payload, ctx)
+    return project_service.add_member(db, actor.id, project_id, payload, ctx)
 
 
-@router.delete("/api/projects/{project_id}/members/{member_id}")
-def remove_employee_from_project(
+@router.delete("/api/projects/{project_id}/members/{membership_id}", response_model=MembershipOut)
+def remove_project_member(
     project_id: str,
-    member_id: str,
+    membership_id: str,
     actor: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     ctx: RequestContext = Depends(get_request_context),
 ):
-    return project_service.remove_employee_from_project(db, actor.id, project_id, member_id, ctx)
+    return project_service.remove_member(db, actor.id, project_id, membership_id, ctx)
+
+
+# ---------- Project Resources (Project Manager) ----------
+
+
+@router.get("/api/projects/{project_id}/resources", response_model=list[ResourceOut])
+def list_project_resources(
+    project_id: str,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.list_resources(db, actor.id, project_id, ctx)
 
 
 @router.post(
-    "/api/projects/{project_id}/resource-requests",
-    response_model=ResourceAccessRequestOut,
+    "/api/projects/{project_id}/resources",
+    response_model=ResourceOut,
     status_code=status.HTTP_201_CREATED,
 )
-def request_project_resource_access(
+def register_project_resource(
     project_id: str,
-    payload: ResourceAccessRequestCreate,
+    payload: ResourceRegisterRequest,
     actor: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     ctx: RequestContext = Depends(get_request_context),
 ):
-    return project_service.request_resource_access(db, actor.id, project_id, payload, ctx)
+    return project_service.register_resource(db, actor.id, project_id, payload, ctx)
+
+
+@router.post(
+    "/api/projects/{project_id}/resources/{resource_id}/retire", response_model=ResourceOut
+)
+def retire_project_resource(
+    project_id: str,
+    resource_id: str,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.retire_resource(db, actor.id, project_id, resource_id, ctx)
+
+
+# ---------- Access Requests (PM requests, IT reviews) ----------
+
+
+@router.get("/api/projects/{project_id}/access-requests", response_model=list[AccessRequestOut])
+def list_project_access_requests(
+    project_id: str,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.list_project_access_requests(db, actor.id, project_id, ctx)
+
+
+@router.post(
+    "/api/projects/{project_id}/access-requests",
+    response_model=AccessRequestOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_access_request(
+    project_id: str,
+    payload: AccessRequestCreateRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.create_access_request(db, actor.id, project_id, payload, ctx)
+
+
+@router.get("/api/access-requests", response_model=list[AccessRequestOut])
+def list_access_queue(
+    status_filter: AccessRequestStatus | None = Query(default=None, alias="status"),
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.list_access_queue(db, actor.id, ctx, status_filter=status_filter)
+
+
+@router.post("/api/access-requests/{request_id}/review", response_model=AccessRequestOut)
+def review_access_request(
+    request_id: str,
+    payload: AccessRequestReviewRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.review_access_request(db, actor.id, request_id, payload, ctx)
+
+
+@router.post("/api/projects/{project_id}/close", response_model=ProjectOut)
+def close_project(
+    project_id: str,
+    payload: ProjectCloseRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.close_project(db, actor.id, project_id, payload, ctx)
+
+
+# ---------- Tool accounts (IT views and corrects) ----------
+
+
+@router.get("/api/external-identities", response_model=list[ExternalIdentityOut])
+def list_external_identities(
+    user_id: str = Query(..., min_length=1, max_length=36),
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.list_external_identities(db, actor.id, user_id, ctx)
+
+
+@router.patch("/api/external-identities/{identity_id}", response_model=ExternalIdentityOut)
+def update_external_identity(
+    identity_id: str,
+    payload: ExternalIdentityUpdateRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.update_external_identity(db, actor.id, identity_id, payload, ctx)

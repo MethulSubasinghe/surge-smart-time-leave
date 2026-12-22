@@ -1,0 +1,177 @@
+from datetime import datetime, timezone
+
+from fastapi import HTTPException, status
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.events import DomainEvent, event_bus
+from app.modules.identity.contracts import identity_contract
+from app.modules.notifications.models import Notification
+from app.modules.notifications.repository import notification_repo
+from app.modules.notifications.schemas import NotificationOut
+from app.modules.projects.contracts import projects_contract
+
+
+_MESSAGE_MAX = Notification.__table__.c.message.type.length
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class NotificationService:
+    """Own notifications for the bell; created only by the event subscribers below."""
+
+    def list_mine(self, db: Session, actor_user_id: str) -> list[NotificationOut]:
+        rows = notification_repo.list_for_user(db, user_id=actor_user_id)
+        return [NotificationOut.model_validate(n) for n in rows]
+
+    def mark_read(self, db: Session, actor_user_id: str, notification_id: str) -> NotificationOut:
+        row = notification_repo.get(db, notification_id)
+        if row is None or row.recipient_user_id != actor_user_id:
+            # Someone else's notification looks exactly like a missing one.
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Notification not found.")
+        if row.read_at is None:
+            row.read_at = _utcnow()
+            db.commit()
+        return NotificationOut.model_validate(row)
+
+    def notify(
+        self,
+        db: Session,
+        *,
+        event: str,
+        recipient_user_ids: list[str],
+        ref_type: str,
+        ref_id: str,
+        message: str,
+        link: str,
+    ) -> None:
+        message = message[:_MESSAGE_MAX]  # a long return reason must not break the insert
+        for user_id in dict.fromkeys(recipient_user_ids):
+            if notification_repo.exists(db, event=event, recipient_user_id=user_id, ref_id=ref_id):
+                continue  # replayed event
+            notification_repo.add(db, Notification(
+                recipient_user_id=user_id, event=event, ref_type=ref_type, ref_id=ref_id, message=message, link=link,
+            ))
+        try:
+            db.commit()
+        except IntegrityError:  # a concurrent replay inserted the same row first
+            db.rollback()
+
+
+notification_service = NotificationService()
+
+
+# ---------- Event subscribers (registered once at import, never in create_app) ----------
+
+
+def _project_code(db: Session, project_id: str) -> str:
+    project = projects_contract.get_project_summary(db, project_id)
+    return project.code if project else "a project"
+
+
+def _on_project_creation_requested(e: DomainEvent) -> None:
+    leaders = identity_contract.list_department_employees(e.db, "leadership")
+    notification_service.notify(
+        e.db, event=e.name, recipient_user_ids=[u.id for u in leaders],
+        ref_type="project", ref_id=e.payload["project_id"],
+        message=f"Project {e.payload['code']} is awaiting your confirmation.", link="projects",
+    )
+
+
+def _on_project_reviewed(e: DomainEvent) -> None:
+    """projects.project_approved / rejected: tell the sector manager who asked for it."""
+    message = (
+        f"Leadership confirmed project {e.payload['code']}; it is now active."
+        if e.name == "projects.project_approved"
+        else f"Leadership rejected project {e.payload['code']}: {e.payload['review_note']}"
+    )
+    notification_service.notify(
+        e.db, event=e.name, recipient_user_ids=[e.payload["created_by_user_id"]],
+        ref_type="project", ref_id=e.payload["project_id"], message=message, link="projects",
+    )
+
+
+def _resource(e: DomainEvent) -> str:
+    return f"{e.payload['resource_kind']} '{e.payload['resource_ref']}'"
+
+
+def _on_access_requested(e: DomainEvent) -> None:
+    it_staff = identity_contract.list_department_employees(e.db, "it")
+    notification_service.notify(
+        e.db, event=e.name, recipient_user_ids=[u.id for u in it_staff],
+        ref_type="access_request", ref_id=e.payload["access_request_id"],
+        message=f"New access request for {_resource(e)} on {_project_code(e.db, e.payload['project_id'])}.",
+        link="access_requests",
+    )
+
+
+def _on_access_decided(e: DomainEvent) -> None:
+    code = _project_code(e.db, e.payload["project_id"])
+    message = (
+        f"IT approved your access request for {_resource(e)} on {code}."
+        if e.name == "projects.access_granted"
+        else f"IT rejected your access request for {_resource(e)} on {code}: {e.payload['review_note']}"
+    )
+    notification_service.notify(
+        e.db, event=e.name, recipient_user_ids=[e.payload["requested_by_user_id"]],
+        ref_type="access_request", ref_id=e.payload["access_request_id"], message=message, link="projects",
+    )
+
+
+def _on_account_connect_needed(e: DomainEvent) -> None:
+    tool = {"github": "GitHub", "jira": "Jira"}[e.payload["provider"]]
+    notification_service.notify(
+        e.db, event=e.name, recipient_user_ids=[e.payload["target_user_id"]],
+        ref_type="access_request", ref_id=e.payload["access_request_id"],
+        message=f"IT approved your access to {_resource(e)} on {_project_code(e.db, e.payload['project_id'])}. "
+        f"Connect your {tool} account on your account page so your {tool} work is recognised.",
+        link="account",
+    )
+
+
+def _on_timesheet_awaiting(e: DomainEvent) -> None:
+    """timesheets.submitted / pm_approved: payload approvals maps each approver to their approval row."""
+    employee = identity_contract.get_user_summary(e.db, e.payload["user_id"])
+    name = employee.full_name if employee else "An employee"
+    for approver_id, approval_id in e.payload["approvals"].items():
+        notification_service.notify(
+            e.db, event=e.name, recipient_user_ids=[approver_id],
+            ref_type="timesheet_approval", ref_id=approval_id,
+            message=f"{name}'s timesheet for the week of {e.payload['week_start']} is waiting for your approval.",
+            link="approvals",
+        )
+
+
+def _on_timesheet_decided(e: DomainEvent) -> None:
+    """timesheets.approved / returned / reopened: tell the employee."""
+    week = e.payload["week_start"]
+    message = {
+        "timesheets.approved": f"Your timesheet for the week of {week} was approved.",
+        "timesheets.returned": f"Your timesheet for the week of {week} was returned: {e.payload.get('reason')}",
+        "timesheets.reopened": f"Your approved timesheet for the week of {week} was reopened: {e.payload.get('reason')}",
+    }[e.name]
+    notification_service.notify(
+        e.db, event=e.name, recipient_user_ids=[e.payload["user_id"]],
+        ref_type="timesheet_approval", ref_id=e.payload["approval_id"], message=message, link="timesheet",
+    )
+
+
+_SUBSCRIBERS = {
+    "projects.creation_requested": _on_project_creation_requested,
+    "projects.project_approved": _on_project_reviewed,
+    "projects.project_rejected": _on_project_reviewed,
+    "projects.access_requested": _on_access_requested,
+    "projects.access_granted": _on_access_decided,
+    "projects.access_rejected": _on_access_decided,
+    "projects.account_connect_needed": _on_account_connect_needed,
+    "timesheets.submitted": _on_timesheet_awaiting,
+    "timesheets.pm_approved": _on_timesheet_awaiting,
+    "timesheets.approved": _on_timesheet_decided,
+    "timesheets.returned": _on_timesheet_decided,
+    "timesheets.reopened": _on_timesheet_decided,
+}
+# Module import runs once per process, so these never double up (never subscribe in create_app()).
+for _name, _handler in _SUBSCRIBERS.items():
+    event_bus.subscribe(_name, _handler)

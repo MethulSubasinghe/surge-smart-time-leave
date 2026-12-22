@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
 
 from app.modules.identity.models import (
     AccountRequestStatus,
@@ -11,6 +11,17 @@ from app.modules.identity.models import (
     EmploymentType,
     UserRole,
 )
+
+FIXED_TERM_TYPES = {EmploymentType.INTERN.value, EmploymentType.CONSULTANT.value}
+
+
+def contract_dates_error(employment_type: str | None, start: date | None, end: date | None) -> str | None:
+    """US02-06: an end date never precedes the start; interns and consultants are fixed-term and need both."""
+    if start and end and end < start:
+        return "Contract end date cannot be before the start date."
+    if employment_type in FIXED_TERM_TYPES and not (start and end):
+        return "Interns and consultants are fixed-term: give both a contract start and end date."
+    return None
 
 
 class PrivacySettingsOut(BaseModel):
@@ -38,7 +49,6 @@ class UserCapabilities(BaseModel):
     can_submit_account_requests: bool
     can_review_account_requests: bool
     can_run_security_ops: bool
-    can_manage_integrations: bool
     can_view_audit_logs: bool
     can_view_full_directory: bool
     can_export_payroll: bool
@@ -46,6 +56,7 @@ class UserCapabilities(BaseModel):
     can_create_projects: bool
     can_approve_projects: bool
     can_view_projects: bool
+    can_review_access_requests: bool
 
 
 class UserOut(BaseModel):
@@ -83,17 +94,8 @@ class DemoLoginRequest(BaseModel):
     email: EmailStr
 
 
-class RefreshRequest(BaseModel):
-    refresh_token: str | None = None
-
-
-class LogoutRequest(BaseModel):
-    refresh_token: str | None = None
-
-
 class TokenResponse(BaseModel):
     access_token: str
-    refresh_token: str
     token_type: str = "bearer"
     expires_in: int
     user: UserOut
@@ -195,6 +197,13 @@ class OnboardingRequestCreate(BaseModel):
     contract_start_date: date | None = None
     contract_end_date: date | None = None
     reason: str = Field(..., min_length=3, max_length=255)
+
+    @model_validator(mode="after")
+    def _contract_dates(self):
+        error = contract_dates_error(self.employment_type.value, self.contract_start_date, self.contract_end_date)
+        if error:
+            raise ValueError(error)
+        return self
 
 
 class LifecycleRequestCreate(BaseModel):

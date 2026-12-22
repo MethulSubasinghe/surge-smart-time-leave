@@ -6,11 +6,19 @@ module instead of touching projects repositories/tables directly.
 """
 
 from dataclasses import dataclass
+from datetime import date
 
 from sqlalchemy.orm import Session
 
-from app.modules.projects.models import ProjectStatus
+from app.modules.identity.service import RequestContext
+from app.modules.projects.models import (
+    ExternalIdentityStatus,
+    Project,
+    ProjectMembership,
+    ProjectStatus,
+)
 from app.modules.projects.repository import project_repo
+from app.modules.projects.service import project_service
 
 
 @dataclass(frozen=True)
@@ -23,18 +31,94 @@ class ProjectSummaryDTO:
     project_manager_id: str
 
 
+@dataclass(frozen=True)
+class MembershipDTO:
+    id: str
+    project_id: str
+    user_id: str
+    start_date: date
+    end_date: date | None
+    status: str
+
+
+def _summary(project: Project) -> ProjectSummaryDTO:
+    return ProjectSummaryDTO(
+        id=project.id,
+        code=project.code,
+        name=project.name,
+        department_code=project.department_code,
+        status=project.status,
+        project_manager_id=project.project_manager_id,
+    )
+
+
+def _membership(m: ProjectMembership) -> MembershipDTO:
+    return MembershipDTO(
+        id=m.id,
+        project_id=m.project_id,
+        user_id=m.user_id,
+        start_date=m.start_date,
+        end_date=m.end_date,
+        status=m.status,
+    )
+
+
 class ProjectsContract:
     def get_project_summary(self, db: Session, project_id: str) -> ProjectSummaryDTO | None:
         project = project_repo.get_by_id(db, project_id)
         if project is None:
             return None
-        return ProjectSummaryDTO(
-            id=project.id,
-            code=project.code,
-            name=project.name,
-            department_code=project.department_code,
-            status=project.status,
-            project_manager_id=project.project_manager_id,
+        return _summary(project)
+
+    def list_active_memberships(
+        self, db: Session, *, user_id: str, on_date: date
+    ) -> list[MembershipDTO]:
+        """Memberships covering on_date (end_date inclusive)."""
+        rows = project_repo.list_memberships_on(db, user_id=user_id, on_date=on_date)
+        return [_membership(m) for m in rows]
+
+    def is_member(self, db: Session, *, user_id: str, project_id: str, on_date: date) -> bool:
+        return bool(
+            project_repo.list_memberships_on(
+                db, user_id=user_id, on_date=on_date, project_id=project_id
+            )
+        )
+
+    def find_projects_for_resource(
+        self, db: Session, *, kind: str, ref: str
+    ) -> list[ProjectSummaryDTO]:
+        """Projects that have an active resource matching (kind, ref); ref is normalised."""
+        result: list[ProjectSummaryDTO] = []
+        for resource in project_repo.list_active_resources_by_ref(db, kind=kind, ref=ref):
+            project = project_repo.get_by_id(db, resource.project_id)
+            if project is not None:
+                result.append(_summary(project))
+        return result
+
+    def find_user_by_external_handle(
+        self, db: Session, *, provider: str, handle: str | None = None, email: str | None = None
+    ) -> str | None:
+        """User id for a linked tool account: by handle first, then by email (None if no match)."""
+        if handle:
+            identity = project_repo.find_identity_by_handle(db, provider=provider, handle=handle)
+            if identity is not None and identity.status == ExternalIdentityStatus.LINKED.value:
+                return identity.user_id
+        if email:
+            identity = project_repo.get_linked_identity_by_email(db, provider=provider, email=email)
+            if identity is not None:
+                return identity.user_id
+        return None
+
+    def get_linked_handle(self, db: Session, *, user_id: str, provider: str) -> str | None:
+        identity = project_repo.get_linked_identity(db, user_id=user_id, provider=provider)
+        return identity.handle if identity else None
+
+    def link_self_connected_identity(
+        self, db: Session, *, user_id: str, provider: str, handle: str, email: str | None, ctx: RequestContext
+    ) -> str | None:
+        """Link a tool account the person proved they own (OAuth). None if linked, else "taken" / "mismatch"."""
+        return project_service.link_self_connected(
+            db, user_id=user_id, provider=provider, handle=handle, email=email, ctx=ctx
         )
 
     def list_active_projects(
@@ -43,34 +127,7 @@ class ProjectsContract:
         rows = project_repo.list_projects(
             db, department_code=department_code, status=ProjectStatus.ACTIVE.value
         )
-        return [
-            ProjectSummaryDTO(
-                id=p.id,
-                code=p.code,
-                name=p.name,
-                department_code=p.department_code,
-                status=p.status,
-                project_manager_id=p.project_manager_id,
-            )
-            for p in rows
-        ]
-
-    def list_user_active_projects(self, db: Session, user_id: str) -> list[ProjectSummaryDTO]:
-        """Returns active projects where user is an assigned member or the assigned Project Manager."""
-        member_proj_ids = set(project_repo.list_user_active_project_ids(db, user_id))
-        active_projects = project_repo.list_projects(db, status=ProjectStatus.ACTIVE.value)
-        return [
-            ProjectSummaryDTO(
-                id=p.id,
-                code=p.code,
-                name=p.name,
-                department_code=p.department_code,
-                status=p.status,
-                project_manager_id=p.project_manager_id,
-            )
-            for p in active_projects
-            if p.id in member_proj_ids or p.project_manager_id == user_id
-        ]
+        return [_summary(p) for p in rows]
 
 
 projects_contract = ProjectsContract()

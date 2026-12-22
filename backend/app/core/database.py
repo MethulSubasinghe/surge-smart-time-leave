@@ -16,6 +16,9 @@ class Base(DeclarativeBase):
 # Uses native PostgreSQL JSONB on hosted Postgres and JSON on SQLite for automated tests
 JSONDocument = JSON().with_variant(JSONB(), "postgresql")
 
+# Hosts reached without SSL: this machine and the Docker Compose database service
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "db"}
+
 
 def normalize_database_url(raw_url: str) -> tuple[str, dict]:
     """
@@ -40,8 +43,17 @@ def normalize_database_url(raw_url: str) -> tuple[str, dict]:
     # Neon connection strings occasionally include channel_binding which pg8000 ignores/rejects
     query_pairs.pop("channel_binding", None)
 
-    if sslmode and sslmode.lower() in {"require", "verify-ca", "verify-full"}:
+    # An explicit sslmode (require, verify-*) keeps full certificate checking. Only a remote URL with
+    # no sslmode (Heroku's DATABASE_URL, which needs SSL but can't carry a CA bundle) is encrypted
+    # without checking the certificate.
+    mode = (sslmode or ("disable" if parsed.hostname in _LOCAL_HOSTS else "unverified")).lower()
+    if mode in {"require", "verify-ca", "verify-full"}:
         connect_args["ssl_context"] = ssl.create_default_context()
+    elif mode in {"unverified", "prefer", "allow"}:
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        connect_args["ssl_context"] = context
 
     cleaned_url = urlunsplit(
         (parsed.scheme, parsed.netloc, parsed.path, urlencode(query_pairs), parsed.fragment)

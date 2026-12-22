@@ -1,36 +1,56 @@
-from datetime import datetime, timezone
+import re
+from datetime import date, datetime, timezone
 
 from fastapi import HTTPException, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.dates import business_today
 from app.core.events import DomainEvent, event_bus
 from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
-from app.modules.integrations.contracts import integrations_contract
-from app.modules.integrations.models import WorktoolProvider
 from app.modules.projects.models import (
+    AccessRequest,
+    AccessRequestStatus,
+    AccessRequestType,
+    ExternalIdentity,
+    ExternalIdentityStatus,
+    ExternalProvider,
+    MembershipStatus,
     Project,
-    ProjectMember,
-    ProjectResourceAccessRequest,
+    ProjectMembership,
+    ProjectResource,
     ProjectStatus,
-    ResourceAccessLevel,
-    ResourceAccessStatus,
+    ResourceKind,
+    ResourceStatus,
 )
-from app.modules.projects.repository import project_repo
+from app.modules.projects.repository import normalize_handle, normalize_ref, project_repo
 from app.modules.projects.schemas import (
+    AccessRequestCreateRequest,
+    AccessRequestOut,
+    AccessRequestReviewRequest,
+    ExternalIdentityOut,
+    ExternalIdentityUpdateRequest,
+    MemberAddRequest,
+    MembershipOut,
     ProjectAssignPMRequest,
+    ProjectBriefOut,
+    ProjectCloseRequest,
     ProjectCreateRequest,
     ProjectManagerOptionOut,
-    ProjectMemberCreateRequest,
-    ProjectMemberOut,
     ProjectOut,
     ProjectReviewRequest,
-    ResourceAccessRequestCreate,
-    ResourceAccessRequestOut,
-    ResourceAccessReviewRequest,
-    ResourceAccessRevokeRequest,
-    SectorEmployeeOptionOut,
+    ResourceOut,
+    ResourceRegisterRequest,
 )
+
+_GITHUB_REPO_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*/[a-z0-9_.-]+$")
+
+# Resource kinds whose access needs a tool account; other kinds are access-only.
+_PROVIDER_FOR_KIND = {
+    ResourceKind.GITHUB_REPO.value: ExternalProvider.GITHUB.value,
+    ResourceKind.JIRA_PROJECT.value: ExternalProvider.JIRA.value,
+}
 
 
 def _utcnow() -> datetime:
@@ -94,10 +114,6 @@ class ProjectService:
             else None
         )
         now = _utcnow()
-        active_members = project_repo.list_members(db, project.id, active_only=True)
-        pending_reqs = project_repo.list_resource_requests(
-            db, project_id=project.id, status=ResourceAccessStatus.PENDING.value
-        )
         return ProjectOut(
             id=project.id,
             code=project.code,
@@ -122,8 +138,6 @@ class ProjectService:
             reviewed_at=_as_utc(project.reviewed_at),
             created_at=_as_utc(project.created_at) or now,
             updated_at=_as_utc(project.updated_at) or now,
-            member_count=len(active_members),
-            pending_access_request_count=len(pending_reqs),
         )
 
     def _validate_sector_pm(
@@ -185,6 +199,21 @@ class ProjectService:
         ]
 
     # ---------- Project Listing & Detail ----------
+
+    def list_my_projects(
+        self, db: Session, actor_user_id: str, ctx: RequestContext, *, on_date: date | None = None
+    ) -> list[ProjectBriefOut]:
+        """Projects the actor is a member of on on_date (default today); any signed-in user."""
+        actor = self._get_actor_summary(db, actor_user_id)
+        day = on_date or business_today()
+        project_ids = {
+            m.project_id for m in project_repo.list_memberships_on(db, user_id=actor.id, on_date=day)
+        }
+        projects = [p for p in (project_repo.get_by_id(db, pid) for pid in project_ids) if p]
+        return [
+            ProjectBriefOut(id=p.id, code=p.code, name=p.name)
+            for p in sorted(projects, key=lambda p: p.code)
+        ]
 
     def list_projects(
         self,
@@ -348,6 +377,7 @@ class ProjectService:
                     "department_code": project.department_code,
                     "project_manager_id": pm.id,
                 },
+                db=db,
             )
         )
         return self._serialize(db, project)
@@ -414,6 +444,18 @@ class ProjectService:
             )
             db.commit()
             db.refresh(project)
+            event_bus.publish(
+                DomainEvent(
+                    name="projects.project_rejected",
+                    payload={
+                        "project_id": project.id,
+                        "code": project.code,
+                        "created_by_user_id": project.created_by_user_id,
+                        "review_note": note,
+                    },
+                    db=db,
+                )
+            )
             return self._serialize(db, project)
 
         # Decision == "approve": verify assigned PM is still an active PM in that sector
@@ -461,7 +503,9 @@ class ProjectService:
                     "code": project.code,
                     "department_code": project.department_code,
                     "project_manager_id": project.project_manager_id,
+                    "created_by_user_id": project.created_by_user_id,
                 },
+                db=db,
             )
         )
         return self._serialize(db, project)
@@ -529,6 +573,14 @@ class ProjectService:
         )
         db.commit()
         db.refresh(project)
+
+        event_bus.publish(
+            DomainEvent(
+                name="projects.pm_reassigned",
+                payload={"project_id": project.id, "old_pm_id": previous_pm_id, "new_pm_id": new_pm.id},
+                db=db,
+            )
+        )
         return self._serialize(db, project)
 
     # ---------- Cancel Pending Project Request (Sector Manager Only) ----------
@@ -586,646 +638,879 @@ class ProjectService:
         db.refresh(project)
         return self._serialize(db, project)
 
-    # ---------- Manager: Assign Employees to a Project ----------
+    # ---------- Close an Active Project (Sector Manager) ----------
 
-    def _serialize_member(self, db: Session, member: ProjectMember) -> ProjectMemberOut:
-        u = identity_contract.get_user_summary(db, member.user_id)
-        assigner = identity_contract.get_user_summary(db, member.assigned_by_user_id)
-        return ProjectMemberOut(
-            id=member.id,
-            project_id=member.project_id,
-            user_id=member.user_id,
-            user_name=u.full_name if u else "Unknown User",
-            user_email=u.email if u else "",
-            user_role=u.role if u else "employee",
-            employment_type=u.employment_type if u else "full_time",
-            weekly_capacity_hours=u.weekly_capacity_hours if u else 40.0,
-            role_on_project=member.role_on_project,
-            assigned_by_user_id=member.assigned_by_user_id,
-            assigned_by_name=assigner.full_name if assigner else "Sector Manager",
-            is_active=member.is_active,
-            assigned_at=_as_utc(member.assigned_at) or _utcnow(),
-        )
-
-    def list_sector_employees(
-        self, db: Session, actor_user_id: str, ctx: RequestContext
-    ) -> list[SectorEmployeeOptionOut]:
-        actor = self._get_actor_summary(db, actor_user_id)
-        if not actor.is_sector_manager:
-            self._deny(
-                db,
-                actor,
-                ctx,
-                "Only client-sector Managers may retrieve assignable employees in their sector.",
-            )
-        staff = identity_contract.list_department_employees(db, actor.department_code)
-        # Exclude the Sector Manager themselves from assignable project staff
-        return [
-            SectorEmployeeOptionOut(
-                id=s.id,
-                email=s.email,
-                full_name=s.full_name,
-                role=s.role,
-                department_code=s.department_code,
-                department_name=s.department_name,
-                employment_type=s.employment_type,
-                weekly_capacity_hours=s.weekly_capacity_hours,
-            )
-            for s in staff
-            if s.role in ("employee", "project_manager")
-        ]
-
-    def list_my_assigned_projects(self, db: Session, actor_user_id: str) -> list[ProjectOut]:
-        """Returns active projects where the current user is an assigned member or assigned PM."""
-        actor = self._get_actor_summary(db, actor_user_id)
-        member_proj_ids = set(project_repo.list_user_active_project_ids(db, actor.id))
-        active_projects = project_repo.list_projects(db, status=ProjectStatus.ACTIVE.value)
-        visible = [
-            p for p in active_projects if p.id in member_proj_ids or p.project_manager_id == actor.id
-        ]
-        return [self._serialize(db, p) for p in visible]
-
-    def list_project_members(
-        self, db: Session, actor_user_id: str, project_id: str, ctx: RequestContext
-    ) -> list[ProjectMemberOut]:
-        actor = self._get_actor_summary(db, actor_user_id)
-        project = project_repo.get_by_id(db, project_id)
-        if project is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
-
-        can_view = (
-            actor.is_leadership
-            or actor.is_it
-            or (actor.is_sector_manager and project.department_code == actor.department_code)
-            or (actor.is_project_manager and project.project_manager_id == actor.id)
-            or (project_repo.get_active_member(db, project.id, actor.id) is not None)
-        )
-        if not can_view:
-            self._deny(
-                db,
-                actor,
-                ctx,
-                "You do not have permission to view assigned members of this project.",
-                metadata={"project_id": project_id},
-            )
-        members = project_repo.list_members(db, project.id, active_only=True)
-        return [self._serialize_member(db, m) for m in members]
-
-    def assign_employee_to_project(
+    def close_project(
         self,
         db: Session,
         actor_user_id: str,
         project_id: str,
-        payload: ProjectMemberCreateRequest,
+        payload: ProjectCloseRequest,
         ctx: RequestContext,
-    ) -> ProjectMemberOut:
+    ) -> ProjectOut:
         actor = self._get_actor_summary(db, actor_user_id)
-        if not actor.is_sector_manager:
-            self._deny(
-                db,
-                actor,
-                ctx,
-                "Only client-sector Managers may assign employees to a project.",
-                metadata={"project_id": project_id, "target_user_id": payload.user_id},
+        project = self._load_project(db, project_id)
+        self._require_sector_manager_of(db, actor, project, ctx)  # US21: the sector manager closes, not Leadership
+        if project.status != ProjectStatus.ACTIVE.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Only an active project can be closed; this one is '{project.status}'.",
             )
+        reason = payload.reason.strip()
+        if len(reason) < 3:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="A reason (min 3 characters) is required.")
 
+        today, now = business_today(), _utcnow()
+        project.status = ProjectStatus.CLOSED.value
+        # Memberships end today (end_date is inclusive), so time can still be logged for today but not after.
+        ended = [m for m in project_repo.list_memberships(db, project_id=project.id) if m.status == MembershipStatus.ACTIVE.value]
+        for m in ended:
+            m.end_date, m.status = today, MembershipStatus.ENDED.value
+            identity_contract.record_audit_log(
+                db,
+                event_type="project.member_removed",
+                status="success",
+                detail=f"Ended membership on project {project.code} as of {today} (project closed)",
+                actor_user_id=actor.id,
+                actor_email=actor.email,
+                target_user_id=m.user_id,
+                ip_address=ctx.ip_address,
+                user_agent=ctx.user_agent,
+                metadata_json={
+                    "project_id": project.id,
+                    "project_code": project.code,
+                    "membership_id": m.id,
+                    "end_date": today.isoformat(),
+                },
+            )
+        cancelled = project_repo.list_access_requests(db, project_id=project.id, status=AccessRequestStatus.PENDING.value)
+        for r in cancelled:
+            r.status, r.reviewed_by_user_id, r.reviewed_at = AccessRequestStatus.CANCELLED.value, actor.id, now
+            r.review_note = "Project closed"
+        identity_contract.record_audit_log(
+            db,
+            event_type="project.closed",
+            status="success",
+            detail=f"Closed project {project.code} ({project.name}): {reason}",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={
+                "project_id": project.id,
+                "project_code": project.code,
+                "reason": reason,
+                "ended_membership_ids": [m.id for m in ended],
+                "cancelled_access_request_ids": [r.id for r in cancelled],
+            },
+        )
+        db.commit()
+        db.refresh(project)
+        return self._serialize(db, project)
+
+    # ---------- Members & Resources (US21, US29) ----------
+
+    def _load_project(self, db: Session, project_id: str) -> Project:
         project = project_repo.get_by_id(db, project_id)
         if project is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
-        if project.department_code != actor.department_code:
-            self._deny(
-                db,
-                actor,
-                ctx,
-                f"Managers can only assign employees to projects in their own sector ({actor.department_name}).",
-                metadata={"project_id": project_id, "project_sector": project.department_code},
-            )
+        return project
+
+    def _require_active(self, project: Project, action: str) -> None:
         if project.status != ProjectStatus.ACTIVE.value:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Employees can only be assigned to active (Leadership-confirmed) projects.",
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Cannot {action} on a '{project.status}' project; it must be active.",
             )
 
-        target = identity_contract.get_user_summary(db, payload.user_id)
-        if target is None or not target.is_active:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Active employee not found."
+    def _require_view(
+        self, db: Session, actor: UserSummaryDTO, project: Project, ctx: RequestContext
+    ) -> None:
+        if (
+            actor.is_leadership
+            or (actor.is_sector_manager and project.department_code == actor.department_code)
+            or project.project_manager_id == actor.id
+            or project_repo.list_memberships_on(
+                db, user_id=actor.id, on_date=business_today(), project_id=project.id
             )
-        if target.department_code != actor.department_code:
+        ):
+            return
+        self._deny(
+            db,
+            actor,
+            ctx,
+            "Only Leadership, the sector Manager, the project's PM and its members may view this project's team and resources.",
+            metadata={"project_id": project.id},
+        )
+
+    def _serialize_membership(self, db: Session, m: ProjectMembership) -> MembershipOut:
+        user = identity_contract.get_user_summary(db, m.user_id)
+        return MembershipOut(
+            id=m.id,
+            project_id=m.project_id,
+            user_id=m.user_id,
+            user_name=user.full_name if user else "Unknown User",
+            user_email=user.email if user else "",
+            start_date=m.start_date,
+            end_date=m.end_date,
+            status=MembershipStatus(m.status),
+            created_by_user_id=m.created_by_user_id,
+            created_at=_as_utc(m.created_at) or _utcnow(),
+        )
+
+    def _serialize_resource(self, r: ProjectResource) -> ResourceOut:
+        return ResourceOut(
+            id=r.id,
+            project_id=r.project_id,
+            kind=ResourceKind(r.kind),
+            ref=r.ref,
+            status=ResourceStatus(r.status),
+            created_by_user_id=r.created_by_user_id,
+            created_at=_as_utc(r.created_at) or _utcnow(),
+        )
+
+    def _require_sector_manager_of(
+        self, db: Session, actor: UserSummaryDTO, project: Project, ctx: RequestContext
+    ) -> None:
+        if not actor.is_sector_manager or actor.department_code != project.department_code:
             self._deny(
                 db,
                 actor,
                 ctx,
-                f"Managers can only assign employees from their own sector ({actor.department_name}).",
-                target_user_id=target.id,
-                metadata={"target_sector": target.department_code},
+                "Only the Sector Manager of this project's sector may change its members or close it.",
+                metadata={"project_id": project.id, "project_sector": project.department_code},
             )
-        if target.role not in ("employee", "project_manager"):
+
+    def _require_project_pm(
+        self, db: Session, actor: UserSummaryDTO, project: Project, ctx: RequestContext
+    ) -> None:
+        if project.project_manager_id != actor.id:
+            self._deny(
+                db,
+                actor,
+                ctx,
+                "Only this project's Project Manager may register or retire its resources.",
+                metadata={"project_id": project.id},
+            )
+
+    def list_members(
+        self, db: Session, actor_user_id: str, project_id: str, ctx: RequestContext
+    ) -> list[MembershipOut]:
+        actor = self._get_actor_summary(db, actor_user_id)
+        project = self._load_project(db, project_id)
+        self._require_view(db, actor, project, ctx)
+        return [
+            self._serialize_membership(db, m)
+            for m in project_repo.list_memberships(db, project_id=project.id)
+        ]
+
+    def add_member(
+        self,
+        db: Session,
+        actor_user_id: str,
+        project_id: str,
+        payload: MemberAddRequest,
+        ctx: RequestContext,
+    ) -> MembershipOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        project = self._load_project(db, project_id)
+        self._require_sector_manager_of(db, actor, project, ctx)
+        self._require_active(project, "add members")
+
+        member = identity_contract.get_user_summary(db, payload.user_id)
+        if member is None or not member.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Selected employee was not found or is inactive.",
+            )
+        if member.department_code != project.department_code:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Only sector employees or project managers can be assigned to a project team.",
+                detail=f"Members must belong to the project's sector ({project.department_name}).",
             )
-
-        if project_repo.get_active_member(db, project.id, target.id) is not None:
+        today = business_today()
+        # Date-based, not status-based: a membership ended today still covers today.
+        if project_repo.list_memberships_on(
+            db, user_id=member.id, on_date=today, project_id=project.id
+        ):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"{target.full_name} is already assigned to project {project.code}.",
+                detail=f"{member.full_name} is already a member of {project.code} today.",
             )
 
-        member = ProjectMember(
+        membership = ProjectMembership(
             project_id=project.id,
-            user_id=target.id,
-            role_on_project=payload.role_on_project.strip(),
-            assigned_by_user_id=actor.id,
-            is_active=True,
+            user_id=member.id,
+            start_date=today,
+            status=MembershipStatus.ACTIVE.value,
+            created_by_user_id=actor.id,
         )
-        db.add(member)
+        db.add(membership)
         db.flush()
-
         identity_contract.record_audit_log(
             db,
-            event_type="project.member_assigned",
+            event_type="project.member_added",
             status="success",
-            detail=f"{actor.department_name} Manager assigned {target.full_name} to {project.code} ({member.role_on_project})",
+            detail=f"Added {member.full_name} to project {project.code} from {membership.start_date}",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            target_user_id=member.id,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={
+                "project_id": project.id,
+                "project_code": project.code,
+                "membership_id": membership.id,
+                "start_date": membership.start_date.isoformat(),
+            },
+        )
+        db.commit()
+        db.refresh(membership)
+        return self._serialize_membership(db, membership)
+
+    def remove_member(
+        self,
+        db: Session,
+        actor_user_id: str,
+        project_id: str,
+        membership_id: str,
+        ctx: RequestContext,
+    ) -> MembershipOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        project = self._load_project(db, project_id)
+        self._require_sector_manager_of(db, actor, project, ctx)
+        self._require_active(project, "remove members")
+
+        membership = project_repo.get_membership(db, membership_id)
+        if membership is None or membership.project_id != project.id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Membership not found.")
+        if membership.status != MembershipStatus.ACTIVE.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail="This membership has already ended."
+            )
+
+        membership.end_date = business_today()
+        membership.status = MembershipStatus.ENDED.value
+        identity_contract.record_audit_log(
+            db,
+            event_type="project.member_removed",
+            status="success",
+            detail=f"Ended membership on project {project.code} as of {membership.end_date}",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            target_user_id=membership.user_id,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={
+                "project_id": project.id,
+                "project_code": project.code,
+                "membership_id": membership.id,
+                "end_date": membership.end_date.isoformat(),
+            },
+        )
+        db.commit()
+        db.refresh(membership)
+        return self._serialize_membership(db, membership)
+
+    def list_resources(
+        self, db: Session, actor_user_id: str, project_id: str, ctx: RequestContext
+    ) -> list[ResourceOut]:
+        actor = self._get_actor_summary(db, actor_user_id)
+        project = self._load_project(db, project_id)
+        self._require_view(db, actor, project, ctx)
+        return [self._serialize_resource(r) for r in project_repo.list_resources(db, project_id=project.id)]
+
+    def register_resource(
+        self,
+        db: Session,
+        actor_user_id: str,
+        project_id: str,
+        payload: ResourceRegisterRequest,
+        ctx: RequestContext,
+    ) -> ResourceOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        project = self._load_project(db, project_id)
+        self._require_project_pm(db, actor, project, ctx)
+        self._require_active(project, "register resources")
+
+        kind = payload.kind.value
+        ref = normalize_ref(kind, payload.ref)
+        if not ref:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Resource reference is required.")
+        if kind == ResourceKind.GITHUB_REPO.value and not _GITHUB_REPO_RE.match(ref):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="GitHub repositories must be given as 'owner/name'.",
+            )
+        resource = project_repo.find_resource(db, project_id=project.id, kind=kind, ref=ref)
+        if resource is not None and resource.status == ResourceStatus.ACTIVE.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"{kind} '{ref}' is already registered on {project.code}.",
+            )
+
+        if resource is None:
+            resource = ProjectResource(
+                project_id=project.id,
+                kind=kind,
+                ref=ref,
+                status=ResourceStatus.ACTIVE.value,
+                created_by_user_id=actor.id,
+            )
+            db.add(resource)
+            db.flush()
+        else:
+            # Retired row: reactivate it, since (project, kind, ref) is unique.
+            resource.status = ResourceStatus.ACTIVE.value
+        identity_contract.record_audit_log(
+            db,
+            event_type="project.resource_registered",
+            status="success",
+            detail=f"Registered {kind} '{ref}' on project {project.code}",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={
+                "project_id": project.id,
+                "project_code": project.code,
+                "resource_id": resource.id,
+                "kind": kind,
+                "ref": ref,
+            },
+        )
+        db.commit()
+        db.refresh(resource)
+        return self._serialize_resource(resource)
+
+    def retire_resource(
+        self,
+        db: Session,
+        actor_user_id: str,
+        project_id: str,
+        resource_id: str,
+        ctx: RequestContext,
+    ) -> ResourceOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        project = self._load_project(db, project_id)
+        self._require_project_pm(db, actor, project, ctx)
+        self._require_active(project, "retire resources")
+
+        resource = project_repo.get_resource(db, resource_id)
+        if resource is None or resource.project_id != project.id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resource not found.")
+        if resource.status != ResourceStatus.ACTIVE.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail="This resource is already retired."
+            )
+
+        resource.status = ResourceStatus.RETIRED.value
+        identity_contract.record_audit_log(
+            db,
+            event_type="project.resource_retired",
+            status="success",
+            detail=f"Retired {resource.kind} '{resource.ref}' on project {project.code}",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={
+                "project_id": project.id,
+                "project_code": project.code,
+                "resource_id": resource.id,
+                "kind": resource.kind,
+                "ref": resource.ref,
+            },
+        )
+        db.commit()
+        db.refresh(resource)
+        return self._serialize_resource(resource)
+
+    # ---------- Access requests (US30) ----------
+
+    def _serialize_access_request(self, db: Session, r: AccessRequest) -> AccessRequestOut:
+        # shortcut: N+1 lookups per row, batch when the queue grows past a few hundred
+        project = project_repo.get_by_id(db, r.project_id)
+        resource = project_repo.get_resource(db, r.resource_id)
+        target = identity_contract.get_user_summary(db, r.target_user_id)
+        requester = identity_contract.get_user_summary(db, r.requested_by_user_id)
+        provider = _PROVIDER_FOR_KIND.get(resource.kind)
+        return AccessRequestOut(
+            id=r.id,
+            type=AccessRequestType(r.type),
+            status=AccessRequestStatus(r.status),
+            project_id=r.project_id,
+            project_code=project.code if project else "",
+            resource_id=r.resource_id,
+            resource_kind=ResourceKind(resource.kind),
+            resource_ref=resource.ref,
+            target_user_id=r.target_user_id,
+            target_user_name=target.full_name if target else "Unknown User",
+            requested_by_user_id=r.requested_by_user_id,
+            requested_by_name=requester.full_name if requester else "Unknown User",
+            reviewed_by_user_id=r.reviewed_by_user_id,
+            reason=r.reason,
+            review_note=r.review_note,
+            expires_at=r.expires_at,
+            created_at=_as_utc(r.created_at) or _utcnow(),
+            reviewed_at=_as_utc(r.reviewed_at),
+            account_linked=provider is None
+            or project_repo.get_linked_identity(db, user_id=r.target_user_id, provider=provider) is not None,
+        )
+
+    def create_access_request(
+        self,
+        db: Session,
+        actor_user_id: str,
+        project_id: str,
+        payload: AccessRequestCreateRequest,
+        ctx: RequestContext,
+    ) -> AccessRequestOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        project = self._load_project(db, project_id)
+        if project.project_manager_id != actor.id:
+            self._deny(
+                db,
+                actor,
+                ctx,
+                "Only this project's Project Manager may request access for its members.",
+                metadata={"project_id": project.id},
+            )
+        self._require_active(project, "request access")
+
+        resource = project_repo.get_resource(db, payload.resource_id)
+        if resource is None or resource.project_id != project.id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resource not found.")
+        if resource.status != ResourceStatus.ACTIVE.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail="This resource is retired."
+            )
+        target = identity_contract.get_user_summary(db, payload.target_user_id)
+        if target is None or not target.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Selected employee was not found or is inactive.",
+            )
+        if not project_repo.list_memberships_on(
+            db, user_id=target.id, on_date=business_today(), project_id=project.id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{target.full_name} is not an active member of {project.code}.",
+            )
+        # shortcut: checked in the service, not by a DB constraint; two concurrent identical requests could both pass.
+        if project_repo.find_open_access_request(
+            db, resource_id=resource.id, target_user_id=target.id, type=AccessRequestType.GRANT.value
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"A pending or approved grant request already exists for {target.full_name} on {resource.ref}.",
+            )
+
+        request = AccessRequest(
+            type=AccessRequestType.GRANT.value,
+            status=AccessRequestStatus.PENDING.value,
+            project_id=project.id,
+            resource_id=resource.id,
+            target_user_id=target.id,
+            requested_by_user_id=actor.id,
+            reason=payload.reason.strip(),
+            expires_at=target.contract_end_date,
+        )
+        db.add(request)
+        db.flush()
+        identity_contract.record_audit_log(
+            db,
+            event_type="access_request.created",
+            status="success",
+            detail=f"Requested {request.type} of {resource.kind} '{resource.ref}' for {target.full_name} on {project.code}",
             actor_user_id=actor.id,
             actor_email=actor.email,
             target_user_id=target.id,
             ip_address=ctx.ip_address,
             user_agent=ctx.user_agent,
             metadata_json={
+                "access_request_id": request.id,
                 "project_id": project.id,
-                "project_code": project.code,
-                "role_on_project": member.role_on_project,
+                "resource_id": resource.id,
+                "type": request.type,
+                "expires_at": request.expires_at.isoformat() if request.expires_at else None,
             },
         )
         db.commit()
-        db.refresh(member)
-        return self._serialize_member(db, member)
+        db.refresh(request)
 
-    def remove_employee_from_project(
-        self,
-        db: Session,
-        actor_user_id: str,
-        project_id: str,
-        member_id: str,
-        ctx: RequestContext,
-    ) -> dict:
+        event_bus.publish(
+            DomainEvent(
+                name="projects.access_requested",
+                payload={
+                    "access_request_id": request.id,
+                    "project_id": request.project_id,
+                    "resource_kind": resource.kind,
+                    "resource_ref": resource.ref,
+                    "target_user_id": request.target_user_id,
+                    "requested_by_user_id": request.requested_by_user_id,
+                },
+                db=db,
+            )
+        )
+        return self._serialize_access_request(db, request)
+
+    def list_project_access_requests(
+        self, db: Session, actor_user_id: str, project_id: str, ctx: RequestContext
+    ) -> list[AccessRequestOut]:
         actor = self._get_actor_summary(db, actor_user_id)
-        if not actor.is_sector_manager:
+        project = self._load_project(db, project_id)
+        if not (
+            actor.is_leadership
+            or (actor.is_sector_manager and project.department_code == actor.department_code)
+            or project.project_manager_id == actor.id
+        ):
             self._deny(
                 db,
                 actor,
                 ctx,
-                "Only client-sector Managers may remove employees from a project.",
-                metadata={"project_id": project_id, "member_id": member_id},
+                "Only Leadership, the sector Manager and the project's PM may view its access requests.",
+                metadata={"project_id": project.id},
             )
+        return [
+            self._serialize_access_request(db, r)
+            for r in project_repo.list_access_requests(db, project_id=project.id)
+        ]
 
-        project = project_repo.get_by_id(db, project_id)
-        if project is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
-        if project.department_code != actor.department_code:
-            self._deny(
-                db,
-                actor,
-                ctx,
-                "Managers can only remove members from projects in their own sector.",
-                metadata={"project_id": project_id},
-            )
-
-        member = project_repo.get_member_by_id(db, member_id)
-        if member is None or member.project_id != project.id or not member.is_active:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Active project member not found.")
-
-        now = _utcnow()
-        member.is_active = False
-        member.removed_at = now
-        member.removed_by_user_id = actor.id
-
-        # Cancel any still-pending resource access requests for this user on this project
-        pending_reqs = project_repo.list_resource_requests(
-            db,
-            project_id=project.id,
-            target_user_id=member.user_id,
-            status=ResourceAccessStatus.PENDING.value,
-        )
-        for req in pending_reqs:
-            req.status = ResourceAccessStatus.CANCELLED.value
-            req.review_note = "Cancelled automatically when employee was removed from project"
-            req.reviewed_at = now
-
-        identity_contract.record_audit_log(
-            db,
-            event_type="project.member_removed",
-            status="success",
-            detail=f"{actor.department_name} Manager removed member from project {project.code}",
-            actor_user_id=actor.id,
-            actor_email=actor.email,
-            target_user_id=member.user_id,
-            ip_address=ctx.ip_address,
-            user_agent=ctx.user_agent,
-            metadata_json={"project_id": project.id, "project_code": project.code},
-        )
-        db.commit()
-        return {"message": "Member removed from project."}
-
-    # ---------- PM -> IT: Project Resource Access Requests ----------
-
-    def _serialize_resource_request(
-        self, db: Session, req: ProjectResourceAccessRequest
-    ) -> ResourceAccessRequestOut:
-        project = project_repo.get_by_id(db, req.project_id)
-        target = identity_contract.get_user_summary(db, req.target_user_id)
-        pm = identity_contract.get_user_summary(db, req.requested_by_pm_id)
-        reviewer = (
-            identity_contract.get_user_summary(db, req.reviewed_by_it_id)
-            if req.reviewed_by_it_id
-            else None
-        )
-        return ResourceAccessRequestOut(
-            id=req.id,
-            project_id=req.project_id,
-            project_code=project.code if project else "",
-            project_name=project.name if project else "",
-            department_code=project.department_code if project else "",
-            department_name=project.department_name if project else "",
-            target_user_id=req.target_user_id,
-            target_user_name=target.full_name if target else "Unknown Employee",
-            target_user_email=target.email if target else "",
-            requested_by_pm_id=req.requested_by_pm_id,
-            requested_by_pm_name=pm.full_name if pm else "Project Manager",
-            reviewed_by_it_id=req.reviewed_by_it_id,
-            reviewed_by_it_name=reviewer.full_name if reviewer else None,
-            provider=WorktoolProvider(req.provider),
-            resource_identifier=req.resource_identifier,
-            access_level=ResourceAccessLevel(req.access_level),
-            external_username=req.external_username,
-            justification=req.justification,
-            status=ResourceAccessStatus(req.status),
-            worktool_sync_status=req.worktool_sync_status,
-            worktool_sync_detail=req.worktool_sync_detail,
-            review_note=req.review_note or "",
-            created_at=_as_utc(req.created_at) or _utcnow(),
-            reviewed_at=_as_utc(req.reviewed_at),
-        )
-
-    def list_resource_access_requests(
+    def list_access_queue(
         self,
         db: Session,
         actor_user_id: str,
         ctx: RequestContext,
         *,
-        project_id: str | None = None,
-        status_filter: str | None = None,
-        provider: str | None = None,
-    ) -> list[ResourceAccessRequestOut]:
+        status_filter: AccessRequestStatus | None = None,
+    ) -> list[AccessRequestOut]:
         actor = self._get_actor_summary(db, actor_user_id)
+        if not actor.is_it:
+            self._deny(db, actor, ctx, "Only IT may view the access request queue.")
+        rows = project_repo.list_access_requests(
+            db, status=status_filter.value if status_filter else None
+        )
+        return [self._serialize_access_request(db, r) for r in rows]
 
-        if actor.is_hr:
-            self._deny(
-                db,
-                actor,
-                ctx,
-                "Project worktool resource access requests are managed by Project Managers and IT.",
-            )
-
-        if actor.is_it or actor.is_leadership:
-            rows = project_repo.list_resource_requests(
-                db, project_id=project_id, status=status_filter, provider=provider
-            )
-        elif actor.is_sector_manager:
-            sector_projects = project_repo.list_projects(db, department_code=actor.department_code)
-            allowed_ids = [p.id for p in sector_projects]
-            if project_id and project_id not in allowed_ids:
-                self._deny(
-                    db,
-                    actor,
-                    ctx,
-                    "Sector Managers can only view resource access requests for projects in their sector.",
-                    metadata={"project_id": project_id},
-                )
-            rows = project_repo.list_resource_requests(
-                db,
-                project_id=project_id,
-                project_ids=None if project_id else allowed_ids,
-                status=status_filter,
-                provider=provider,
-            )
-        elif actor.is_project_manager:
-            pm_projects = project_repo.list_projects(db, project_manager_id=actor.id)
-            allowed_ids = [p.id for p in pm_projects]
-            if project_id and project_id not in allowed_ids:
-                self._deny(
-                    db,
-                    actor,
-                    ctx,
-                    "Project Managers can only view resource access requests for projects they manage.",
-                    metadata={"project_id": project_id},
-                )
-            rows = project_repo.list_resource_requests(
-                db,
-                project_id=project_id,
-                project_ids=None if project_id else allowed_ids,
-                status=status_filter,
-                provider=provider,
-            )
-        else:
-            # Base employees see only their own resource access records
-            rows = project_repo.list_resource_requests(
-                db,
-                project_id=project_id,
-                target_user_id=actor.id,
-                status=status_filter,
-                provider=provider,
-            )
-
-        return [self._serialize_resource_request(db, r) for r in rows]
-
-    def request_resource_access(
+    def review_access_request(
         self,
         db: Session,
         actor_user_id: str,
-        project_id: str,
-        payload: ResourceAccessRequestCreate,
+        request_id: str,
+        payload: AccessRequestReviewRequest,
         ctx: RequestContext,
-    ) -> ResourceAccessRequestOut:
+    ) -> AccessRequestOut:
         actor = self._get_actor_summary(db, actor_user_id)
-        if not actor.is_project_manager:
+        if not actor.is_it:
             self._deny(
                 db,
                 actor,
                 ctx,
-                "Only the assigned Project Manager may request project resource access for employees.",
-                metadata={"project_id": project_id},
+                "Only IT may approve or reject access requests.",
+                metadata={"access_request_id": request_id},
             )
-
-        project = project_repo.get_by_id(db, project_id)
-        if project is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
-        if project.project_manager_id != actor.id:
-            self._deny(
-                db,
-                actor,
-                ctx,
-                "You can only request resource access for projects where you are the assigned Project Manager.",
-                metadata={"project_id": project_id},
-            )
-        if project.status != ProjectStatus.ACTIVE.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Resource access can only be requested for active projects.",
-            )
-
-        # Ensure target employee is actively assigned to this project (or is the PM themselves)
-        is_member = (
-            payload.target_user_id == project.project_manager_id
-            or project_repo.get_active_member(db, project.id, payload.target_user_id) is not None
-        )
-        if not is_member:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="The Sector Manager must assign this employee to the project before requesting resource access.",
-            )
-
-        # Ensure IT has connected the company worktool first
-        prov_status = integrations_contract.get_provider_status(db, payload.provider.value)
-        if not prov_status.is_connected:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"IT has not connected the company {payload.provider.value} integration yet. Ask IT to connect it first.",
-            )
-
-        dup = project_repo.find_duplicate_resource_request(
-            db,
-            project_id=project.id,
-            target_user_id=payload.target_user_id,
-            provider=payload.provider.value,
-            resource_identifier=payload.resource_identifier,
-        )
-        if dup is not None:
+        request = project_repo.get_access_request(db, request_id)
+        if request is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Access request not found.")
+        if request.status != AccessRequestStatus.PENDING.value:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"A {dup.status} access request already exists for this employee on '{payload.resource_identifier}'.",
+                detail=f"This access request is already {request.status}.",
+            )
+        approve = payload.decision == "approve"
+        note = payload.review_note.strip()
+        if not approve and not note:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="A reason is required when rejecting an access request.",
             )
 
-        req = ProjectResourceAccessRequest(
-            project_id=project.id,
-            target_user_id=payload.target_user_id,
-            requested_by_pm_id=actor.id,
-            provider=payload.provider.value,
-            resource_identifier=payload.resource_identifier.strip(),
-            access_level=payload.access_level.value,
-            external_username=payload.external_username.strip(),
-            justification=payload.justification.strip(),
-            status=ResourceAccessStatus.PENDING.value,
-        )
-        db.add(req)
-        db.flush()
+        resource = project_repo.get_resource(db, request.resource_id)
+        if approve:
+            # Same rules as create_access_request: things may have changed while it was pending.
+            target = identity_contract.get_user_summary(db, request.target_user_id)
+            if resource.status != ResourceStatus.ACTIVE.value:
+                stale = "the resource is retired"
+            elif target is None or not target.is_active:
+                stale = "the person is inactive"
+            elif not project_repo.list_memberships_on(
+                db, user_id=request.target_user_id, on_date=business_today(), project_id=request.project_id
+            ):
+                stale = "the person is no longer a project member"
+            else:
+                stale = None
+            if stale:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT, detail=f"Request is stale: {stale}."
+                )
+        granting = approve and request.type == AccessRequestType.GRANT.value
+        provider = _PROVIDER_FOR_KIND.get(resource.kind) if granting else None
+        # No account yet and IT typed none: approve anyway; the person connects it themselves.
+        connect_needed = bool(provider) and not self._link_identity(db, actor, request, provider, payload, ctx)
 
-        target = identity_contract.get_user_summary(db, payload.target_user_id)
+        request.status = (
+            AccessRequestStatus.APPROVED.value if approve else AccessRequestStatus.REJECTED.value
+        )
+        request.reviewed_by_user_id = actor.id
+        request.review_note = note
+        request.reviewed_at = _utcnow()
         identity_contract.record_audit_log(
             db,
-            event_type="project.resource_access_requested",
+            event_type=f"access_request.{request.status}",
+            status="success",
+            detail=f"{request.status.capitalize()} {request.type} of {resource.kind} '{resource.ref}'",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            target_user_id=request.target_user_id,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={
+                "access_request_id": request.id,
+                "project_id": request.project_id,
+                "resource_id": request.resource_id,
+                "review_note": note,
+            },
+        )
+        db.commit()
+        db.refresh(request)
+
+        event_bus.publish(
+            DomainEvent(
+                name="projects.access_granted" if approve else "projects.access_rejected",
+                payload={
+                    "access_request_id": request.id,
+                    "project_id": request.project_id,
+                    "resource_kind": resource.kind,
+                    "resource_ref": resource.ref,
+                    "review_note": note,
+                    "target_user_id": request.target_user_id,
+                    "requested_by_user_id": request.requested_by_user_id,
+                },
+                db=db,
+            )
+        )
+        if connect_needed:
+            event_bus.publish(
+                DomainEvent(
+                    name="projects.account_connect_needed",
+                    payload={
+                        "access_request_id": request.id,
+                        "project_id": request.project_id,
+                        "provider": provider,
+                        "resource_kind": resource.kind,
+                        "resource_ref": resource.ref,
+                        "target_user_id": request.target_user_id,
+                    },
+                    db=db,
+                )
+            )
+        return self._serialize_access_request(db, request)
+
+    # ---------- Tool accounts: IT views and corrects (US30) ----------
+
+    def _serialize_identity(self, i: ExternalIdentity) -> ExternalIdentityOut:
+        return ExternalIdentityOut(
+            id=i.id,
+            user_id=i.user_id,
+            provider=ExternalProvider(i.provider),
+            handle=i.handle,
+            email=i.email,
+            status=ExternalIdentityStatus(i.status),
+            created_at=_as_utc(i.created_at) or _utcnow(),
+        )
+
+    def list_external_identities(
+        self, db: Session, actor_user_id: str, user_id: str, ctx: RequestContext
+    ) -> list[ExternalIdentityOut]:
+        actor = self._get_actor_summary(db, actor_user_id)
+        if not actor.is_it:
+            self._deny(db, actor, ctx, "Only IT may view recorded tool accounts.", target_user_id=user_id)
+        return [self._serialize_identity(i) for i in project_repo.list_identities(db, user_id=user_id)]
+
+    def update_external_identity(
+        self,
+        db: Session,
+        actor_user_id: str,
+        identity_id: str,
+        payload: ExternalIdentityUpdateRequest,
+        ctx: RequestContext,
+    ) -> ExternalIdentityOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        if not actor.is_it:
+            self._deny(
+                db, actor, ctx, "Only IT may correct a recorded tool account.",
+                metadata={"external_identity_id": identity_id},
+            )
+        identity = project_repo.get_identity(db, identity_id)
+        if identity is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tool account not found.")
+        if identity.status != ExternalIdentityStatus.LINKED.value:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"This tool account is {identity.status}.")
+        provider = identity.provider
+        # Same normalisation and clash checks as _link_identity.
+        handle = normalize_handle(provider, payload.handle) if payload.handle is not None else identity.handle
+        if not handle:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Enter the person's {provider} account.")
+        clash = project_repo.find_identity_by_handle(db, provider=provider, handle=handle)
+        if clash is not None and clash.id != identity.id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"The {provider} account '{handle}' is already linked to another person.",
+            )
+        email = payload.email.lower() if payload.email else identity.email
+        if email:
+            owner = project_repo.get_linked_identity_by_email(db, provider=provider, email=email)
+            if owner is not None and owner.user_id != identity.user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT, detail="This email is already linked to another person."
+                )
+        before = {"handle": identity.handle, "email": identity.email}
+        identity.handle, identity.email = handle, email
+        identity_contract.record_audit_log(
+            db,
+            event_type="external_identity.corrected",
             status="success",
             detail=(
-                f"PM {actor.full_name} requested {req.provider} ({req.resource_identifier}, {req.access_level}) "
-                f"access for {target.full_name if target else payload.target_user_id} on {project.code}"
+                f"Corrected {provider} account: handle '{before['handle']}' -> '{handle}', "
+                f"email {before['email'] or 'none'} -> {email or 'none'}"
             ),
             actor_user_id=actor.id,
             actor_email=actor.email,
-            target_user_id=payload.target_user_id,
+            target_user_id=identity.user_id,
             ip_address=ctx.ip_address,
             user_agent=ctx.user_agent,
-            metadata_json={
-                "request_id": req.id,
-                "project_id": project.id,
-                "project_code": project.code,
-                "provider": req.provider,
-                "resource_identifier": req.resource_identifier,
-                "access_level": req.access_level,
-            },
+            metadata_json={"external_identity_id": identity.id, "provider": provider, "before": before,
+                           "after": {"handle": handle, "email": email}},
         )
         db.commit()
-        db.refresh(req)
-        return self._serialize_resource_request(db, req)
+        db.refresh(identity)
+        return self._serialize_identity(identity)
 
-    def cancel_resource_access_request(
-        self, db: Session, actor_user_id: str, request_id: str, ctx: RequestContext
-    ) -> ResourceAccessRequestOut:
-        actor = self._get_actor_summary(db, actor_user_id)
-        req = project_repo.get_resource_request(db, request_id)
-        if req is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resource access request not found.")
-        if req.requested_by_pm_id != actor.id:
-            self._deny(
-                db,
-                actor,
-                ctx,
-                "Only the requesting Project Manager may cancel a pending resource access request.",
-                metadata={"request_id": request_id},
-            )
-        if req.status != ResourceAccessStatus.PENDING.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Only pending resource access requests can be cancelled.",
-            )
-        req.status = ResourceAccessStatus.CANCELLED.value
-        req.reviewed_at = _utcnow()
-        identity_contract.record_audit_log(
-            db,
-            event_type="project.resource_access_cancelled",
-            status="success",
-            detail=f"PM cancelled pending {req.provider} resource access request ({req.resource_identifier})",
-            actor_user_id=actor.id,
-            actor_email=actor.email,
-            target_user_id=req.target_user_id,
-            ip_address=ctx.ip_address,
-            user_agent=ctx.user_agent,
-            metadata_json={"request_id": req.id},
-        )
-        db.commit()
-        db.refresh(req)
-        return self._serialize_resource_request(db, req)
+    def _email_taken(self, db: Session, *, provider: str, email: str, user_id: str) -> bool:
+        owner = project_repo.get_linked_identity_by_email(db, provider=provider, email=email)
+        return owner is not None and owner.user_id != user_id
 
-    def review_resource_access_request(
+    def _identity_clash(
+        self, db: Session, *, user_id: str, provider: str, handle: str
+    ) -> tuple[ExternalIdentity | None, str | None]:
+        """(the person's linked account, refusal): "mismatch" = they have a different one, "taken" = someone else's."""
+        identity = project_repo.get_linked_identity(db, user_id=user_id, provider=provider)
+        if identity is not None:
+            return identity, ("mismatch" if handle and handle != identity.handle else None)
+        # Any status: (provider, handle) is unique, so checked before insert to refuse rather than fail.
+        if handle and project_repo.find_identity_by_handle(db, provider=provider, handle=handle) is not None:
+            return None, "taken"
+        return None, None
+
+    def _link_identity(
         self,
         db: Session,
-        actor_user_id: str,
-        request_id: str,
-        payload: ResourceAccessReviewRequest,
+        actor: UserSummaryDTO,
+        request: AccessRequest,
+        provider: str,
+        payload: AccessRequestReviewRequest,
         ctx: RequestContext,
-    ) -> ResourceAccessRequestOut:
-        actor = self._get_actor_summary(db, actor_user_id)
-        if not actor.is_it:
-            self._deny(
-                db,
-                actor,
-                ctx,
-                "Only IT staff may grant or reject project resource access requests.",
-                metadata={"request_id": request_id},
-            )
-
-        req = project_repo.get_resource_request(db, request_id)
-        if req is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resource access request not found.")
-        if req.status != ResourceAccessStatus.PENDING.value:
+    ) -> bool:
+        """True when the person has (or now has) a linked account for provider."""
+        handle = normalize_handle(provider, payload.handle or "")
+        email = payload.email.lower() if payload.email else None
+        if email and self._email_taken(db, provider=provider, email=email, user_id=request.target_user_id):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"This resource access request is already {req.status}.",
+                detail="This email is already linked to another person.",
             )
-
-        now = _utcnow()
-        note = payload.review_note.strip()
-        target = identity_contract.get_user_summary(db, req.target_user_id)
-
-        if payload.decision == "reject":
-            if len(note) < 3:
+        identity, refusal = self._identity_clash(db, user_id=request.target_user_id, provider=provider, handle=handle)
+        if refusal == "mismatch":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"A different {provider} account ('{identity.handle}') is already linked to this person.",
+            )
+        if refusal == "taken":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"The {provider} account '{handle}' is already linked to another person.",
+            )
+        if identity is not None:
+            # Already linked: no handle needed; an email fills a gap.
+            if email and identity.email is None:
+                identity.email = email
+            return True
+        if not handle:
+            if email:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="A review note (min 3 characters) is required when rejecting a resource access request.",
+                    detail=f"Enter the person's {provider} account with the email, or leave both blank "
+                    f"so they connect it themselves.",
                 )
-            req.status = ResourceAccessStatus.REJECTED.value
-            req.reviewed_by_it_id = actor.id
-            req.review_note = note
-            req.reviewed_at = now
-
-            identity_contract.record_audit_log(
-                db,
-                event_type="project.resource_access_rejected",
-                status="success",
-                detail=f"IT rejected {req.provider} access ({req.resource_identifier}) for {target.email if target else req.target_user_id}: {note}",
-                actor_user_id=actor.id,
-                actor_email=actor.email,
-                target_user_id=req.target_user_id,
-                ip_address=ctx.ip_address,
-                user_agent=ctx.user_agent,
-                metadata_json={"request_id": req.id, "provider": req.provider, "review_note": note},
-            )
-            db.commit()
-            db.refresh(req)
-            return self._serialize_resource_request(db, req)
-
-        # Decision == "grant" -> invoke integrations_contract to sync with company Jira/GitHub/Calendar
-        outcome = integrations_contract.provision_project_resource_access(
-            db,
-            provider=req.provider,
-            target_email=target.email if target else "",
-            resource_identifier=req.resource_identifier,
-            access_level=req.access_level,
-            external_username=req.external_username,
+            return False
+        identity = ExternalIdentity(
+            user_id=request.target_user_id, provider=provider, handle=handle, email=email
         )
-        req.status = ResourceAccessStatus.GRANTED.value
-        req.reviewed_by_it_id = actor.id
-        req.worktool_sync_status = outcome.sync_status
-        req.worktool_sync_detail = outcome.detail[:500]
-        req.review_note = note or "Access granted by IT"
-        req.reviewed_at = now
-
+        db.add(identity)
+        db.flush()
         identity_contract.record_audit_log(
             db,
-            event_type="project.resource_access_granted",
+            event_type="external_identity.linked",
             status="success",
-            detail=f"IT granted {req.provider} ({req.resource_identifier}, {req.access_level}) to {target.email if target else req.target_user_id}",
+            detail=f"Linked {provider} account '{handle}'",
             actor_user_id=actor.id,
             actor_email=actor.email,
-            target_user_id=req.target_user_id,
+            target_user_id=request.target_user_id,
             ip_address=ctx.ip_address,
             user_agent=ctx.user_agent,
             metadata_json={
-                "request_id": req.id,
-                "provider": req.provider,
-                "resource_identifier": req.resource_identifier,
-                "access_level": req.access_level,
-                "worktool_sync_status": req.worktool_sync_status,
+                "external_identity_id": identity.id,
+                "access_request_id": request.id,
+                "provider": provider,
+                "handle": handle,
             },
         )
-        db.commit()
-        db.refresh(req)
-        return self._serialize_resource_request(db, req)
+        return True
 
-    def revoke_resource_access(
-        self,
-        db: Session,
-        actor_user_id: str,
-        request_id: str,
-        payload: ResourceAccessRevokeRequest,
-        ctx: RequestContext,
-    ) -> ResourceAccessRequestOut:
-        actor = self._get_actor_summary(db, actor_user_id)
-        if not actor.is_it:
-            self._deny(
-                db,
-                actor,
-                ctx,
-                "Only IT staff may revoke granted project resource access.",
-                metadata={"request_id": request_id},
-            )
-        req = project_repo.get_resource_request(db, request_id)
-        if req is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resource access request not found.")
-        if req.status != ResourceAccessStatus.GRANTED.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Only currently granted resource access can be revoked.",
-            )
-        req.status = ResourceAccessStatus.REVOKED.value
-        req.reviewed_by_it_id = actor.id
-        req.review_note = payload.reason.strip()
-        req.reviewed_at = _utcnow()
+    def link_self_connected(
+        self, db: Session, *, user_id: str, provider: str, handle: str, email: str | None, ctx: RequestContext
+    ) -> str | None:
+        """Link an account the person proved they own (OAuth). None when linked, else "taken" / "mismatch"."""
+        handle = normalize_handle(provider, handle)
+        email = email.strip().lower() if email else None
+        if email and self._email_taken(db, provider=provider, email=email, user_id=user_id):
+            email = None  # the proven account id wins; someone else's recorded email is left for IT to correct
+        identity, refusal = self._identity_clash(db, user_id=user_id, provider=provider, handle=handle)
+        if identity is not None and refusal is None:
+            # The same account again: nothing to audit; only fill a missing email.
+            if email and identity.email is None:
+                identity.email = email
+                db.commit()
+            return None
+        if refusal is None:
+            identity = ExternalIdentity(user_id=user_id, provider=provider, handle=handle, email=email)
+            db.add(identity)
+            try:
+                db.flush()
+            except IntegrityError:  # a concurrent link of the same account won the race
+                db.rollback()
+                refusal = "taken"
+        user = identity_contract.get_user_summary(db, user_id)
         identity_contract.record_audit_log(
             db,
-            event_type="project.resource_access_revoked",
-            status="success",
-            detail=f"IT revoked {req.provider} access ({req.resource_identifier}): {req.review_note}",
-            actor_user_id=actor.id,
-            actor_email=actor.email,
-            target_user_id=req.target_user_id,
+            event_type="external_identity.self_connect_refused" if refusal else "external_identity.self_connected",
+            status="denied" if refusal else "success",
+            detail=f"Refused own {provider} account '{handle}': {refusal}"
+            if refusal
+            else f"Connected own {provider} account '{handle}'",
+            actor_user_id=user_id,
+            actor_email=user.email if user else None,
+            target_user_id=user_id,
             ip_address=ctx.ip_address,
             user_agent=ctx.user_agent,
-            metadata_json={"request_id": req.id, "reason": req.review_note},
+            metadata_json={"source": "self_connect", "provider": provider, "handle": handle, "reason": refusal}
+            if refusal
+            else {"external_identity_id": identity.id, "source": "self_connect", "provider": provider, "handle": handle},
         )
         db.commit()
-        db.refresh(req)
-        return self._serialize_resource_request(db, req)
+        return refusal
 
 
 project_service = ProjectService()

@@ -3,9 +3,11 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
 from fastapi import HTTPException, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.dates import business_day_start
 from app.core.events import DomainEvent, event_bus
 from app.core.security import (
     create_access_token,
@@ -49,6 +51,7 @@ from app.modules.identity.schemas import (
     UserOut,
     UserStatusRequest,
     UserUpdateRequest,
+    contract_dates_error,
 )
 
 
@@ -113,7 +116,6 @@ class IdentityService:
             can_submit_account_requests=hr,
             can_review_account_requests=it,
             can_run_security_ops=it,
-            can_manage_integrations=it,
             can_view_audit_logs=it or hr or leadership,
             can_view_full_directory=it or hr or leadership,
             can_export_payroll=hr,
@@ -121,6 +123,7 @@ class IdentityService:
             can_create_projects=sector_mgr,
             can_approve_projects=leadership,
             can_view_projects=leadership or sector_mgr or is_pm,
+            can_review_access_requests=it,
         )
 
     def serialize_user(self, user: User, *, include_privacy: bool = False) -> UserOut:
@@ -191,7 +194,7 @@ class IdentityService:
         ctx: RequestContext,
         *,
         token_family_id: str | None = None,
-    ) -> TokenResponse:
+    ) -> tuple[TokenResponse, str]:
         settings = get_settings()
         family_id = token_family_id or str(uuid.uuid4())
         raw_refresh = generate_refresh_token()
@@ -214,6 +217,8 @@ class IdentityService:
                 "email": user.email,
                 "role": user.role,
                 "dept": user.department.code,
+                # The family survives refresh rotation; revoking it (logout, password change, ...) ends this access token.
+                "sid": family_id,
             },
         )
         identity_repo.get_or_create_privacy(db, user.id)
@@ -221,14 +226,14 @@ class IdentityService:
 
         refreshed_user = identity_repo.get_user_by_id(db, user.id)
         assert refreshed_user is not None
+        # The raw refresh token goes only into the httpOnly cookie (router), never into the JSON body.
         return TokenResponse(
             access_token=access_token,
-            refresh_token=raw_refresh,
             expires_in=expires_in,
             user=self.serialize_user(refreshed_user, include_privacy=True),
-        )
+        ), raw_refresh
 
-    def login(self, db: Session, email: str, password: str, ctx: RequestContext) -> TokenResponse:
+    def login(self, db: Session, email: str, password: str, ctx: RequestContext) -> tuple[TokenResponse, str]:
         settings = get_settings()
         user = identity_repo.get_user_by_email(db, email)
         now = _utcnow()
@@ -333,7 +338,7 @@ class IdentityService:
         )
         return self._issue_session_tokens(db, user, ctx)
 
-    def demo_login(self, db: Session, email: str, ctx: RequestContext) -> TokenResponse:
+    def demo_login(self, db: Session, email: str, ctx: RequestContext) -> tuple[TokenResponse, str]:
         settings = get_settings()
         if not settings.enable_demo_login:
             raise HTTPException(
@@ -396,7 +401,7 @@ class IdentityService:
                 )
         return result
 
-    def refresh_session(self, db: Session, raw_refresh_token: str, ctx: RequestContext) -> TokenResponse:
+    def refresh_session(self, db: Session, raw_refresh_token: str, ctx: RequestContext) -> tuple[TokenResponse, str]:
         token_hash = hash_token(raw_refresh_token)
         token_row = identity_repo.get_refresh_token_by_hash(db, token_hash)
         now = _utcnow()
@@ -460,11 +465,21 @@ class IdentityService:
         )
         return self._issue_session_tokens(db, user, ctx, token_family_id=token_row.token_family_id)
 
-    def logout(self, db: Session, raw_refresh_token: str | None, actor: User | None, ctx: RequestContext) -> None:
+    def logout(
+        self,
+        db: Session,
+        raw_refresh_token: str | None,
+        actor: User | None,
+        ctx: RequestContext,
+        *,
+        session_id: str | None = None,
+    ) -> None:
         if raw_refresh_token:
             token_row = identity_repo.get_refresh_token_by_hash(db, hash_token(raw_refresh_token))
             if token_row and token_row.revoked_at is None:
                 token_row.revoked_at = _utcnow()
+        if session_id:
+            identity_repo.revoke_token_family(db, session_id)
         identity_repo.add_audit_log(
             db,
             event_type="auth.logout",
@@ -816,6 +831,16 @@ class IdentityService:
         new_manager_id = self._validate_hierarchy_rules(
             db, target_dept, target_role, exclude_user_id=user.id
         )
+        # Checked on the merged record (either date or the type may come from storage), but only when the
+        # payload touches them, so legacy records with a missing date can still be renamed.
+        touches_contract = {"employment_type", "contract_start_date", "contract_end_date"} & payload.model_fields_set
+        contract_error = touches_contract and contract_dates_error(
+            payload.employment_type.value if payload.employment_type else user.employment_type,
+            payload.contract_start_date or user.contract_start_date,
+            payload.contract_end_date or user.contract_end_date,
+        )
+        if contract_error:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=contract_error)
 
         if payload.full_name is not None:
             user.full_name = payload.full_name.strip()
@@ -1248,7 +1273,14 @@ class IdentityService:
                 is_active=True,
             )
             db.add(user)
-            db.flush()
+            try:
+                db.flush()
+            except IntegrityError:  # another IT reviewer created this email between the check above and now
+                db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="An account with this email already exists.",
+                )
             db.add(UserPrivacySetting(user_id=user.id))
 
             if role_enum == UserRole.MANAGER:
@@ -1459,6 +1491,10 @@ class IdentityService:
         event_type: str | None = None,
         status_filter: str | None = None,
         actor_email: str | None = None,
+        target_user_id: str | None = None,
+        record_id: str | None = None,
+        since: date | None = None,
+        until: date | None = None,
         limit: int = 100,
     ) -> list[AuditLogOut]:
         if not (self.is_it(actor) or self.is_hr(actor) or self.is_leadership(actor)):
@@ -1473,6 +1509,11 @@ class IdentityService:
             event_type=event_type,
             status=status_filter,
             actor_email=actor_email,
+            target_user_id=target_user_id,
+            record_id=record_id,
+            # Business (Sri Lanka) calendar days, both inclusive.
+            since=business_day_start(since) if since else None,
+            until=business_day_start(until + timedelta(days=1)) if until else None,
             limit=min(max(limit, 1), 250),
         )
         return [

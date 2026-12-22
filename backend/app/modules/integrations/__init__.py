@@ -1,1 +1,1 @@
-"""Integrations module: IT-managed company Jira Cloud, GitHub org, and Calendar connections."""
+# Integrations vertical domain module: signed GitHub/Jira webhooks and employee evidence (US15, US17).

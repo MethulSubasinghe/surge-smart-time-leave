@@ -1,0 +1,14 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Surge Demo//Replay fixtures//EN
+BEGIN:VEVENT
+UID:demo-devon-rover-field-test
+DTSTAMP:20261201T000000Z
+DTSTART;TZID=Asia/Colombo:{d4 15:00}
+DTEND;TZID=Asia/Colombo:{d4 16:00}
+SUMMARY:Rover field test planning
+ORGANIZER;CN=Malik Fernando:mailto:malik.fernando@surge.global
+ATTENDEE;CN=Devon Silva;PARTSTAT=TENTATIVE:mailto:devon.silva@surge.global
+STATUS:CONFIRMED
+END:VEVENT
+END:VCALENDAR

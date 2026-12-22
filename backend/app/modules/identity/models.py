@@ -169,7 +169,7 @@ class UserPrivacySetting(Base):
     calendar_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     github_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     jira_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    share_activity_titles_with_manager: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    share_activity_titles_with_manager: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
     )

@@ -1,0 +1,67 @@
+[
+  {
+    "action": "opened",
+    "number": "@num nova-pr-release",
+    "pull_request": {
+      "number": "@num nova-pr-release",
+      "title": "Release 0.1 notes",
+      "state": "open",
+      "created_at": "@at d6 09:30",
+      "merged": false,
+      "merged_at": null,
+      "user": {
+        "login": "@github maya.fernando"
+      },
+      "head": {
+        "ref": "release-notes"
+      },
+      "base": {
+        "ref": "main"
+      }
+    },
+    "repository": {
+      "name": "Nova",
+      "full_name": "Surge-Global-PPPM/Nova",
+      "private": true,
+      "owner": {
+        "login": "Surge-Global-PPPM"
+      }
+    },
+    "sender": {
+      "login": "@github maya.fernando"
+    }
+  },
+  {
+    "action": "closed",
+    "number": "@num nova-pr-release",
+    "pull_request": {
+      "number": "@num nova-pr-release",
+      "title": "Release 0.1 notes",
+      "state": "closed",
+      "created_at": "@at d6 09:30",
+      "merged": true,
+      "merged_at": "@at d6 13:00",
+      "user": {
+        "login": "@github maya.fernando"
+      },
+      "head": {
+        "ref": "release-notes"
+      },
+      "base": {
+        "ref": "main"
+      },
+      "closed_at": "@at d6 13:00"
+    },
+    "repository": {
+      "name": "Nova",
+      "full_name": "Surge-Global-PPPM/Nova",
+      "private": true,
+      "owner": {
+        "login": "Surge-Global-PPPM"
+      }
+    },
+    "sender": {
+      "login": "@github maya.fernando"
+    }
+  }
+]

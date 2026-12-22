@@ -1,0 +1,889 @@
+import React, { useCallback, useEffect, useState } from "react";
+import { ChevronLeft, ChevronRight, Clock, Plus, Send, Upload, X } from "lucide-react";
+import { ApiError, apiRequest } from "../../shared/api/client";
+import type {
+  CalendarImportResult,
+  Evidence,
+  EvidenceMatchStatus,
+  ProjectBrief,
+  Timesheet,
+  TimesheetLine,
+  TimesheetStatus,
+  TimesheetSubmitProblems,
+} from "../../shared/types";
+
+const TZ = "Asia/Colombo";
+const DAY_MS = 86_400_000;
+
+// ISO dates parse as UTC midnight, so plain UTC day arithmetic never shifts a date.
+const addDays = (iso: string, n: number) =>
+  new Date(Date.parse(iso) + n * DAY_MS).toISOString().slice(0, 10);
+const todayInColombo = () => new Date().toLocaleDateString("en-CA", { timeZone: TZ });
+const saturdayOf = (iso: string) => addDays(iso, -((new Date(iso).getUTCDay() + 1) % 7));
+console.assert(
+  saturdayOf("2026-12-18") === "2026-12-12" && saturdayOf("2026-12-19") === "2026-12-19",
+  "saturdayOf must return the Saturday on or before the date"
+);
+
+const dayLabel = (iso: string) =>
+  new Date(iso).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", timeZone: "UTC" });
+const dateLabel = (iso: string) =>
+  new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+const timeLabel = (iso: string) =>
+  new Date(iso).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: TZ });
+const whenLabel = (iso: string) =>
+  new Date(iso).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", timeZone: TZ }) +
+  ` ${timeLabel(iso)}`;
+
+const LINE_TYPE_SUGGESTIONS = [
+  "knowledge transfer",
+  "training",
+  "internal meeting",
+  "client meeting",
+  "research",
+  "admin",
+];
+
+const FLAG_LABELS: Record<string, string> = {
+  did_you_attend: "did you attend?",
+  weak: "weak",
+  overlap: "overlap",
+  estimate: "estimate",
+};
+
+const DAY_PROBLEM_LABELS: Record<string, string> = {
+  over_cap: "Over the day's hours",
+  unanswered_meeting: "Answer the meeting question",
+  unassigned: "Hours left unassigned",
+};
+
+const STATUS_LABELS: Record<TimesheetStatus, string> = {
+  draft: "Draft",
+  submitted: "Submitted",
+  pm_approved: "Project manager approved",
+  approved: "Approved",
+  returned: "Returned",
+};
+
+const MATCH_LABELS: Record<EvidenceMatchStatus, string> = {
+  matched: "Matched",
+  needs_project: "Needs a project",
+  ambiguous: "More than one project fits",
+  dismissed: "Dismissed",
+  internal: "Internal",
+};
+
+const sourceLabel = (ln: TimesheetLine) =>
+  ln.source === "manual"
+    ? "manual"
+    : ln.status === "edited" && ln.was_hours != null
+    ? `edited (was ${ln.was_hours}h)`
+    : ln.source === "app"
+    ? "from app activity"
+    : "from activity";
+
+const smallButton =
+  "rounded-full border border-neutral-200 px-2.5 py-1 text-[11px] font-semibold text-neutral-700 hover:border-[#171717] hover:text-[#171717] transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed";
+const inputClass =
+  "w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs focus:outline-none focus:border-[#171717]";
+
+const EMPTY_FORM = { project_id: "", type: "", day: "", hours: "", note: "" };
+
+export const MyTimesheetPage: React.FC = () => {
+  const today = todayInColombo();
+  const currentWeek = saturdayOf(today);
+  const [weekStart, setWeekStart] = useState(currentWeek);
+  const [sheet, setSheet] = useState<Timesheet | null>(null);
+  const [evidence, setEvidence] = useState<Evidence[]>([]);
+  const [myProjects, setMyProjects] = useState<ProjectBrief[] | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setBusy] = useState(false);
+  const busy = saving || loading; // block actions on a sheet that is being replaced
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [dayProblems, setDayProblems] = useState<Record<string, string[]>>({});
+  const [editing, setEditing] = useState<{ id: string; value: string } | null>(null);
+  const [acknowledge, setAcknowledge] = useState(false);
+  const [showAdd, setShowAdd] = useState(false);
+  const [form, setForm] = useState(EMPTY_FORM);
+  const [assignChoice, setAssignChoice] = useState<Record<string, string>>({});
+  const [openEvidence, setOpenEvidence] = useState<string | null>(null);
+
+  // isLive lets the week effect drop a response that arrives after the user moved to another week.
+  const loadData = useCallback(async (isLive: () => boolean = () => true) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const friday = addDays(weekStart, 6);
+      const onDate = friday < today ? friday : today;
+      const [ts, ev, mine] = await Promise.all([
+        apiRequest<Timesheet>(`/api/timesheets/me?week_start=${weekStart}`),
+        apiRequest<Evidence[]>(`/api/integrations/evidence?week_start=${weekStart}`),
+        // null falls back to the projects already on the sheet
+        apiRequest<ProjectBrief[]>(`/api/projects/mine?on_date=${onDate}`).catch(() => null),
+      ]);
+      if (!isLive()) return;
+      setSheet(ts);
+      setEvidence(ev);
+      setMyProjects(mine);
+    } catch (err) {
+      if (isLive()) setError(err instanceof ApiError ? err.detail : "Unable to load your timesheet.");
+    } finally {
+      if (isLive()) setLoading(false);
+    }
+  }, [weekStart, today]);
+
+  useEffect(() => {
+    let live = true;
+    void loadData(() => live);
+    return () => {
+      live = false;
+    };
+  }, [loadData]);
+
+  useEffect(() => setAcknowledge(false), [weekStart]);
+
+  const run = async (action: () => Promise<void>, failMessage: string) => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    setDayProblems({}); // any change makes the last submit's day flags stale
+    try {
+      await action();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : failMessage);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const patchLine = (id: string, body: { hours?: number; status?: "confirmed" | "removed" }) =>
+    run(async () => {
+      setSheet(
+        await apiRequest<Timesheet>(`/api/timesheets/lines/${id}`, {
+          method: "PATCH",
+          body: JSON.stringify(body),
+        })
+      );
+      setEditing(null);
+    }, "Failed to update the line.");
+
+  const saveHours = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (editing) void patchLine(editing.id, { hours: Number(editing.value) });
+  };
+
+  const addLine = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!sheet) return;
+    void run(async () => {
+      setSheet(
+        await apiRequest<Timesheet>(`/api/timesheets/${sheet.id}/lines`, {
+          method: "POST",
+          body: JSON.stringify({
+            project_id: form.project_id || null,
+            type: form.type.trim(),
+            day: form.day,
+            hours: Number(form.hours),
+            note: form.note.trim(),
+          }),
+        })
+      );
+      setShowAdd(false);
+      setNotice("Line added.");
+    }, "Failed to add the line.");
+  };
+
+  const submit = async () => {
+    if (!sheet) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      setSheet(
+        await apiRequest<Timesheet>(`/api/timesheets/${sheet.id}/submit`, {
+          method: "POST",
+          body: JSON.stringify({ acknowledge_under_cap: acknowledge }),
+        })
+      );
+      setDayProblems({});
+      setNotice("Timesheet submitted for approval.");
+    } catch (err) {
+      const problems = err instanceof ApiError ? (err.body as TimesheetSubmitProblems | undefined) : undefined;
+      if (Array.isArray(problems?.days)) {
+        setDayProblems(Object.fromEntries(problems.days.map((d) => [d.day, d.flags])));
+      }
+      setError(err instanceof ApiError ? err.detail : "Failed to submit the timesheet.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const assignEvidence = (id: string, body: { project_id: string } | { dismiss: true } | { internal: true }) =>
+    run(async () => {
+      await apiRequest<Evidence>(`/api/integrations/evidence/${id}/assign`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      await loadData();
+    }, "Failed to update the evidence.");
+
+  const importCalendar = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    const data = new FormData();
+    data.append("file", file);
+    void run(async () => {
+      const r = await apiRequest<CalendarImportResult>("/api/integrations/calendar/import", {
+        method: "POST",
+        body: data,
+      });
+      const skipped =
+        r.skipped_cancelled + r.skipped_all_day + r.skipped_declined + r.skipped_not_invited +
+        r.skipped_no_end + r.skipped_invalid;
+      await loadData();
+      setNotice(
+        `Calendar imported: ${r.imported} new, ${r.updated} updated, ${r.unchanged} unchanged, ${skipped} skipped.`
+      );
+    }, "Failed to import the calendar file.");
+  };
+
+  const editable = sheet?.status === "draft" || sheet?.status === "returned";
+  const sheetProjects = (sheet?.groups ?? [])
+    .filter((g) => g.project_id !== null)
+    .map((g) => ({ id: g.project_id as string, name: g.name }));
+  const projectOptions = myProjects ?? sheetProjects;
+  const projectName = (id: string | null) =>
+    [...projectOptions, ...sheetProjects].find((p) => p.id === id)?.name ?? "a project";
+  const days = sheet?.days ?? [];
+  const weekTotal = days.reduce((sum, d) => sum + d.total_hours, 0);
+
+  // Weekends (cap 0) and future days cannot take hours.
+  const canLog = (d: { day: string; cap_hours: number }) => d.day <= today && d.cap_hours > 0;
+
+  const openAddForm = () => {
+    const openDays = days.filter(canLog).map((d) => d.day);
+    setForm({ ...EMPTY_FORM, day: openDays[openDays.length - 1] ?? "" });
+    setError(null);
+    setShowAdd(true);
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header + week picker */}
+      <div className="bg-white rounded-2xl border border-neutral-200/90 p-6 sm:p-7 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+        <div className="flex items-start gap-4">
+          <span className="w-1.5 self-stretch rounded-full bg-[#E91D27] shrink-0" />
+          <div>
+            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-[0.14em] text-[#E91D27] mb-1">
+              <Clock className="w-3.5 h-3.5" />
+              Weekly timesheet
+            </div>
+            <h1 className="font-display text-2xl font-extrabold text-[#171717]">My timesheet</h1>
+            <p className="text-sm text-neutral-500 mt-1 max-w-2xl">
+              Check the hours suggested from your activity, add anything missing, then submit the week
+              (Saturday to Friday).
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            aria-label="Previous week"
+            onClick={() => setWeekStart(addDays(weekStart, -7))}
+            className="p-2 rounded-full border border-neutral-200 hover:border-[#171717] cursor-pointer"
+          >
+            <ChevronLeft className="w-4 h-4" />
+          </button>
+          <div className="text-sm font-semibold text-[#171717] tabular-nums min-w-52 text-center" aria-live="polite">
+            {dayLabel(weekStart)} – {dateLabel(addDays(weekStart, 6))}
+          </div>
+          <button
+            type="button"
+            aria-label="Next week"
+            disabled={weekStart >= currentWeek}
+            onClick={() => setWeekStart(addDays(weekStart, 7))}
+            className="p-2 rounded-full border border-neutral-200 hover:border-[#171717] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <ChevronRight className="w-4 h-4" />
+          </button>
+          {weekStart !== currentWeek && (
+            <button type="button" onClick={() => setWeekStart(currentWeek)} className={smallButton}>
+              This week
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Feedback Alerts */}
+      {error && !showAdd && (
+        <div role="alert" className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-[#E91D27] flex items-center justify-between gap-3">
+          <span>{error}</span>
+          <button type="button" aria-label="Dismiss error" onClick={() => setError(null)} className="cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+      {notice && (
+        <div role="status" className="rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-sm text-emerald-800 flex items-center justify-between gap-3">
+          <span>{notice}</span>
+          <button type="button" aria-label="Dismiss message" onClick={() => setNotice(null)} className="cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* A failed load for another week must not leave the old week's sheet on screen. */}
+      {!sheet || (!loading && sheet.week_start !== weekStart) ? (
+        <div className="bg-white rounded-2xl border border-neutral-200/90 p-10 text-center text-sm text-neutral-500">
+          {loading ? "Loading timesheet..." : "No timesheet to show."}
+        </div>
+      ) : (
+        <div aria-busy={loading} className={`space-y-6 transition-opacity ${loading ? "opacity-60" : ""}`}>
+          {/* Status strip */}
+          <div className="bg-white rounded-2xl border border-neutral-200/90 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <span className="font-semibold px-2.5 py-0.5 rounded-full bg-neutral-100 text-[#171717]">
+                {STATUS_LABELS[sheet.status]}
+              </span>
+              <span className="text-neutral-500">
+                Week total <span className="font-semibold text-[#171717] tabular-nums">{weekTotal}h</span>
+              </span>
+              {!editable && <span className="text-neutral-500">This timesheet is read-only.</span>}
+              {loading && (
+                <span role="status" className="text-neutral-500">
+                  Refreshing...
+                </span>
+              )}
+            </div>
+            {editable && (
+              <button
+                type="button"
+                onClick={openAddForm}
+                disabled={busy}
+                className="inline-flex items-center justify-center gap-2 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-5 py-2.5 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Plus className="w-4 h-4" />
+                Add a line
+              </button>
+            )}
+          </div>
+
+          {sheet.status === "returned" && sheet.return_reason && (
+            <div className="rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 text-sm text-amber-800">
+              Returned for changes: {sheet.return_reason}
+            </div>
+          )}
+
+          {/* Week grid */}
+          <div className="bg-white rounded-2xl border border-neutral-200/90 overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-neutral-500">
+                  <th scope="col" className="text-left font-semibold px-4 py-3 min-w-56">Line</th>
+                  {days.map((d) => (
+                    <th
+                      key={d.day}
+                      scope="col"
+                      className={`font-semibold px-2 py-3 text-center align-top min-w-16 ${
+                        dayProblems[d.day] ? "bg-red-50 text-[#E91D27]" : ""
+                      }`}
+                    >
+                      {dayLabel(d.day)}
+                      {dayProblems[d.day]?.map((f) => (
+                        <div key={f} className="mt-1 text-[10px] font-semibold leading-tight">
+                          {DAY_PROBLEM_LABELS[f] ?? f}
+                        </div>
+                      ))}
+                    </th>
+                  ))}
+                  <th scope="col" className="text-right font-semibold px-4 py-3">
+                    <span className="sr-only">Actions</span>
+                  </th>
+                </tr>
+              </thead>
+
+              {sheet.groups.map((g) => {
+                return (
+                  <tbody key={g.project_id ?? "internal"} className="border-t border-neutral-200">
+                    <tr className="bg-neutral-50">
+                      <th scope="rowgroup" colSpan={days.length + 2} className="text-left px-4 py-2 font-bold text-[#171717]">
+                        {g.name}
+                      </th>
+                    </tr>
+                    {g.lines.length === 0 && (
+                      <tr>
+                        <td colSpan={days.length + 2} className="px-4 py-2 text-neutral-400">
+                          No lines.
+                        </td>
+                      </tr>
+                    )}
+                    {g.lines.map((ln) => {
+                      const isEditing = editing?.id === ln.id;
+                      const askAttend = ln.status === "suggested" && ln.flags.includes("did_you_attend");
+                      const removed = ln.status === "removed";
+                      return (
+                        <tr key={ln.id} className="border-t border-neutral-100">
+                          <td className={`px-4 py-2 align-top ${removed ? "opacity-50" : ""}`}>
+                            <div className="font-semibold text-[#171717]">{ln.type}</div>
+                            <div className="flex flex-wrap gap-1 mt-1">
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-neutral-100 text-neutral-600">
+                                {sourceLabel(ln)}
+                              </span>
+                              {removed ? (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-neutral-100 text-neutral-600">
+                                  removed
+                                </span>
+                              ) : (
+                                ln.status !== "suggested" && ln.source !== "manual" && (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700">
+                                    confirmed
+                                  </span>
+                                )
+                              )}
+                              {ln.flags.map((f) => (
+                                <span key={f} className="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                                  {FLAG_LABELS[f] ?? f}
+                                </span>
+                              ))}
+                            </div>
+                            {ln.note && <div className="text-neutral-500 mt-1">{ln.note}</div>}
+                            {ln.evidence_ids.length > 0 && (
+                              <button
+                                type="button"
+                                aria-expanded={openEvidence === ln.id}
+                                aria-controls={`line-evidence-${ln.id}`}
+                                onClick={() => setOpenEvidence(openEvidence === ln.id ? null : ln.id)}
+                                className="mt-1 text-[11px] font-semibold text-neutral-600 underline hover:text-[#171717] cursor-pointer"
+                              >
+                                {openEvidence === ln.id ? "Hide" : "Show"} evidence ({ln.evidence_ids.length})
+                              </button>
+                            )}
+                            {openEvidence === ln.id && (
+                              <ul id={`line-evidence-${ln.id}`} className="mt-1 space-y-1">
+                                {evidence
+                                  .filter((ev) => ln.evidence_ids.includes(ev.id))
+                                  .map((ev) => (
+                                    <li key={ev.id} className="text-neutral-600">
+                                      <span className="font-semibold capitalize">{ev.source}</span>
+                                      <span className="tabular-nums"> · {whenLabel(ev.occurred_at)}</span>
+                                      {ev.detail && <span> · {ev.detail}</span>}
+                                    </li>
+                                  ))}
+                              </ul>
+                            )}
+                          </td>
+                          {days.map((d) => (
+                            <td key={d.day} className={`px-2 py-2 text-center tabular-nums align-top ${removed ? "opacity-50" : ""}`}>
+                              {d.day !== ln.day ? null : isEditing ? (
+                                <form id={`edit-${ln.id}`} onSubmit={saveHours}>
+                                  <input
+                                    type="number"
+                                    step={0.25}
+                                    min={0}
+                                    max={24}
+                                    required
+                                    autoFocus
+                                    aria-label={`Hours for ${ln.type} on ${dayLabel(ln.day)}`}
+                                    value={editing.value}
+                                    onChange={(e) => setEditing({ id: ln.id, value: e.target.value })}
+                                    onKeyDown={(e) => e.key === "Escape" && setEditing(null)}
+                                    className="w-16 rounded-lg border border-neutral-300 px-1.5 py-1 text-xs text-center focus:outline-none focus:border-[#171717]"
+                                  />
+                                </form>
+                              ) : (
+                                <span className={`font-semibold text-[#171717] ${removed ? "line-through" : ""}`}>{ln.hours}</span>
+                              )}
+                            </td>
+                          ))}
+                          <td className="px-4 py-2 text-right whitespace-nowrap align-top">
+                            {editable && (
+                              <div className="inline-flex gap-1.5">
+                                {isEditing ? (
+                                  <>
+                                    <button type="submit" form={`edit-${ln.id}`} disabled={busy} className={smallButton}>
+                                      Save
+                                    </button>
+                                    <button type="button" onClick={() => setEditing(null)} className={smallButton}>
+                                      Cancel
+                                    </button>
+                                  </>
+                                ) : removed ? (
+                                  <button type="button" disabled={busy} onClick={() => void patchLine(ln.id, { status: "confirmed" })} className={smallButton}>
+                                    Restore
+                                  </button>
+                                ) : askAttend ? (
+                                  <>
+                                    <button type="button" disabled={busy} onClick={() => void patchLine(ln.id, { status: "confirmed" })} className={smallButton}>
+                                      Yes, attended
+                                    </button>
+                                    <button type="button" disabled={busy} onClick={() => void patchLine(ln.id, { status: "removed" })} className={smallButton}>
+                                      No
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    {ln.status === "suggested" && (
+                                      <button type="button" disabled={busy} onClick={() => void patchLine(ln.id, { status: "confirmed" })} className={smallButton}>
+                                        Confirm
+                                      </button>
+                                    )}
+                                    <button type="button" disabled={busy} onClick={() => setEditing({ id: ln.id, value: String(ln.hours) })} className={smallButton}>
+                                      Edit hours
+                                    </button>
+                                    <button type="button" disabled={busy} onClick={() => void patchLine(ln.id, { status: "removed" })} className={smallButton}>
+                                      Remove
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                );
+              })}
+
+              <tfoot className="border-t-2 border-neutral-200">
+                <tr>
+                  <th scope="row" className="text-left px-4 py-2 font-bold text-[#171717]">Day total / cap</th>
+                  {days.map((d) => (
+                    <td
+                      key={d.day}
+                      className={`px-2 py-2 text-center tabular-nums ${
+                        d.total_hours > d.cap_hours ? "text-[#E91D27] font-bold" : "text-[#171717]"
+                      }`}
+                    >
+                      {d.total_hours} / {d.cap_hours}
+                    </td>
+                  ))}
+                  <td className="px-4 py-2 text-right font-bold tabular-nums">{weekTotal}h</td>
+                </tr>
+                <tr className="bg-amber-50">
+                  <th scope="row" className="text-left px-4 py-2 font-bold text-amber-800">Unassigned</th>
+                  {days.map((d) => (
+                    <td
+                      key={d.day}
+                      className={`px-2 py-2 text-center tabular-nums ${
+                        d.unassigned_hours > 0 ? "font-bold text-amber-800" : "text-neutral-400"
+                      }`}
+                    >
+                      {d.unassigned_hours > 0 ? d.unassigned_hours : "–"}
+                    </td>
+                  ))}
+                  <td />
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+
+          {/* Submit */}
+          {editable && (
+            <div className="bg-white rounded-2xl border border-neutral-200/90 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <label className="flex items-center gap-2 text-xs text-neutral-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={acknowledge}
+                  onChange={(e) => setAcknowledge(e.target.checked)}
+                  className="w-4 h-4 accent-[#171717]"
+                />
+                Acknowledge short days (some days are under my daily hours and that is correct)
+              </label>
+              <button
+                type="button"
+                onClick={() => void submit()}
+                disabled={busy}
+                className="inline-flex items-center justify-center gap-2 rounded-full bg-[#E91D27] hover:bg-[#171717] text-white text-xs font-semibold px-5 py-2.5 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Send className="w-4 h-4" />
+                Submit timesheet
+              </button>
+            </div>
+          )}
+
+          {/* Evidence panel */}
+          <div className="bg-white rounded-2xl border border-neutral-200/90 overflow-hidden">
+            <div className="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-neutral-200">
+              <div>
+                <h2 className="font-display text-base font-bold text-[#171717]">This week's evidence</h2>
+                <p className="text-xs text-neutral-500 mt-0.5">
+                  Only you see these details. Place unmatched items on a project, mark them Internal or dismiss them.
+                </p>
+              </div>
+              <label className={`${smallButton} inline-flex items-center gap-1.5 focus-within:ring-2 focus-within:ring-[#171717]`}>
+                <Upload className="w-3.5 h-3.5" />
+                Import calendar (.ics)
+                <input
+                  type="file"
+                  accept=".ics,text/calendar"
+                  disabled={busy}
+                  onChange={importCalendar}
+                  className="sr-only"
+                />
+              </label>
+            </div>
+
+            {evidence.length === 0 ? (
+              <div className="p-8 text-center text-xs text-neutral-500">No evidence for this week.</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="text-neutral-500 border-b border-neutral-100">
+                      <th scope="col" className="text-left font-semibold px-4 py-2">Source</th>
+                      <th scope="col" className="text-left font-semibold px-4 py-2">Time</th>
+                      <th scope="col" className="text-left font-semibold px-4 py-2">Detail</th>
+                      <th scope="col" className="text-left font-semibold px-4 py-2">Project</th>
+                      <th scope="col" className="text-right font-semibold px-4 py-2">
+                        <span className="sr-only">Actions</span>
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {evidence.map((ev) => {
+                      const open = ev.match_status === "needs_project" || ev.match_status === "ambiguous";
+                      const choice = assignChoice[ev.id] ?? "";
+                      return (
+                        <tr key={ev.id} className="border-t border-neutral-100 align-top">
+                          <td className="px-4 py-2 whitespace-nowrap">
+                            <span className="font-semibold text-[#171717] capitalize">{ev.source}</span>
+                            <span className="text-neutral-500"> · {ev.event_type.replace("_", " ")}</span>
+                            {ev.is_demo && (
+                              <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-neutral-100 text-neutral-600">
+                                demo
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-4 py-2 whitespace-nowrap tabular-nums">
+                            {whenLabel(ev.occurred_at)}
+                            {ev.ends_at && ` – ${timeLabel(ev.ends_at)}`}
+                          </td>
+                          <td className="px-4 py-2 text-neutral-700">
+                            {ev.detail}
+                            {ev.resource_ref && <div className="text-neutral-400 font-mono">{ev.resource_ref}</div>}
+                          </td>
+                          <td className="px-4 py-2 whitespace-nowrap">
+                            {ev.match_status === "matched" ? (
+                              projectName(ev.project_id)
+                            ) : (
+                              <span className={open ? "text-amber-800 font-semibold" : "text-neutral-400"}>
+                                {MATCH_LABELS[ev.match_status]}
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-4 py-2 text-right whitespace-nowrap">
+                            {open && (
+                              <div className="inline-flex items-center gap-1.5">
+                                {projectOptions.length > 0 && (
+                                  <>
+                                    <select
+                                      aria-label="Project for this evidence"
+                                      value={choice}
+                                      onChange={(e) => setAssignChoice({ ...assignChoice, [ev.id]: e.target.value })}
+                                      className="px-2 py-1 rounded-full border border-neutral-200 text-[11px] bg-white focus:outline-none focus:border-[#171717]"
+                                    >
+                                      <option value="">Choose project</option>
+                                      {projectOptions.map((p) => (
+                                        <option key={p.id} value={p.id}>
+                                          {p.name}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <button
+                                      type="button"
+                                      disabled={busy || !choice}
+                                      onClick={() => void assignEvidence(ev.id, { project_id: choice })}
+                                      className={smallButton}
+                                    >
+                                      Assign
+                                    </button>
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void assignEvidence(ev.id, { internal: true })}
+                                  className={smallButton}
+                                >
+                                  Mark Internal
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void assignEvidence(ev.id, { dismiss: true })}
+                                  className={smallButton}
+                                >
+                                  Dismiss
+                                </button>
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Manual line modal */}
+      {showAdd && sheet && (
+        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="add-line-title"
+            onKeyDown={(e) => e.key === "Escape" && setShowAdd(false)}
+            className="bg-white rounded-2xl border border-neutral-200 max-w-xl w-full p-6 max-h-[90vh] overflow-y-auto shadow-xl"
+          >
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h2 id="add-line-title" className="font-display text-lg font-bold text-[#171717]">
+                  Add a line
+                </h2>
+                <p className="text-xs text-neutral-500 mt-0.5">
+                  For work with no activity behind it, such as training or knowledge transfer.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => setShowAdd(false)}
+                className="p-1.5 rounded-full hover:bg-neutral-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {error && (
+              <div role="alert" className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-[#E91D27] mb-4">
+                {error}
+              </div>
+            )}
+
+            <form onSubmit={addLine} className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="line-project" className="block text-xs font-semibold text-neutral-700 mb-1">
+                    Project
+                  </label>
+                  <select
+                    id="line-project"
+                    autoFocus
+                    value={form.project_id}
+                    onChange={(e) => setForm({ ...form, project_id: e.target.value })}
+                    className={`${inputClass} bg-white`}
+                  >
+                    <option value="">Internal</option>
+                    {projectOptions.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="line-type" className="block text-xs font-semibold text-neutral-700 mb-1">
+                    Type *
+                  </label>
+                  <input
+                    id="line-type"
+                    type="text"
+                    required
+                    minLength={2}
+                    maxLength={64}
+                    list="line-type-suggestions"
+                    placeholder="e.g. training"
+                    value={form.type}
+                    onChange={(e) => setForm({ ...form, type: e.target.value })}
+                    className={inputClass}
+                  />
+                  <datalist id="line-type-suggestions">
+                    {LINE_TYPE_SUGGESTIONS.map((t) => (
+                      <option key={t} value={t} />
+                    ))}
+                  </datalist>
+                </div>
+                <div>
+                  <label htmlFor="line-day" className="block text-xs font-semibold text-neutral-700 mb-1">
+                    Day *
+                  </label>
+                  <select
+                    id="line-day"
+                    required
+                    value={form.day}
+                    onChange={(e) => setForm({ ...form, day: e.target.value })}
+                    className={`${inputClass} bg-white`}
+                  >
+                    <option value="" disabled>
+                      Choose a day
+                    </option>
+                    {days.map((d) => (
+                      <option key={d.day} value={d.day} disabled={!canLog(d)}>
+                        {dayLabel(d.day)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="line-hours" className="block text-xs font-semibold text-neutral-700 mb-1">
+                    Hours *
+                  </label>
+                  <input
+                    id="line-hours"
+                    type="number"
+                    required
+                    step={0.25}
+                    min={0.25}
+                    max={24}
+                    value={form.hours}
+                    onChange={(e) => setForm({ ...form, hours: e.target.value })}
+                    className={inputClass}
+                  />
+                </div>
+              </div>
+              <div>
+                <label htmlFor="line-note" className="block text-xs font-semibold text-neutral-700 mb-1">
+                  Note
+                </label>
+                <textarea
+                  id="line-note"
+                  rows={2}
+                  maxLength={500}
+                  value={form.note}
+                  onChange={(e) => setForm({ ...form, note: e.target.value })}
+                  className={inputClass}
+                />
+              </div>
+              {projectOptions.length === 0 && (
+                <p className="text-[11px] text-neutral-500">
+                  You are not on a project this week, so hours go to Internal.
+                </p>
+              )}
+              <div className="flex justify-end gap-2">
+                <button type="button" onClick={() => setShowAdd(false)} className={smallButton}>
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="inline-flex items-center gap-2 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-5 py-2 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Plus className="w-4 h-4" />
+                  Add line
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

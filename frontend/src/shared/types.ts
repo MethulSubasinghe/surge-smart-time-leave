@@ -37,7 +37,6 @@ export interface UserCapabilities {
   can_submit_account_requests: boolean;
   can_review_account_requests: boolean;
   can_run_security_ops: boolean;
-  can_manage_integrations: boolean;
   can_view_audit_logs: boolean;
   can_view_full_directory: boolean;
   can_export_payroll: boolean;
@@ -45,6 +44,7 @@ export interface UserCapabilities {
   can_create_projects: boolean;
   can_approve_projects: boolean;
   can_view_projects: boolean;
+  can_review_access_requests: boolean;
 }
 
 export interface User {
@@ -75,7 +75,6 @@ export interface User {
 
 export interface TokenResponse {
   access_token: string;
-  refresh_token: string;
   token_type: string;
   expires_in: number;
   user: User;
@@ -161,7 +160,7 @@ export const EMPLOYMENT_DEFAULTS: Record<EmploymentType, { hours: number; label:
   consultant: { hours: 40, label: "Consultant", paidLeave: false },
 };
 
-export type ProjectStatus = "pending_approval" | "active" | "rejected" | "cancelled";
+export type ProjectStatus = "pending_approval" | "active" | "rejected" | "cancelled" | "closed";
 
 export interface ProjectManagerOption {
   id: string;
@@ -170,6 +169,13 @@ export interface ProjectManagerOption {
   department_code: DepartmentCode;
   department_name: string;
   weekly_capacity_hours: number;
+}
+
+// GET /api/projects/mine: projects the caller is a member of on a date.
+export interface ProjectBrief {
+  id: string;
+  code: string;
+  name: string;
 }
 
 export interface Project {
@@ -196,104 +202,244 @@ export interface Project {
   reviewed_at?: string | null;
   created_at: string;
   updated_at: string;
-  member_count: number;
-  pending_access_request_count: number;
 }
 
-export type WorktoolProvider = "jira" | "github" | "google_calendar" | "outlook_calendar";
-export type ConnectionStatus = "disconnected" | "connected" | "error";
+export type MembershipStatus = "active" | "ended";
 
-export interface OrgConnection {
-  provider: WorktoolProvider;
-  display_name: string;
-  status: ConnectionStatus;
-  base_url: string;
-  organization_name: string;
-  account_email: string;
-  auth_mode: "api_token" | "oauth2" | "service_account";
-  has_secret: boolean;
-  secret_hint: string;
-  has_secondary_secret: boolean;
-  secondary_secret_hint: string;
-  config_json: Record<string, unknown>;
-  connected_by_user_id?: string | null;
-  connected_by_name?: string | null;
-  last_tested_at?: string | null;
-  last_test_status: string;
-  last_test_message: string;
-  updated_at?: string | null;
-}
-
-export interface OrgConnectionPublicStatus {
-  provider: WorktoolProvider;
-  display_name: string;
-  status: ConnectionStatus;
-  target_label: string;
-  discovered_resources: string[];
-}
-
-export interface ConnectionTestResult {
-  provider: WorktoolProvider;
-  reachable: boolean;
-  status: ConnectionStatus;
-  message: string;
-  discovered_resources: string[];
-  tested_at: string;
-}
-
-export interface SectorEmployeeOption {
-  id: string;
-  email: string;
-  full_name: string;
-  role: UserRole;
-  department_code: DepartmentCode;
-  department_name: string;
-  employment_type: EmploymentType;
-  weekly_capacity_hours: number;
-}
-
-export interface ProjectMember {
+export interface ProjectMembership {
   id: string;
   project_id: string;
   user_id: string;
   user_name: string;
   user_email: string;
-  user_role: UserRole;
-  employment_type: EmploymentType;
-  weekly_capacity_hours: number;
-  role_on_project: string;
-  assigned_by_user_id: string;
-  assigned_by_name: string;
-  is_active: boolean;
-  assigned_at: string;
+  start_date: string;
+  end_date?: string | null;
+  status: MembershipStatus;
+  created_by_user_id: string;
+  created_at: string;
 }
 
-export type ResourceAccessLevel = "read" | "write" | "admin";
-export type ResourceAccessStatus = "pending" | "granted" | "rejected" | "revoked" | "cancelled";
+export type ResourceKind =
+  | "jira_project"
+  | "github_repo"
+  | "slack_channel"
+  | "workspace"
+  | "test_environment"
+  | "design_file";
 
-export interface ResourceAccessRequest {
+export const RESOURCE_KIND_LABELS: Record<ResourceKind, string> = {
+  jira_project: "Jira project",
+  github_repo: "GitHub repo",
+  slack_channel: "Slack channel",
+  workspace: "Workspace",
+  test_environment: "Test environment",
+  design_file: "Design file",
+};
+
+export type ResourceStatus = "active" | "retired";
+
+export interface ProjectResource {
   id: string;
   project_id: string;
+  kind: ResourceKind;
+  ref: string;
+  status: ResourceStatus;
+  created_by_user_id: string;
+  created_at: string;
+}
+
+export type AccessRequestStatus = "pending" | "approved" | "rejected" | "cancelled";
+
+export interface AccessRequest {
+  id: string;
+  type: "grant" | "revoke";
+  status: AccessRequestStatus;
+  project_id: string;
   project_code: string;
-  project_name: string;
-  department_code: DepartmentCode;
-  department_name: string;
+  resource_id: string;
+  resource_kind: ResourceKind;
+  resource_ref: string;
   target_user_id: string;
   target_user_name: string;
-  target_user_email: string;
-  requested_by_pm_id: string;
-  requested_by_pm_name: string;
-  reviewed_by_it_id?: string | null;
-  reviewed_by_it_name?: string | null;
-  provider: WorktoolProvider;
-  resource_identifier: string;
-  access_level: ResourceAccessLevel;
-  external_username: string;
-  justification: string;
-  status: ResourceAccessStatus;
-  worktool_sync_status: string;
-  worktool_sync_detail: string;
+  requested_by_user_id: string;
+  requested_by_name: string;
+  reviewed_by_user_id?: string | null;
+  reason: string;
   review_note: string;
+  expires_at?: string | null;
   created_at: string;
   reviewed_at?: string | null;
+  account_linked: boolean; // false on an approved GitHub/Jira grant = waiting for the person to connect
+}
+
+// ---------- Timesheets (backend/app/modules/timesheets/schemas.py) ----------
+
+export type TimesheetStatus = "draft" | "submitted" | "pm_approved" | "approved" | "returned";
+export type TimesheetLineSource = "calendar" | "jira" | "github" | "app" | "manual";
+export type TimesheetLineStatus = "suggested" | "confirmed" | "edited" | "removed";
+
+export interface TimesheetLine {
+  id: string;
+  day: string;
+  project_id: string | null;
+  type: string;
+  hours: number;
+  source: TimesheetLineSource;
+  status: TimesheetLineStatus;
+  was_hours: number | null;
+  note: string;
+  evidence_ids: string[];
+  flags: string[]; // did_you_attend | weak | overlap | estimate
+}
+
+export interface TimesheetDay {
+  day: string;
+  cap_hours: number;
+  total_hours: number;
+  unassigned_hours: number;
+}
+
+export interface TimesheetGroup {
+  project_id: string | null; // null = Internal
+  name: string;
+  lines: TimesheetLine[];
+}
+
+export interface Timesheet {
+  id: string;
+  user_id: string;
+  week_start: string;
+  status: TimesheetStatus;
+  submitted_at: string | null;
+  return_reason: string;
+  days: TimesheetDay[];
+  groups: TimesheetGroup[];
+}
+
+// Body of the submit 422: per-day problems.
+export interface TimesheetSubmitProblems {
+  message: string;
+  days: { day: string; flags: string[] }[]; // over_cap | unanswered_meeting | unassigned
+}
+
+// ---------- Evidence (backend/app/modules/integrations/schemas.py) ----------
+
+export type EvidenceMatchStatus = "matched" | "needs_project" | "ambiguous" | "dismissed" | "internal";
+
+export interface Evidence {
+  id: string;
+  external_event_id: string;
+  source: "github" | "jira" | "calendar" | "app";
+  event_type: "commit" | "pull_request" | "review" | "issue_transition" | "meeting" | "app_action";
+  external_actor: string;
+  resource_ref: string;
+  occurred_at: string;
+  ends_at: string | null;
+  response: string | null;
+  status_from: string | null;
+  status_to: string | null;
+  detail: string;
+  project_id: string | null;
+  match_status: EvidenceMatchStatus;
+  is_demo: boolean;
+}
+
+// GET /api/integrations/sources/me: the employee's own view of each source.
+export interface SourceInfo {
+  source: Exclude<Evidence["source"], "app">; // app activity has no source switch of its own
+  enabled: boolean;
+  fields_collected: string[];
+  purpose: string;
+  last_import_at: string | null;
+  has_demo_data: boolean;
+  connect_available: boolean; // always false for the calendar, which is imported, not connected
+  connected: boolean;
+  handle: string | null;
+}
+
+// GET /api/integrations/unknown-accounts (IT only): counts, nothing else.
+export interface UnknownAccountCount {
+  day: string;
+  source: Evidence["source"];
+  count: number;
+}
+
+// GET /api/external-identities?user_id= (IT only).
+export interface ExternalIdentity {
+  id: string;
+  user_id: string;
+  provider: "github" | "jira";
+  handle: string;
+  email: string | null;
+  status: "linked" | "revoked";
+  created_at: string;
+}
+
+export interface CalendarImportResult {
+  imported: number;
+  updated: number;
+  unchanged: number;
+  skipped_cancelled: number;
+  skipped_all_day: number;
+  skipped_declined: number;
+  skipped_not_invited: number;
+  skipped_no_end: number;
+  skipped_invalid: number;
+}
+
+// ---------- Approvals (timesheets/schemas.py) ----------
+// Approver view: hours, notes and source labels only. No evidence ids or `detail`.
+
+export interface ApprovalLine {
+  day: string;
+  type: string;
+  hours: number;
+  source_label: string; // from activity | edited (was Xh) | manual
+  note: string;
+  flags: string[];
+}
+
+export interface ApprovalGroup {
+  project_id: string | null; // null = Internal
+  name: string;
+  lines: ApprovalLine[];
+}
+
+export interface Approval {
+  id: string;
+  timesheet_id: string;
+  stage: "project" | "final";
+  user_id: string;
+  employee_name: string;
+  week_start: string;
+  status: TimesheetStatus;
+  submitted_at: string | null;
+  groups: ApprovalGroup[];
+}
+
+export interface ApprovalDecision {
+  id: string;
+  decision: string;
+  timesheet_id: string;
+  timesheet_status: TimesheetStatus;
+}
+
+// Approver view of a person's week (integrations/schemas.py): booleans only, never event detail.
+export interface EvidencePresence {
+  user_id: string;
+  week_start: string;
+  projects: { project_id: string; project_code: string; days: { day: string; has_evidence: boolean }[] }[];
+}
+
+// ---------- Notifications (notifications/schemas.py) ----------
+
+export interface Notification {
+  id: string;
+  event: string;
+  ref_type: string;
+  ref_id: string;
+  message: string;
+  link: string; // a tab name: projects | access_requests | timesheet | approvals
+  read_at: string | null;
+  created_at: string;
 }

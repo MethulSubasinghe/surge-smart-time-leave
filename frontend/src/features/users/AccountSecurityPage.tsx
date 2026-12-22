@@ -4,6 +4,7 @@ import {
   EyeOff,
   KeyRound,
   Laptop,
+  Link2,
   LogOut,
   ShieldAlert,
   SlidersHorizontal,
@@ -19,22 +20,72 @@ import {
   ROLE_LABELS,
   type PrivacySettings,
   type SessionInfo,
+  type SourceInfo,
 } from "../../shared/types";
 import { useAuth } from "../auth/AuthContext";
+
+const TOOL_NAMES: Record<string, string> = { github: "GitHub", jira: "Jira" };
+const CONNECTING_KEY = "surge_connecting"; // the error redirect names no tool, so remember which one we started
+
+const CONNECT_ERRORS: Record<string, (tool: string) => string> = {
+  state: () => "The connection took too long or was started in another browser. Please try again.",
+  denied: (tool) => `${tool} was not connected because the sign-in was cancelled.`,
+  exchange: (tool) => `We could not confirm your ${tool} account. Please try again later.`,
+  inactive: (tool) => `That ${tool} account is not active. Use your active work account.`,
+  taken: (tool) => `That ${tool} account is already linked to someone else. Ask IT.`,
+  mismatch: (tool) => `You already have a different ${tool} account linked. Ask IT to change it.`,
+  user_inactive: () => "Your Surge account is not active, so nothing was connected.",
+};
+
+// The backend sends the browser back to /?connected=<tool> or /?connect_error=<code> after "Connect".
+// Captured at load and shown once: a later re-render or remount must not lose or repeat it.
+const LOAD_SEARCH = window.location.search;
+let connectResultShown = false;
+
+function readConnectResult(): { message: string | null; error: string | null } {
+  if (connectResultShown) return { message: null, error: null };
+  const search = new URLSearchParams(LOAD_SEARCH);
+  const connected = search.get("connected");
+  const failed = search.get("connect_error");
+  if (connected && Object.hasOwn(TOOL_NAMES, connected)) {
+    return { message: `${TOOL_NAMES[connected]} account connected.`, error: null };
+  }
+  if (failed) {
+    const pending = sessionStorage.getItem(CONNECTING_KEY) ?? "";
+    const tool = Object.hasOwn(TOOL_NAMES, pending) ? TOOL_NAMES[pending] : "tool";
+    return { message: null, error: (Object.hasOwn(CONNECT_ERRORS, failed) ? CONNECT_ERRORS[failed] : CONNECT_ERRORS.exchange)(tool) };
+  }
+  return { message: null, error: null };
+}
 
 export const AccountSecurityPage: React.FC = () => {
   const { user, refreshUser, logout, logoutAll } = useAuth();
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [privacy, setPrivacy] = useState<PrivacySettings | null>(user?.privacy ?? null);
   const [savingPrivacy, setSavingPrivacy] = useState(false);
+  const [sources, setSources] = useState<SourceInfo[]>([]);
+  const [sourcesError, setSourcesError] = useState<string | null>(null);
+  const [connecting, setConnecting] = useState<SourceInfo["source"] | null>(null);
 
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [pwSaving, setPwSaving] = useState(false);
 
-  const [message, setMessage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [connectResult] = useState(readConnectResult);
+  const [message, setMessage] = useState<string | null>(connectResult.message);
+  const [error, setError] = useState<string | null>(connectResult.error);
+
+  useEffect(() => {
+    // Show the connect result once: drop it from the address bar so a reload does not repeat it.
+    connectResultShown = true;
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has("connected") && !url.searchParams.has("connect_error")) return;
+    url.searchParams.delete("connected");
+    url.searchParams.delete("connect_error");
+    window.history.replaceState(null, "", url);
+    sessionStorage.removeItem(CONNECTING_KEY);
+  }, []);
 
   const loadSessions = useCallback(async () => {
     try {
@@ -44,6 +95,20 @@ export const AccountSecurityPage: React.FC = () => {
       setSessions([]);
     }
   }, []);
+
+  const loadSources = useCallback(async () => {
+    try {
+      setSources(await apiRequest<SourceInfo[]>("/api/integrations/sources/me"));
+      setSourcesError(null);
+    } catch (err) {
+      setSources([]);
+      setSourcesError(err instanceof ApiError ? err.detail : "Unable to load where your suggestions come from.");
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSources();
+  }, [loadSources]);
 
   useEffect(() => {
     void loadSessions();
@@ -65,12 +130,31 @@ export const AccountSecurityPage: React.FC = () => {
         body: JSON.stringify({ [key]: value }),
       });
       setPrivacy(updated);
-      await refreshUser();
+      await Promise.all([refreshUser(), loadSources()]);
       setMessage("Privacy preferences saved.");
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : "Failed to update privacy setting.");
     } finally {
       setSavingPrivacy(false);
+    }
+  };
+
+  const handleConnect = async (provider: SourceInfo["source"]) => {
+    if (connecting) return;
+    setError(null);
+    setMessage(null);
+    setConnecting(provider);
+    try {
+      const { authorize_url } = await apiRequest<{ authorize_url: string }>(
+        `/api/integrations/${provider}/connect`,
+        { method: "POST" }
+      );
+      sessionStorage.setItem(CONNECTING_KEY, provider);
+      // A full page navigation: the provider's sign-in page cannot run inside the app.
+      window.location.assign(authorize_url);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : `Could not start connecting ${TOOL_NAMES[provider]}.`);
+      setConnecting(null); // on success the page is leaving, so the button stays disabled
     }
   };
 
@@ -221,7 +305,7 @@ export const AccountSecurityPage: React.FC = () => {
                     [
                       "timesheet_suggestions_enabled",
                       "Enable Pre-filled Timesheet Suggestions",
-                      "Master switch for Part 2 Worktool activity suggestions.",
+                      "Master switch for suggested timesheet lines from your work tools and in-app work.",
                     ],
                     [
                       "calendar_enabled",
@@ -257,8 +341,12 @@ export const AccountSecurityPage: React.FC = () => {
                     </div>
                     <button
                       type="button"
-                      disabled={savingPrivacy}
-                      onClick={() => void handleTogglePrivacy(field, !privacy[field])}
+                      role="switch"
+                      aria-checked={privacy[field]}
+                      aria-label={title}
+                      // aria-disabled, not disabled: disabling the focused switch drops keyboard focus to the page (NFR-19).
+                      aria-disabled={savingPrivacy}
+                      onClick={() => !savingPrivacy && void handleTogglePrivacy(field, !privacy[field])}
                       className={`relative inline-flex h-6 w-11 shrink-0 rounded-full transition-colors cursor-pointer ${
                         privacy[field] ? "bg-[#E91D27]" : "bg-neutral-200"
                       }`}
@@ -273,6 +361,100 @@ export const AccountSecurityPage: React.FC = () => {
                 ))}
               </div>
             </div>
+          )}
+
+          {/* Tool accounts: the person connects their own GitHub / Jira account once (OAuth) */}
+          {sources.some((src) => src.source !== "calendar") && (
+            <section aria-labelledby="tool-accounts-title" className="bg-white rounded-2xl border border-neutral-200/90 p-6">
+              <div className="flex items-center gap-2 mb-1">
+                <Link2 className="w-4 h-4 text-[#E91D27]" />
+                <h2 id="tool-accounts-title" className="font-display text-base font-bold text-[#171717]">
+                  Tool accounts
+                </h2>
+              </div>
+              <p className="text-xs text-neutral-500 mb-4">
+                Connect your own work accounts so your GitHub and Jira activity is recognised as yours.
+              </p>
+              <ul className="divide-y divide-neutral-100">
+                {sources
+                  .filter((src) => src.source !== "calendar")
+                  .map((src) => {
+                    const tool = TOOL_NAMES[src.source];
+                    return (
+                      <li key={src.source} className="py-3 flex flex-wrap items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-[#171717]">{tool}</div>
+                          {src.connected && src.handle && (
+                            <div className="text-xs font-mono text-neutral-600 truncate">{src.handle}</div>
+                          )}
+                        </div>
+                        {src.connected ? (
+                          <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700">
+                            <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            Connected
+                          </span>
+                        ) : src.connect_available ? (
+                          <button
+                            type="button"
+                            // aria-disabled, not disabled: keeps keyboard focus on the button if the request fails (NFR-19).
+                            aria-disabled={connecting !== null}
+                            onClick={() => void handleConnect(src.source)}
+                            className="rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-4 py-2 transition-colors cursor-pointer aria-disabled:opacity-50 aria-disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E91D27] focus-visible:ring-offset-2"
+                          >
+                            {connecting === src.source ? `Connecting ${tool}...` : `Connect ${tool}`}
+                          </button>
+                        ) : (
+                          <span className="text-xs text-neutral-500">Not set up yet; IT can link it for you.</span>
+                        )}
+                      </li>
+                    );
+                  })}
+              </ul>
+            </section>
+          )}
+
+          {/* Where suggestions come from (US15-01): read-only, per source */}
+          {(sources.length > 0 || sourcesError) && (
+            <section aria-labelledby="sources-title" className="bg-white rounded-2xl border border-neutral-200/90 p-6">
+              <h2 id="sources-title" className="font-display text-base font-bold text-[#171717] mb-1">
+                Where your suggestions come from
+              </h2>
+              <p className="text-xs text-neutral-500 mb-4">
+                What each work tool sends, why, and when it last sent something. Only you see the details.
+              </p>
+              {sourcesError && (
+                <p role="alert" className="text-xs text-[#E91D27]">{sourcesError}</p>
+              )}
+              <dl className="divide-y divide-neutral-100">
+                {sources.map((src) => (
+                  <div key={src.source} className="py-3 text-xs space-y-1">
+                    <dt className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold text-[#171717]">
+                        {{ github: "GitHub", jira: "Jira", calendar: "Calendar" }[src.source]}
+                      </span>
+                      <span
+                        className={`text-[10px] px-1.5 py-0.5 rounded ${
+                          src.enabled ? "bg-emerald-50 text-emerald-700" : "bg-neutral-100 text-neutral-600"
+                        }`}
+                      >
+                        {src.enabled ? "on" : "off"}
+                      </span>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-neutral-100 text-neutral-600">
+                        {src.has_demo_data ? "demo data" : "live"}
+                      </span>
+                    </dt>
+                    <dd className="text-neutral-600">{src.purpose}</dd>
+                    <dd className="text-neutral-600">
+                      <span className="font-semibold">Fields collected:</span> {src.fields_collected.join(", ")}
+                    </dd>
+                    <dd className="text-neutral-600">
+                      <span className="font-semibold">Last import:</span>{" "}
+                      {src.last_import_at ? new Date(src.last_import_at).toLocaleString() : "never"}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            </section>
           )}
         </div>
 

@@ -88,6 +88,7 @@ export const UserManagementPage: React.FC = () => {
     job_title: "",
     employment_type: "full_time" as EmploymentType,
     weekly_capacity_hours: 40,
+    contract_start_date: "",
     contract_end_date: "",
     reason: "",
   });
@@ -153,10 +154,18 @@ export const UserManagementPage: React.FC = () => {
 
   if (!currentUser) return null;
   const caps = currentUser.capabilities;
+  const modalOpen = showOnboardingModal || !!editingUser || !!lifecycleModal || !!reviewModal || !!unlockTarget || !!resetPwUser;
+  // Dialog handlers share the page error; show it inside the open dialog instead of behind it.
+  const modalError = error && (
+    <div role="alert" className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-[#E91D27] my-3">
+      {error}
+    </div>
+  );
   const pendingCount = requests.filter((r) => r.status === "pending").length;
 
   const openEditModal = (u: User) => {
     setEditingUser(u);
+    setError(null);
     setEditForm({
       full_name: u.full_name,
       job_title: u.job_title,
@@ -179,6 +188,7 @@ export const UserManagementPage: React.FC = () => {
         method: "POST",
         body: JSON.stringify({
           ...onboardingForm,
+          contract_start_date: onboardingForm.contract_start_date || null,
           contract_end_date: onboardingForm.contract_end_date || null,
         }),
       });
@@ -194,6 +204,7 @@ export const UserManagementPage: React.FC = () => {
         job_title: "",
         employment_type: "full_time",
         weekly_capacity_hours: 40,
+        contract_start_date: "",
         contract_end_date: "",
         reason: "",
       });
@@ -414,7 +425,10 @@ export const UserManagementPage: React.FC = () => {
         {caps.can_submit_account_requests && (
           <button
             type="button"
-            onClick={() => setShowOnboardingModal(true)}
+            onClick={() => {
+              setShowOnboardingModal(true);
+              setError(null);
+            }}
             className="inline-flex items-center gap-2 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-sm font-semibold px-5 py-2.5 transition-colors cursor-pointer shrink-0"
           >
             <UserPlus className="w-4 h-4" />
@@ -458,7 +472,7 @@ export const UserManagementPage: React.FC = () => {
         </div>
       )}
 
-      {error && (
+      {error && !modalOpen && (
         <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 flex items-center gap-2">
           <ShieldAlert className="w-4 h-4 shrink-0" />
           {error}
@@ -668,6 +682,7 @@ export const UserManagementPage: React.FC = () => {
                                         requestType: u.is_active ? "deactivation" : "reactivation",
                                       });
                                       setActionReason("");
+                                      setError(null);
                                     }}
                                     title={
                                       u.is_active
@@ -691,6 +706,7 @@ export const UserManagementPage: React.FC = () => {
                                     onClick={() => {
                                       setUnlockTarget(u);
                                       setActionReason("");
+                                      setError(null);
                                     }}
                                     title="IT Unlock account"
                                     className="p-1.5 rounded-lg text-amber-600 hover:bg-amber-50 transition cursor-pointer"
@@ -706,6 +722,7 @@ export const UserManagementPage: React.FC = () => {
                                       onClick={() => {
                                         setResetPwUser(u);
                                         setActionReason("");
+                                        setError(null);
                                       }}
                                       title="IT Reset password"
                                       className="p-1.5 rounded-lg text-neutral-500 hover:text-[#E91D27] hover:bg-red-50 transition cursor-pointer"
@@ -864,6 +881,7 @@ export const UserManagementPage: React.FC = () => {
                             onClick={() => {
                               setReviewModal({ request: req, decision: "approve" });
                               setReviewNote("");
+                              setError(null);
                               setInitialPassword("SurgeWelcome2026!");
                             }}
                             className="inline-flex items-center gap-1.5 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-4 py-2 transition cursor-pointer"
@@ -880,6 +898,7 @@ export const UserManagementPage: React.FC = () => {
                             onClick={() => {
                               setReviewModal({ request: req, decision: "reject" });
                               setReviewNote("");
+                              setError(null);
                             }}
                             className="inline-flex items-center gap-1.5 rounded-full border border-neutral-200 hover:border-red-300 hover:bg-red-50 hover:text-red-700 text-neutral-700 text-xs font-semibold px-4 py-2 transition cursor-pointer"
                           >
@@ -910,19 +929,27 @@ export const UserManagementPage: React.FC = () => {
       {/* ==================== HR ONBOARDING REQUEST MODAL ==================== */}
       {showOnboardingModal && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-neutral-200 w-full max-w-lg p-6 shadow-xl">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="onboarding-title"
+            onKeyDown={(e) => e.key === "Escape" && setShowOnboardingModal(false)}
+            className="bg-white rounded-2xl border border-neutral-200 w-full max-w-lg p-6 shadow-xl"
+          >
             <div className="flex items-center justify-between mb-2">
-              <h2 className="font-display text-lg font-bold text-[#171717]">
+              <h2 id="onboarding-title" className="font-display text-lg font-bold text-[#171717]">
                 HR Onboarding Request &rarr; IT
               </h2>
               <button
                 type="button"
+                aria-label="Close"
                 onClick={() => setShowOnboardingModal(false)}
                 className="p-1 rounded-lg text-neutral-400 hover:text-[#171717] cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
+            {modalError}
             <p className="text-xs text-neutral-500 mb-4">
               Submit verified employee details to IT. IT will review, set initial credentials, and
               provision the account without altering HR&apos;s data.
@@ -931,172 +958,196 @@ export const UserManagementPage: React.FC = () => {
             <form onSubmit={handleSubmitOnboarding} className="space-y-3.5">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-neutral-500 mb-1">Full Name</label>
-                  <input
-                    required
-                    value={onboardingForm.full_name}
-                    onChange={(e) =>
-                      setOnboardingForm({ ...onboardingForm, full_name: e.target.value })
-                    }
-                    className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-neutral-500 mb-1">Work Email</label>
-                  <input
-                    type="email"
-                    required
-                    value={onboardingForm.email}
-                    onChange={(e) =>
-                      setOnboardingForm({ ...onboardingForm, email: e.target.value })
-                    }
-                    placeholder="name@surge.global"
-                    className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-neutral-500 mb-1">Department</label>
-                  <select
-                    value={onboardingForm.department_code}
-                    onChange={(e) => {
-                      const dept = e.target.value as DepartmentCode;
-                      const isSector = SECTOR_CODES.includes(dept);
-                      let nextRole: UserRole = onboardingForm.role;
-                      if (dept === "leadership") {
-                        nextRole = "leadership";
-                      } else if (nextRole === "leadership" || (!isSector && nextRole === "project_manager")) {
-                        nextRole = "employee";
+                  <label className="block text-xs font-semibold text-neutral-500">
+                    Full Name
+                    <input
+                    autoFocus
+                      required
+                      value={onboardingForm.full_name}
+                      onChange={(e) =>
+                        setOnboardingForm({ ...onboardingForm, full_name: e.target.value })
                       }
-                      setOnboardingForm({
-                        ...onboardingForm,
-                        department_code: dept,
-                        role: nextRole,
-                      });
-                    }}
-                    className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
-                  >
-                    {ALL_DEPARTMENTS.map((d) => (
-                      <option key={d.code} value={d.code}>
-                        {d.label}
-                      </option>
-                    ))}
-                  </select>
+                      className="mt-1 font-normal text-[#171717] w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
+                    />
+                  </label>
                 </div>
-
                 <div>
-                  <label className="block text-xs font-semibold text-neutral-500 mb-1">Hierarchy Role</label>
-                  <select
-                    value={onboardingForm.role}
-                    onChange={(e) =>
-                      setOnboardingForm({ ...onboardingForm, role: e.target.value as UserRole })
-                    }
-                    className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
-                  >
-                    {onboardingForm.department_code === "leadership" ? (
-                      <option value="leadership">Leadership</option>
-                    ) : (
-                      <>
-                        <option value="employee">Employee</option>
-                        {SECTOR_CODES.includes(onboardingForm.department_code) && (
-                          <option value="project_manager">Project Manager</option>
-                        )}
-                        <option value="manager">Department Manager</option>
-                      </>
-                    )}
-                  </select>
+                  <label className="block text-xs font-semibold text-neutral-500">
+                    Work Email
+                    <input
+                      type="email"
+                      required
+                      value={onboardingForm.email}
+                      onChange={(e) =>
+                        setOnboardingForm({ ...onboardingForm, email: e.target.value })
+                      }
+                      placeholder="name@surge.global"
+                      className="mt-1 font-normal text-[#171717] w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
+                    />
+                  </label>
                 </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-neutral-500 mb-1">
+                  <label className="block text-xs font-semibold text-neutral-500">
+                    Department
+                    <select
+                      value={onboardingForm.department_code}
+                      onChange={(e) => {
+                        const dept = e.target.value as DepartmentCode;
+                        const isSector = SECTOR_CODES.includes(dept);
+                        let nextRole: UserRole = onboardingForm.role;
+                        if (dept === "leadership") {
+                          nextRole = "leadership";
+                        } else if (nextRole === "leadership" || (!isSector && nextRole === "project_manager")) {
+                          nextRole = "employee";
+                        }
+                        setOnboardingForm({
+                          ...onboardingForm,
+                          department_code: dept,
+                          role: nextRole,
+                        });
+                      }}
+                      className="mt-1 font-normal text-[#171717] w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
+                    >
+                      {ALL_DEPARTMENTS.map((d) => (
+                        <option key={d.code} value={d.code}>
+                          {d.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-neutral-500">
+                    Hierarchy Role
+                    <select
+                      value={onboardingForm.role}
+                      onChange={(e) =>
+                        setOnboardingForm({ ...onboardingForm, role: e.target.value as UserRole })
+                      }
+                      className="mt-1 font-normal text-[#171717] w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
+                    >
+                      {onboardingForm.department_code === "leadership" ? (
+                        <option value="leadership">Leadership</option>
+                      ) : (
+                        <>
+                          <option value="employee">Employee</option>
+                          {SECTOR_CODES.includes(onboardingForm.department_code) && (
+                            <option value="project_manager">Project Manager</option>
+                          )}
+                          <option value="manager">Department Manager</option>
+                        </>
+                      )}
+                    </select>
+                  </label>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-neutral-500">
                     Employment Type
+                    <select
+                      value={onboardingForm.employment_type}
+                      onChange={(e) => {
+                        const emp = e.target.value as EmploymentType;
+                        setOnboardingForm({
+                          ...onboardingForm,
+                          employment_type: emp,
+                          weekly_capacity_hours: EMPLOYMENT_DEFAULTS[emp].hours,
+                        });
+                      }}
+                      className="mt-1 font-normal text-[#171717] w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
+                    >
+                      <option value="full_time">Full-Time (40h default)</option>
+                      <option value="part_time">Part-Time (20h default)</option>
+                      <option value="intern">Intern (30h default)</option>
+                      <option value="consultant">Consultant (40h default)</option>
+                    </select>
                   </label>
-                  <select
-                    value={onboardingForm.employment_type}
-                    onChange={(e) => {
-                      const emp = e.target.value as EmploymentType;
-                      setOnboardingForm({
-                        ...onboardingForm,
-                        employment_type: emp,
-                        weekly_capacity_hours: EMPLOYMENT_DEFAULTS[emp].hours,
-                      });
-                    }}
-                    className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
-                  >
-                    <option value="full_time">Full-Time (40h default)</option>
-                    <option value="part_time">Part-Time (20h default)</option>
-                    <option value="intern">Intern (30h default)</option>
-                    <option value="consultant">Consultant (40h default)</option>
-                  </select>
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-neutral-500 mb-1">
+                  <label className="block text-xs font-semibold text-neutral-500">
                     Contracted Hours / Week
+                    <input
+                      type="number"
+                      min={1}
+                      max={80}
+                      step={0.5}
+                      required
+                      value={onboardingForm.weekly_capacity_hours}
+                      onChange={(e) =>
+                        setOnboardingForm({
+                          ...onboardingForm,
+                          weekly_capacity_hours: Number(e.target.value),
+                        })
+                      }
+                      className="mt-1 font-normal text-[#171717] w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm tabular-nums"
+                    />
                   </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={80}
-                    step={0.5}
-                    required
-                    value={onboardingForm.weekly_capacity_hours}
-                    onChange={(e) =>
-                      setOnboardingForm({
-                        ...onboardingForm,
-                        weekly_capacity_hours: Number(e.target.value),
-                      })
-                    }
-                    className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm tabular-nums"
-                  />
                 </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-neutral-500 mb-1">Job Title</label>
-                  <input
-                    value={onboardingForm.job_title}
-                    onChange={(e) =>
-                      setOnboardingForm({ ...onboardingForm, job_title: e.target.value })
-                    }
-                    placeholder="e.g. Product Designer"
-                    className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
-                  />
+                  <label className="block text-xs font-semibold text-neutral-500">
+                    Job Title
+                    <input
+                      value={onboardingForm.job_title}
+                      onChange={(e) =>
+                        setOnboardingForm({ ...onboardingForm, job_title: e.target.value })
+                      }
+                      placeholder="e.g. Product Designer"
+                      className="mt-1 font-normal text-[#171717] w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
+                    />
+                  </label>
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-neutral-500 mb-1">
-                    Contract End Date (Optional)
+                  <label className="block text-xs font-semibold text-neutral-500">
+                    Contract Start Date
+                    <input
+                      type="date"
+                      value={onboardingForm.contract_start_date}
+                      onChange={(e) =>
+                        setOnboardingForm({ ...onboardingForm, contract_start_date: e.target.value })
+                      }
+                      className="mt-1 font-normal text-[#171717] w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
+                    />
                   </label>
-                  <input
-                    type="date"
-                    value={onboardingForm.contract_end_date}
-                    onChange={(e) =>
-                      setOnboardingForm({ ...onboardingForm, contract_end_date: e.target.value })
-                    }
-                    className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
-                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-neutral-500">
+                    Contract End Date (required for interns and consultants)
+                    <input
+                      type="date"
+                      value={onboardingForm.contract_end_date}
+                      onChange={(e) =>
+                        setOnboardingForm({ ...onboardingForm, contract_end_date: e.target.value })
+                      }
+                      className="mt-1 font-normal text-[#171717] w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
+                    />
+                  </label>
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-neutral-500 mb-1">
+                <label className="block text-xs font-semibold text-neutral-500">
                   Onboarding Justification / HR Notes
+                  <input
+                    required
+                    minLength={3}
+                    value={onboardingForm.reason}
+                    onChange={(e) =>
+                      setOnboardingForm({ ...onboardingForm, reason: e.target.value })
+                    }
+                    placeholder="e.g. Signed offer letter starting Jan 2027"
+                    className="mt-1 font-normal text-[#171717] w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
+                  />
                 </label>
-                <input
-                  required
-                  minLength={3}
-                  value={onboardingForm.reason}
-                  onChange={(e) =>
-                    setOnboardingForm({ ...onboardingForm, reason: e.target.value })
-                  }
-                  placeholder="e.g. Signed offer letter starting Jan 2027"
-                  className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
-                />
               </div>
 
               <div className="pt-2 flex justify-end gap-2">
@@ -1124,146 +1175,163 @@ export const UserManagementPage: React.FC = () => {
       {/* ==================== HR EDIT USER MODAL ==================== */}
       {editingUser && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-neutral-200 w-full max-w-lg p-6 shadow-xl">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="edit-user-title"
+            onKeyDown={(e) => e.key === "Escape" && setEditingUser(null)}
+            className="bg-white rounded-2xl border border-neutral-200 w-full max-w-lg p-6 shadow-xl"
+          >
             <div className="flex items-center justify-between mb-5">
-              <h2 className="font-display text-lg font-bold text-[#171717]">
+              <h2 id="edit-user-title" className="font-display text-lg font-bold text-[#171717]">
                 HR Edit Profile &amp; Contract &mdash; {editingUser.full_name}
               </h2>
               <button
                 type="button"
+                aria-label="Close"
                 onClick={() => setEditingUser(null)}
                 className="p-1 rounded-lg text-neutral-400 hover:text-[#171717] cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
+            {modalError}
 
             <form onSubmit={handleEditUser} className="space-y-3.5">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-neutral-500 mb-1">Full Name</label>
-                  <input
-                    required
-                    value={editForm.full_name}
-                    onChange={(e) => setEditForm({ ...editForm, full_name: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
-                  />
+                  <label className="block text-xs font-semibold text-neutral-500">
+                    Full Name
+                    <input
+                    autoFocus
+                      required
+                      value={editForm.full_name}
+                      onChange={(e) => setEditForm({ ...editForm, full_name: e.target.value })}
+                      className="mt-1 font-normal text-[#171717] w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
+                    />
+                  </label>
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-neutral-500 mb-1">Job Title</label>
-                  <input
-                    value={editForm.job_title}
-                    onChange={(e) => setEditForm({ ...editForm, job_title: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-neutral-500 mb-1">Department</label>
-                  <select
-                    value={editForm.department_code}
-                    onChange={(e) => {
-                      const dept = e.target.value as DepartmentCode;
-                      const isSector = SECTOR_CODES.includes(dept);
-                      let nextRole: UserRole = editForm.role;
-                      if (dept === "leadership") {
-                        nextRole = "leadership";
-                      } else if (nextRole === "leadership" || (!isSector && nextRole === "project_manager")) {
-                        nextRole = "employee";
-                      }
-                      setEditForm({
-                        ...editForm,
-                        department_code: dept,
-                        role: nextRole,
-                      });
-                    }}
-                    className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
-                  >
-                    {ALL_DEPARTMENTS.map((d) => (
-                      <option key={d.code} value={d.code}>
-                        {d.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-neutral-500 mb-1">Role</label>
-                  <select
-                    value={editForm.role}
-                    onChange={(e) => setEditForm({ ...editForm, role: e.target.value as UserRole })}
-                    className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
-                  >
-                    {editForm.department_code === "leadership" ? (
-                      <option value="leadership">Leadership</option>
-                    ) : (
-                      <>
-                        <option value="employee">Employee</option>
-                        {SECTOR_CODES.includes(editForm.department_code) && (
-                          <option value="project_manager">Project Manager</option>
-                        )}
-                        <option value="manager">Department Manager</option>
-                      </>
-                    )}
-                  </select>
+                  <label className="block text-xs font-semibold text-neutral-500">
+                    Job Title
+                    <input
+                      value={editForm.job_title}
+                      onChange={(e) => setEditForm({ ...editForm, job_title: e.target.value })}
+                      className="mt-1 font-normal text-[#171717] w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
+                    />
+                  </label>
                 </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-neutral-500 mb-1">
+                  <label className="block text-xs font-semibold text-neutral-500">
+                    Department
+                    <select
+                      value={editForm.department_code}
+                      onChange={(e) => {
+                        const dept = e.target.value as DepartmentCode;
+                        const isSector = SECTOR_CODES.includes(dept);
+                        let nextRole: UserRole = editForm.role;
+                        if (dept === "leadership") {
+                          nextRole = "leadership";
+                        } else if (nextRole === "leadership" || (!isSector && nextRole === "project_manager")) {
+                          nextRole = "employee";
+                        }
+                        setEditForm({
+                          ...editForm,
+                          department_code: dept,
+                          role: nextRole,
+                        });
+                      }}
+                      className="mt-1 font-normal text-[#171717] w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
+                    >
+                      {ALL_DEPARTMENTS.map((d) => (
+                        <option key={d.code} value={d.code}>
+                          {d.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-neutral-500">
+                    Role
+                    <select
+                      value={editForm.role}
+                      onChange={(e) => setEditForm({ ...editForm, role: e.target.value as UserRole })}
+                      className="mt-1 font-normal text-[#171717] w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
+                    >
+                      {editForm.department_code === "leadership" ? (
+                        <option value="leadership">Leadership</option>
+                      ) : (
+                        <>
+                          <option value="employee">Employee</option>
+                          {SECTOR_CODES.includes(editForm.department_code) && (
+                            <option value="project_manager">Project Manager</option>
+                          )}
+                          <option value="manager">Department Manager</option>
+                        </>
+                      )}
+                    </select>
+                  </label>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-neutral-500">
                     Employment Type
+                    <select
+                      value={editForm.employment_type}
+                      onChange={(e) => {
+                        const emp = e.target.value as EmploymentType;
+                        setEditForm({
+                          ...editForm,
+                          employment_type: emp,
+                          weekly_capacity_hours: EMPLOYMENT_DEFAULTS[emp].hours,
+                        });
+                      }}
+                      className="mt-1 font-normal text-[#171717] w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
+                    >
+                      <option value="full_time">Full-Time</option>
+                      <option value="part_time">Part-Time</option>
+                      <option value="intern">Intern</option>
+                      <option value="consultant">Consultant</option>
+                    </select>
                   </label>
-                  <select
-                    value={editForm.employment_type}
-                    onChange={(e) => {
-                      const emp = e.target.value as EmploymentType;
-                      setEditForm({
-                        ...editForm,
-                        employment_type: emp,
-                        weekly_capacity_hours: EMPLOYMENT_DEFAULTS[emp].hours,
-                      });
-                    }}
-                    className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
-                  >
-                    <option value="full_time">Full-Time</option>
-                    <option value="part_time">Part-Time</option>
-                    <option value="intern">Intern</option>
-                    <option value="consultant">Consultant</option>
-                  </select>
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-neutral-500 mb-1">
+                  <label className="block text-xs font-semibold text-neutral-500">
                     Contracted Hours / Week
+                    <input
+                      type="number"
+                      min={1}
+                      max={80}
+                      step={0.5}
+                      required
+                      value={editForm.weekly_capacity_hours}
+                      onChange={(e) =>
+                        setEditForm({ ...editForm, weekly_capacity_hours: Number(e.target.value) })
+                      }
+                      className="mt-1 font-normal text-[#171717] w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm tabular-nums"
+                    />
                   </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={80}
-                    step={0.5}
-                    required
-                    value={editForm.weekly_capacity_hours}
-                    onChange={(e) =>
-                      setEditForm({ ...editForm, weekly_capacity_hours: Number(e.target.value) })
-                    }
-                    className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm tabular-nums"
-                  />
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-neutral-500 mb-1">
+                <label className="block text-xs font-semibold text-neutral-500">
                   Contract End Date (Optional)
+                  <input
+                    type="date"
+                    value={editForm.contract_end_date}
+                    onChange={(e) => setEditForm({ ...editForm, contract_end_date: e.target.value })}
+                    className="mt-1 font-normal text-[#171717] w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
+                  />
                 </label>
-                <input
-                  type="date"
-                  value={editForm.contract_end_date}
-                  onChange={(e) => setEditForm({ ...editForm, contract_end_date: e.target.value })}
-                  className="w-full px-3 py-2 rounded-xl border border-neutral-200 text-sm"
-                />
               </div>
 
               <div className="pt-2 flex justify-end gap-2">
@@ -1290,27 +1358,35 @@ export const UserManagementPage: React.FC = () => {
       {/* ==================== HR DEACTIVATION / REACTIVATION REQUEST MODAL ==================== */}
       {lifecycleModal && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-neutral-200 w-full max-w-md p-6 shadow-xl">
-            <h2 className="font-display text-lg font-bold text-[#171717] capitalize">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="lifecycle-title"
+            onKeyDown={(e) => e.key === "Escape" && setLifecycleModal(null)}
+            className="bg-white rounded-2xl border border-neutral-200 w-full max-w-md p-6 shadow-xl"
+          >
+            <h2 id="lifecycle-title" className="font-display text-lg font-bold text-[#171717] capitalize">
               Request {lifecycleModal.requestType} &rarr; IT
             </h2>
+            {modalError}
             <p className="text-xs text-neutral-500 mt-1 mb-4">
               Target: <strong>{lifecycleModal.target.full_name}</strong> ({lifecycleModal.target.email}
               ). HR submits the request; IT reviews and executes the account status change.
             </p>
             <form onSubmit={handleSubmitLifecycleRequest} className="space-y-3">
               <div>
-                <label className="block text-xs font-semibold text-neutral-500 mb-1">
+                <label className="block text-xs font-semibold text-neutral-500">
                   HR Reason (Required for Audit Log)
+                  <input
+                    autoFocus
+                    required
+                    minLength={3}
+                    value={actionReason}
+                    onChange={(e) => setActionReason(e.target.value)}
+                    placeholder="e.g. Last working day completed / contract ended"
+                    className="mt-1 font-normal text-[#171717] w-full px-3.5 py-2 rounded-xl border border-neutral-200 text-sm"
+                  />
                 </label>
-                <input
-                  required
-                  minLength={3}
-                  value={actionReason}
-                  onChange={(e) => setActionReason(e.target.value)}
-                  placeholder="e.g. Last working day completed / contract ended"
-                  className="w-full px-3.5 py-2 rounded-xl border border-neutral-200 text-sm"
-                />
               </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button
@@ -1337,10 +1413,17 @@ export const UserManagementPage: React.FC = () => {
       {/* ==================== IT REVIEW MODAL (APPROVE / REJECT HR REQUEST) ==================== */}
       {reviewModal && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-neutral-200 w-full max-w-md p-6 shadow-xl">
-            <h2 className="font-display text-lg font-bold text-[#171717] capitalize">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="account-review-title"
+            onKeyDown={(e) => e.key === "Escape" && setReviewModal(null)}
+            className="bg-white rounded-2xl border border-neutral-200 w-full max-w-md p-6 shadow-xl"
+          >
+            <h2 id="account-review-title" className="font-display text-lg font-bold text-[#171717] capitalize">
               IT {reviewModal.decision} &mdash; {reviewModal.request.request_type} Request
             </h2>
+            {modalError}
             <p className="text-xs text-neutral-500 mt-1 mb-4">
               Requested by <strong>{reviewModal.request.requested_by_name}</strong> for{" "}
               <strong>
@@ -1359,35 +1442,37 @@ export const UserManagementPage: React.FC = () => {
                   <div className="space-y-2">
                     <label className="block text-xs font-semibold text-neutral-500">
                       Initial Temporary Password (IT Security)
+                      <input
+                        autoFocus
+                        type="text"
+                        required
+                        minLength={12}
+                        value={initialPassword}
+                        onChange={(e) => setInitialPassword(e.target.value)}
+                        className="mt-1 font-normal text-[#171717] w-full px-3.5 py-2 rounded-xl border border-neutral-200 text-sm font-mono"
+                      />
                     </label>
-                    <input
-                      type="text"
-                      required
-                      minLength={12}
-                      value={initialPassword}
-                      onChange={(e) => setInitialPassword(e.target.value)}
-                      className="w-full px-3.5 py-2 rounded-xl border border-neutral-200 text-sm font-mono"
-                    />
                     <PasswordPolicyChecklist password={initialPassword} />
                   </div>
                 )}
 
               <div>
-                <label className="block text-xs font-semibold text-neutral-500 mb-1">
+                <label className="block text-xs font-semibold text-neutral-500">
                   IT Review Note {reviewModal.decision === "reject" ? "(Required)" : "(Optional)"}
+                  <input
+                    autoFocus={!(reviewModal.decision === "approve" && reviewModal.request.request_type === "onboarding")}
+                    required={reviewModal.decision === "reject"}
+                    minLength={reviewModal.decision === "reject" ? 3 : 0}
+                    value={reviewNote}
+                    onChange={(e) => setReviewNote(e.target.value)}
+                    placeholder={
+                      reviewModal.decision === "approve"
+                        ? "e.g. Provisioned SSO & hardware access"
+                        : "Explain why IT rejected this request..."
+                    }
+                    className="mt-1 font-normal text-[#171717] w-full px-3.5 py-2 rounded-xl border border-neutral-200 text-sm"
+                  />
                 </label>
-                <input
-                  required={reviewModal.decision === "reject"}
-                  minLength={reviewModal.decision === "reject" ? 3 : 0}
-                  value={reviewNote}
-                  onChange={(e) => setReviewNote(e.target.value)}
-                  placeholder={
-                    reviewModal.decision === "approve"
-                      ? "e.g. Provisioned SSO & hardware access"
-                      : "Explain why IT rejected this request..."
-                  }
-                  className="w-full px-3.5 py-2 rounded-xl border border-neutral-200 text-sm"
-                />
               </div>
 
               <div className="flex justify-end gap-2 pt-2">
@@ -1423,19 +1508,28 @@ export const UserManagementPage: React.FC = () => {
       {/* ==================== IT UNLOCK MODAL ==================== */}
       {unlockTarget && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-neutral-200 w-full max-w-md p-6 shadow-xl">
-            <h2 className="font-display text-lg font-bold text-[#171717]">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="unlock-title"
+            onKeyDown={(e) => e.key === "Escape" && setUnlockTarget(null)}
+            className="bg-white rounded-2xl border border-neutral-200 w-full max-w-md p-6 shadow-xl"
+          >
+            <h2 id="unlock-title" className="font-display text-lg font-bold text-[#171717]">
               IT Unlock Account &mdash; {unlockTarget.full_name}
             </h2>
+            {modalError}
             <p className="text-xs text-neutral-500 mt-1 mb-4">
               Clears brute-force lockout so the user can sign in again immediately.
             </p>
             <form onSubmit={handleUnlockSubmit} className="space-y-3">
               <input
+                  autoFocus
                 required
                 minLength={3}
                 value={actionReason}
                 onChange={(e) => setActionReason(e.target.value)}
+                aria-label="IT ticket or verification note"
                 placeholder="IT Ticket / Verification note..."
                 className="w-full px-3.5 py-2 rounded-xl border border-neutral-200 text-sm"
               />
@@ -1463,10 +1557,17 @@ export const UserManagementPage: React.FC = () => {
       {/* ==================== IT PASSWORD RESET MODAL ==================== */}
       {resetPwUser && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-neutral-200 w-full max-w-md p-6 shadow-xl">
-            <h2 className="font-display text-lg font-bold text-[#171717]">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="reset-password-title"
+            onKeyDown={(e) => e.key === "Escape" && setResetPwUser(null)}
+            className="bg-white rounded-2xl border border-neutral-200 w-full max-w-md p-6 shadow-xl"
+          >
+            <h2 id="reset-password-title" className="font-display text-lg font-bold text-[#171717]">
               IT Password Reset &mdash; {resetPwUser.full_name}
             </h2>
+            {modalError}
             <p className="text-xs text-neutral-500 mt-1 mb-4">
               Resets password, clears lockouts, and immediately revokes all existing sessions.
             </p>
@@ -1474,28 +1575,29 @@ export const UserManagementPage: React.FC = () => {
               <div className="space-y-2">
                 <label className="block text-xs font-semibold text-neutral-500">
                   New Temporary Password
+                  <input
+                    autoFocus
+                    required
+                    minLength={12}
+                    value={resetNewPassword}
+                    onChange={(e) => setResetNewPassword(e.target.value)}
+                    className="mt-1 font-normal text-[#171717] w-full px-3.5 py-2 rounded-xl border border-neutral-200 text-sm font-mono"
+                  />
                 </label>
-                <input
-                  required
-                  minLength={12}
-                  value={resetNewPassword}
-                  onChange={(e) => setResetNewPassword(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-xl border border-neutral-200 text-sm font-mono"
-                />
                 <PasswordPolicyChecklist password={resetNewPassword} />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-neutral-500 mb-1">
+                <label className="block text-xs font-semibold text-neutral-500">
                   IT Ticket / Audit Reason
+                  <input
+                    required
+                    minLength={3}
+                    value={actionReason}
+                    onChange={(e) => setActionReason(e.target.value)}
+                    placeholder="e.g. IT-402 user forgot credentials"
+                    className="mt-1 font-normal text-[#171717] w-full px-3.5 py-2 rounded-xl border border-neutral-200 text-sm"
+                  />
                 </label>
-                <input
-                  required
-                  minLength={3}
-                  value={actionReason}
-                  onChange={(e) => setActionReason(e.target.value)}
-                  placeholder="e.g. IT-402 user forgot credentials"
-                  className="w-full px-3.5 py-2 rounded-xl border border-neutral-200 text-sm"
-                />
               </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button

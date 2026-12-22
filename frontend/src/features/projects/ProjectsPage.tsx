@@ -14,13 +14,18 @@ import {
 } from "lucide-react";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import type {
+  AccessRequest,
   DepartmentCode,
   Project,
   ProjectManagerOption,
+  ProjectMembership,
+  ProjectResource,
   ProjectStatus,
+  ResourceKind,
+  User,
 } from "../../shared/types";
+import { RESOURCE_KIND_LABELS } from "../../shared/types";
 import { useAuth } from "../auth/AuthContext";
-import { ProjectTeamDrawer } from "./ProjectTeamDrawer";
 
 const SECTOR_OPTIONS: { code: DepartmentCode; label: string }[] = [
   { code: "design", label: "Design" },
@@ -46,6 +51,10 @@ const STATUS_META: Record<ProjectStatus, { label: string; className: string }> =
     label: "Cancelled",
     className: "bg-neutral-100 text-neutral-600 border border-neutral-200",
   },
+  closed: {
+    label: "Closed",
+    className: "bg-neutral-100 text-neutral-600 border border-neutral-200",
+  },
 };
 
 type ProjectsSubTab = "queue" | "all";
@@ -58,7 +67,6 @@ export const ProjectsPage: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [teamDrawerProject, setTeamDrawerProject] = useState<Project | null>(null);
 
   // Filters & Sub-tabs
   const [subTab, setSubTab] = useState<ProjectsSubTab>("all");
@@ -73,6 +81,10 @@ export const ProjectsPage: React.FC = () => {
     decision: "approve" | "reject";
   } | null>(null);
   const [reassignTarget, setReassignTarget] = useState<Project | null>(null);
+  const [teamTarget, setTeamTarget] = useState<Project | null>(null);
+  const [closeTarget, setCloseTarget] = useState<Project | null>(null);
+  const [closeReason, setCloseReason] = useState("");
+  const [closeError, setCloseError] = useState<string | null>(null);
 
   // Create form state
   const [createForm, setCreateForm] = useState({
@@ -241,6 +253,27 @@ export const ProjectsPage: React.FC = () => {
       await loadData();
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : "Failed to reassign Project Manager.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCloseProject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!closeTarget) return;
+    setBusy(true);
+    setCloseError(null);
+    setNotice(null);
+    try {
+      const closed = await apiRequest<Project>(`/api/projects/${closeTarget.id}/close`, {
+        method: "POST",
+        body: JSON.stringify({ reason: closeReason.trim() }),
+      });
+      setCloseTarget(null);
+      setNotice(`Closed project ${closed.code}. Its memberships ended today.`);
+      await loadData();
+    } catch (err) {
+      setCloseError(err instanceof ApiError ? err.detail : "Failed to close the project.");
     } finally {
       setBusy(false);
     }
@@ -428,6 +461,7 @@ export const ProjectsPage: React.FC = () => {
               <option value="active">Active</option>
               <option value="rejected">Rejected</option>
               <option value="cancelled">Cancelled</option>
+              <option value="closed">Closed</option>
             </select>
           )}
         </div>
@@ -523,22 +557,6 @@ export const ProjectsPage: React.FC = () => {
                       </>
                     )}
 
-                    {project.status === "active" && (
-                      <button
-                        type="button"
-                        onClick={() => setTeamDrawerProject(project)}
-                        className="inline-flex items-center gap-1.5 rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-4 py-2 transition cursor-pointer"
-                      >
-                        <Users className="w-3.5 h-3.5" />
-                        Team &amp; Access ({project.member_count})
-                        {project.pending_access_request_count > 0 && (
-                          <span className="ml-0.5 rounded-full bg-[#E91D27] text-white text-[10px] font-bold px-1.5 py-0.5">
-                            {project.pending_access_request_count}
-                          </span>
-                        )}
-                      </button>
-                    )}
-
                     {isSectorManager &&
                       (project.status === "pending_approval" || project.status === "active") && (
                         <button
@@ -552,6 +570,34 @@ export const ProjectsPage: React.FC = () => {
                         >
                           <UserCheck className="w-3.5 h-3.5" />
                           Reassign PM
+                        </button>
+                      )}
+
+                    {project.status === "active" && (
+                      <button
+                        type="button"
+                        onClick={() => setTeamTarget(project)}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-neutral-100 hover:bg-neutral-200 text-[#171717] text-xs font-semibold px-3.5 py-2 transition cursor-pointer"
+                      >
+                        <Users className="w-3.5 h-3.5" />
+                        Members &amp; Resources
+                      </button>
+                    )}
+
+                    {project.status === "active" &&
+                      isSectorManager &&
+                      project.department_code === currentUser.department_code && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCloseTarget(project);
+                            setCloseReason("");
+                            setCloseError(null);
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-full bg-white border border-neutral-200 hover:border-red-300 hover:text-[#E91D27] text-neutral-600 text-xs font-semibold px-3.5 py-2 transition cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          Close project
                         </button>
                       )}
 
@@ -638,10 +684,16 @@ export const ProjectsPage: React.FC = () => {
       {/* Modal: Create Project Request (Sector Manager) */}
       {showCreateModal && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-neutral-200 max-w-xl w-full p-6 max-h-[90vh] overflow-y-auto shadow-xl">
+<div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="create-project-title"
+            onKeyDown={(e) => e.key === "Escape" && setShowCreateModal(false)}
+            className="bg-white rounded-2xl border border-neutral-200 max-w-xl w-full p-6 max-h-[90vh] overflow-y-auto shadow-xl"
+          >
             <div className="flex items-center justify-between mb-4">
               <div>
-                <h2 className="font-display text-lg font-bold text-[#171717]">
+                <h2 id="create-project-title" className="font-display text-lg font-bold text-[#171717]">
                   Create Project Request ({currentUser.department_name})
                 </h2>
                 <p className="text-xs text-neutral-500 mt-0.5">
@@ -650,6 +702,8 @@ export const ProjectsPage: React.FC = () => {
               </div>
               <button
                 type="button"
+                aria-label="Close"
+                autoFocus={sectorPms.length === 0}
                 onClick={() => setShowCreateModal(false)}
                 className="p-1.5 rounded-full hover:bg-neutral-100 cursor-pointer"
               >
@@ -672,6 +726,7 @@ export const ProjectsPage: React.FC = () => {
                     <input
                       type="text"
                       required
+                      autoFocus
                       minLength={2}
                       maxLength={32}
                       placeholder="e.g. TECH-NOVA"
@@ -821,15 +876,22 @@ export const ProjectsPage: React.FC = () => {
       {/* Modal: Leadership Review (Confirm / Reject) */}
       {reviewModal && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-neutral-200 max-w-md w-full p-6 shadow-xl">
+<div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="review-project-title"
+            onKeyDown={(e) => e.key === "Escape" && setReviewModal(null)}
+            className="bg-white rounded-2xl border border-neutral-200 max-w-md w-full p-6 shadow-xl"
+          >
             <div className="flex items-center justify-between mb-3">
-              <h2 className="font-display text-lg font-bold text-[#171717]">
+              <h2 id="review-project-title" className="font-display text-lg font-bold text-[#171717]">
                 {reviewModal.decision === "approve"
                   ? "Confirm Project Creation"
                   : "Reject Project Request"}
               </h2>
               <button
                 type="button"
+                aria-label="Close"
                 onClick={() => setReviewModal(null)}
                 className="p-1.5 rounded-full hover:bg-neutral-100 cursor-pointer"
               >
@@ -854,6 +916,7 @@ export const ProjectsPage: React.FC = () => {
                 </label>
                 <textarea
                   rows={3}
+                  autoFocus
                   required={reviewModal.decision === "reject"}
                   minLength={reviewModal.decision === "reject" ? 3 : 0}
                   maxLength={500}
@@ -900,13 +963,20 @@ export const ProjectsPage: React.FC = () => {
       {/* Modal: Reassign Sector PM */}
       {reassignTarget && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-neutral-200 max-w-md w-full p-6 shadow-xl">
+<div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="reassign-pm-title"
+            onKeyDown={(e) => e.key === "Escape" && setReassignTarget(null)}
+            className="bg-white rounded-2xl border border-neutral-200 max-w-md w-full p-6 shadow-xl"
+          >
             <div className="flex items-center justify-between mb-3">
-              <h2 className="font-display text-lg font-bold text-[#171717]">
+              <h2 id="reassign-pm-title" className="font-display text-lg font-bold text-[#171717]">
                 Reassign Project Manager
               </h2>
               <button
                 type="button"
+                aria-label="Close"
                 onClick={() => setReassignTarget(null)}
                 className="p-1.5 rounded-full hover:bg-neutral-100 cursor-pointer"
               >
@@ -924,6 +994,7 @@ export const ProjectsPage: React.FC = () => {
                 </label>
                 <select
                   required
+                  autoFocus
                   value={reassignPmId}
                   onChange={(e) => setReassignPmId(e.target.value)}
                   className="w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs bg-white focus:outline-none focus:border-[#171717]"
@@ -971,14 +1042,466 @@ export const ProjectsPage: React.FC = () => {
         </div>
       )}
 
-      {/* Team Staffing & PM -> IT Resource Access Drawer */}
-      {teamDrawerProject && (
-        <ProjectTeamDrawer
-          project={teamDrawerProject}
-          onClose={() => setTeamDrawerProject(null)}
-          onChanged={() => void loadData()}
+      {/* Modal: Close an active project (US21) */}
+      {closeTarget && (
+        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="close-project-title"
+            onKeyDown={(e) => e.key === "Escape" && setCloseTarget(null)}
+            className="bg-white rounded-2xl border border-neutral-200 max-w-md w-full p-6 shadow-xl"
+          >
+            <div className="flex items-center justify-between mb-3">
+              <h2 id="close-project-title" className="font-display text-lg font-bold text-[#171717]">
+                Close project {closeTarget.code}
+              </h2>
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => setCloseTarget(null)}
+                className="p-1.5 rounded-full hover:bg-neutral-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-neutral-500 mb-4">
+              Every membership of {closeTarget.name} ends today.
+            </p>
+            {closeError && (
+              <div role="alert" className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-[#E91D27] mb-4">
+                {closeError}
+              </div>
+            )}
+            <form onSubmit={handleCloseProject} className="space-y-4">
+              <label className="block text-xs font-semibold text-neutral-700">
+                Reason (required)
+                <textarea
+                  rows={3}
+                  autoFocus
+                  required
+                  minLength={3}
+                  maxLength={500}
+                  value={closeReason}
+                  onChange={(e) => setCloseReason(e.target.value)}
+                  className="w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs font-normal mt-1 focus:outline-none focus:border-[#171717]"
+                />
+              </label>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCloseTarget(null)}
+                  className="rounded-full border border-neutral-200 px-4 py-2 text-xs font-semibold text-neutral-600 hover:bg-neutral-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="rounded-full bg-[#E91D27] hover:bg-red-700 text-white text-xs font-semibold px-5 py-2 transition cursor-pointer disabled:opacity-50"
+                >
+                  {busy ? "Saving..." : "Close project"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {teamTarget && (
+        <ProjectTeamModal
+          project={teamTarget}
+          canManageMembers={isSectorManager && teamTarget.department_code === currentUser.department_code}
+          canManageResources={teamTarget.project_manager_id === currentUser.id}
+          onClose={() => setTeamTarget(null)}
         />
       )}
+    </div>
+  );
+};
+
+const ProjectTeamModal: React.FC<{
+  project: Project;
+  canManageMembers: boolean;
+  canManageResources: boolean;
+  onClose: () => void;
+}> = ({ project, canManageMembers, canManageResources, onClose }) => {
+  const [members, setMembers] = useState<ProjectMembership[]>([]);
+  const [resources, setResources] = useState<ProjectResource[]>([]);
+  const [sectorStaff, setSectorStaff] = useState<User[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [newMemberId, setNewMemberId] = useState("");
+  const [newKind, setNewKind] = useState<ResourceKind>("jira_project");
+  const [newRef, setNewRef] = useState("");
+  const [accessRequests, setAccessRequests] = useState<AccessRequest[]>([]);
+  const [reqUserId, setReqUserId] = useState("");
+  const [picked, setPicked] = useState<string[]>([]);
+  const [reqReason, setReqReason] = useState("");
+
+  const base = `/api/projects/${project.id}`;
+
+  const load = useCallback(async () => {
+    setError(null);
+    try {
+      const [memberList, resourceList, staff, requestList] = await Promise.all([
+        apiRequest<ProjectMembership[]>(`${base}/members`),
+        apiRequest<ProjectResource[]>(`${base}/resources`),
+        canManageMembers
+          ? apiRequest<User[]>(`/api/users?department_code=${project.department_code}&is_active=true`)
+          : Promise.resolve([]),
+        canManageResources
+          ? apiRequest<AccessRequest[]>(`${base}/access-requests`)
+          : Promise.resolve([]),
+      ]);
+      setMembers(memberList);
+      setResources(resourceList);
+      setSectorStaff(staff.filter((u) => u.role !== "manager"));
+      setAccessRequests(requestList);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : "Unable to load members and resources.");
+    }
+  }, [base, canManageMembers, canManageResources, project.department_code]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const run = async (path: string, init: RequestInit) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await apiRequest<unknown>(path, init);
+      await load();
+      return true;
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : "Request failed.");
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const activeMemberIds = new Set(members.filter((m) => m.status === "active").map((m) => m.user_id));
+  const candidates = sectorStaff.filter((u) => !activeMemberIds.has(u.id));
+
+  const handleAddMember = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newMemberId) return;
+    if (await run(`${base}/members`, { method: "POST", body: JSON.stringify({ user_id: newMemberId }) })) {
+      setNewMemberId("");
+    }
+  };
+
+  const handleRegister = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (
+      await run(`${base}/resources`, {
+        method: "POST",
+        body: JSON.stringify({ kind: newKind, ref: newRef.trim() }),
+      })
+    ) {
+      setNewRef("");
+    }
+  };
+
+  // Latest request per resource for the chosen member decides the badge.
+  const accessState = (resourceId: string) => {
+    const latest = accessRequests
+      .filter((r) => r.target_user_id === reqUserId && r.resource_id === resourceId)
+      .sort((x, y) => y.created_at.localeCompare(x.created_at))[0];
+    if (!latest) return "none";
+    if (latest.status === "pending") return "pending";
+    if (latest.type === "grant" && latest.status === "approved") return "approved";
+    if (latest.type === "grant" && latest.status === "rejected") return "rejected";
+    return "none";
+  };
+  const BADGES = {
+    none: "no access",
+    pending: "pending",
+    approved: "approved",
+    rejected: "rejected \u2014 request again",
+  } as const;
+
+  const handleRequestAccess = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    const failures: string[] = [];
+    for (const id of picked) {
+      try {
+        await apiRequest<unknown>(`${base}/access-requests`, {
+          method: "POST",
+          body: JSON.stringify({ resource_id: id, target_user_id: reqUserId, reason: reqReason.trim() }),
+        });
+      } catch (err) {
+        const ref = resources.find((r) => r.id === id)?.ref ?? id;
+        failures.push(`${ref}: ${err instanceof ApiError ? err.detail : "Request failed."}`);
+      }
+    }
+    setPicked([]);
+    setReqReason("");
+    await load();
+    if (failures.length) setError(failures.join("; "));
+    setBusy(false);
+  };
+
+  const selectClass =
+    "w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs bg-white focus:outline-none focus:border-[#171717]";
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="project-team-title"
+        onKeyDown={(e) => e.key === "Escape" && onClose()}
+        className="bg-white rounded-2xl border border-neutral-200 max-w-xl w-full p-6 max-h-[90vh] overflow-y-auto shadow-xl"
+      >
+        <div className="flex items-center justify-between mb-4">
+          <div>
+            <h2 id="project-team-title" className="font-display text-lg font-bold text-[#171717]">Members &amp; Resources</h2>
+            <p className="text-xs text-neutral-500 mt-0.5">
+              {project.code} &mdash; {project.name}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            autoFocus
+            className="p-1.5 rounded-full hover:bg-neutral-100 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {error && (
+          <div className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-[#E91D27] mb-4">
+            {error}
+          </div>
+        )}
+
+        <section className="space-y-2 mb-6">
+          <h3 className="text-xs font-semibold text-neutral-700 uppercase">Members</h3>
+          {members.length === 0 ? (
+            <p className="text-xs text-neutral-500">No members yet.</p>
+          ) : (
+            <ul className="divide-y divide-neutral-100 rounded-xl border border-neutral-200">
+              {members.map((m) => (
+                <li key={m.id} className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                  <div>
+                    <div className="font-semibold text-[#171717]">{m.user_name}</div>
+                    <div className="text-neutral-500">
+                      {m.start_date}
+                      {m.end_date ? ` to ${m.end_date}` : " onwards"} &bull; {m.status}
+                    </div>
+                  </div>
+                  {canManageMembers && m.status === "active" && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void run(`${base}/members/${m.id}`, { method: "DELETE" })}
+                      className="rounded-full border border-neutral-200 hover:border-red-300 hover:text-[#E91D27] text-neutral-600 font-semibold px-3 py-1 cursor-pointer disabled:opacity-50"
+                    >
+                      Remove
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          {canManageMembers && (
+            <form onSubmit={handleAddMember} className="flex gap-2 pt-1">
+              <select
+                required
+                aria-label="Employee to add"
+                value={newMemberId}
+                onChange={(e) => setNewMemberId(e.target.value)}
+                className="flex-1 rounded-xl border border-neutral-200 px-3 py-2 text-xs bg-white focus:outline-none focus:border-[#171717]"
+              >
+                <option value="">Select a {project.department_name} employee...</option>
+                {candidates.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.full_name} ({u.email})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="submit"
+                disabled={busy || !newMemberId}
+                className="rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-4 py-2 transition cursor-pointer disabled:opacity-50"
+              >
+                Add
+              </button>
+            </form>
+          )}
+        </section>
+
+        <section className="space-y-2">
+          <h3 className="text-xs font-semibold text-neutral-700 uppercase">Resources</h3>
+          {resources.length === 0 ? (
+            <p className="text-xs text-neutral-500">No resources registered.</p>
+          ) : (
+            <ul className="divide-y divide-neutral-100 rounded-xl border border-neutral-200">
+              {resources.map((r) => (
+                <li key={r.id} className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                  <div>
+                    <div className="font-mono font-semibold text-[#171717]">{r.ref}</div>
+                    <div className="text-neutral-500">
+                      {RESOURCE_KIND_LABELS[r.kind]} &bull; {r.status}
+                    </div>
+                  </div>
+                  {canManageResources && r.status === "active" && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void run(`${base}/resources/${r.id}/retire`, { method: "POST" })}
+                      className="rounded-full border border-neutral-200 hover:border-red-300 hover:text-[#E91D27] text-neutral-600 font-semibold px-3 py-1 cursor-pointer disabled:opacity-50"
+                    >
+                      Retire
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          {canManageResources && (
+            <form onSubmit={handleRegister} className="flex gap-2 pt-1">
+              <select
+                aria-label="Resource kind"
+                value={newKind}
+                onChange={(e) => setNewKind(e.target.value as ResourceKind)}
+                className="rounded-xl border border-neutral-200 px-3 py-2 text-xs bg-white focus:outline-none focus:border-[#171717]"
+              >
+                {(Object.keys(RESOURCE_KIND_LABELS) as ResourceKind[]).map((k) => (
+                  <option key={k} value={k}>
+                    {RESOURCE_KIND_LABELS[k]}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                required
+                maxLength={255}
+                aria-label="Resource reference"
+                placeholder={newKind === "github_repo" ? "owner/name" : newKind === "jira_project" ? "e.g. NOVA" : "Reference"}
+                value={newRef}
+                onChange={(e) => setNewRef(e.target.value)}
+                className="flex-1 rounded-xl border border-neutral-200 px-3 py-2 text-xs font-mono focus:outline-none focus:border-[#171717]"
+              />
+              <button
+                type="submit"
+                disabled={busy}
+                className="rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-4 py-2 transition cursor-pointer disabled:opacity-50"
+              >
+                Register
+              </button>
+            </form>
+          )}
+        </section>
+
+        {canManageResources && (
+          <section className="space-y-2 mt-6">
+            <h3 className="text-xs font-semibold text-neutral-700 uppercase">Access requests</h3>
+            <form onSubmit={handleRequestAccess} className="grid grid-cols-2 gap-2">
+              <label className="text-xs font-semibold text-neutral-700">
+                Member
+                <select
+                  required
+                  value={reqUserId}
+                  onChange={(e) => {
+                    setReqUserId(e.target.value);
+                    setPicked([]);
+                  }}
+                  className={`${selectClass} mt-1 font-normal`}
+                >
+                  <option value="">Select a member...</option>
+                  {members
+                    .filter((m) => m.status === "active")
+                    .map((m) => (
+                      <option key={m.id} value={m.user_id}>
+                        {m.user_name}
+                      </option>
+                    ))}
+                </select>
+              </label>
+              <fieldset className="col-span-2">
+                <legend className="text-xs font-semibold text-neutral-700">Resources</legend>
+                {!reqUserId ? (
+                  <p className="text-xs text-neutral-500 mt-1">Select a member to see their access.</p>
+                ) : (
+                  <ul className="mt-1 divide-y divide-neutral-100 rounded-xl border border-neutral-200">
+                    {resources
+                      .filter((r) => r.status === "active")
+                      .map((r) => {
+                        const st = accessState(r.id);
+                        const locked = st === "pending" || st === "approved";
+                        return (
+                          <li key={r.id}>
+                            <label className="flex items-center gap-2 px-3 py-2 text-xs">
+                              <input
+                                type="checkbox"
+                                disabled={locked || busy}
+                                checked={picked.includes(r.id)}
+                                onChange={(e) =>
+                                  setPicked((p) => (e.target.checked ? [...p, r.id] : p.filter((x) => x !== r.id)))
+                                }
+                              />
+                              <span className="text-neutral-500">{RESOURCE_KIND_LABELS[r.kind]}</span>
+                              <span className="font-mono font-semibold text-[#171717]">{r.ref}</span>
+                              <span className="ml-auto rounded-full border border-neutral-200 px-2 py-0.5 text-neutral-600">
+                                {BADGES[st]}
+                              </span>
+                            </label>
+                          </li>
+                        );
+                      })}
+                  </ul>
+                )}
+              </fieldset>
+              <label className="col-span-2 text-xs font-semibold text-neutral-700">
+                Reason (optional)
+                <input
+                  type="text"
+                  maxLength={500}
+                  value={reqReason}
+                  onChange={(e) => setReqReason(e.target.value)}
+                  className={`${selectClass} mt-1 font-normal`}
+                />
+              </label>
+              <div className="col-span-2 flex justify-end">
+                <button
+                  type="submit"
+                  disabled={busy || picked.length === 0}
+                  className="rounded-full bg-[#171717] hover:bg-[#E91D27] text-white text-xs font-semibold px-4 py-2 transition cursor-pointer disabled:opacity-50"
+                >
+                  Request access ({picked.length})
+                </button>
+              </div>
+            </form>
+            {accessRequests.length === 0 ? (
+              <p className="text-xs text-neutral-500">No access requests yet.</p>
+            ) : (
+              <ul className="divide-y divide-neutral-100 rounded-xl border border-neutral-200">
+                {accessRequests.map((r) => (
+                  <li key={r.id} className="px-3 py-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[#171717]">
+                        {r.target_user_name} &rarr; <span className="font-mono">{r.resource_ref}</span>
+                      </span>
+                      <span className="text-neutral-600">{r.status}</span>
+                    </div>
+                    {r.status === "rejected" && r.review_note && (
+                      <div className="text-[#E91D27] mt-0.5">Reason: {r.review_note}</div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
+      </div>
     </div>
   );
 };

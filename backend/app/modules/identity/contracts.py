@@ -6,10 +6,11 @@ MUST import only from this module instead of touching identity repositories/tabl
 """
 
 from dataclasses import dataclass
+from datetime import date
 
 from sqlalchemy.orm import Session
 
-from app.modules.identity.models import DepartmentKind, UserRole
+from app.modules.identity.models import DepartmentCode, DepartmentKind, UserRole
 from app.modules.identity.repository import identity_repo
 
 
@@ -27,6 +28,7 @@ class UserSummaryDTO:
     paid_leave_eligible: bool
     manager_id: str | None
     is_active: bool
+    contract_end_date: date | None
 
     @property
     def is_project_manager(self) -> bool:
@@ -42,11 +44,11 @@ class UserSummaryDTO:
 
     @property
     def is_it(self) -> bool:
-        return self.department_code == "it"
+        return self.department_code == DepartmentCode.IT.value
 
     @property
     def is_hr(self) -> bool:
-        return self.department_code == "hr"
+        return self.department_code == DepartmentCode.HR.value
 
 
 @dataclass(frozen=True)
@@ -78,6 +80,7 @@ class IdentityContract:
             paid_leave_eligible=user.paid_leave_eligible,
             manager_id=user.manager_id,
             is_active=user.is_active,
+            contract_end_date=user.contract_end_date,
         )
 
     def get_privacy_flags(self, db: Session, user_id: str) -> PrivacyFlagsDTO:
@@ -112,6 +115,10 @@ class IdentityContract:
             if summary:
                 result.append(summary)
         return result
+
+    def session_is_active(self, db: Session, session_id: str, user_id: str) -> bool:
+        """The login session (access token `sid`) is not logged out, revoked or expired."""
+        return identity_repo.session_is_active(db, session_id, user_id)
 
     def record_audit_log(
         self,

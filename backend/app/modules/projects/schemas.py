@@ -1,12 +1,16 @@
 from datetime import date, datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, EmailStr, Field, model_validator
 
-from app.modules.integrations.models import WorktoolProvider
 from app.modules.projects.models import (
+    AccessRequestStatus,
+    AccessRequestType,
+    ExternalIdentityStatus,
+    ExternalProvider,
+    MembershipStatus,
     ProjectStatus,
-    ResourceAccessLevel,
-    ResourceAccessStatus,
+    ResourceKind,
+    ResourceStatus,
 )
 
 
@@ -40,6 +44,12 @@ class ProjectManagerOptionOut(BaseModel):
     weekly_capacity_hours: float
 
 
+class ProjectBriefOut(BaseModel):
+    id: str
+    code: str
+    name: str
+
+
 class ProjectOut(BaseModel):
     id: str
     code: str
@@ -64,82 +74,100 @@ class ProjectOut(BaseModel):
     reviewed_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
-    member_count: int = 0
-    pending_access_request_count: int = 0
 
 
-class SectorEmployeeOptionOut(BaseModel):
-    id: str
-    email: str
-    full_name: str
-    role: str
-    department_code: str
-    department_name: str
-    employment_type: str
-    weekly_capacity_hours: float
-
-
-class ProjectMemberCreateRequest(BaseModel):
+class MemberAddRequest(BaseModel):
     user_id: str = Field(..., min_length=1)
-    role_on_project: str = Field(default="Contributor", min_length=2, max_length=120)
 
 
-class ProjectMemberOut(BaseModel):
+class MembershipOut(BaseModel):
     id: str
     project_id: str
     user_id: str
     user_name: str
     user_email: str
-    user_role: str
-    employment_type: str
-    weekly_capacity_hours: float
-    role_on_project: str
-    assigned_by_user_id: str
-    assigned_by_name: str
-    is_active: bool
-    assigned_at: datetime
+    start_date: date
+    end_date: date | None = None
+    status: MembershipStatus
+    created_by_user_id: str
+    created_at: datetime
 
 
-class ResourceAccessRequestCreate(BaseModel):
+class ResourceRegisterRequest(BaseModel):
+    kind: ResourceKind
+    ref: str = Field(..., min_length=1, max_length=255)
+
+
+class ResourceOut(BaseModel):
+    id: str
+    project_id: str
+    kind: ResourceKind
+    ref: str
+    status: ResourceStatus
+    created_by_user_id: str
+    created_at: datetime
+
+
+class AccessRequestCreateRequest(BaseModel):
+    resource_id: str = Field(..., min_length=1)
     target_user_id: str = Field(..., min_length=1)
-    provider: WorktoolProvider
-    resource_identifier: str = Field(..., min_length=2, max_length=200)
-    access_level: ResourceAccessLevel = ResourceAccessLevel.WRITE
-    external_username: str = Field(default="", max_length=120)
-    justification: str = Field(..., min_length=3, max_length=500)
+    reason: str = Field(default="", max_length=500)
 
 
-class ResourceAccessReviewRequest(BaseModel):
-    decision: str = Field(..., pattern="^(grant|reject)$")
+class AccessRequestReviewRequest(BaseModel):
+    decision: str = Field(..., pattern="^(approve|reject)$")
     review_note: str = Field(default="", max_length=500)
+    # Tool account, needed on the first approved GitHub/Jira request for a person.
+    handle: str | None = Field(default=None, max_length=255)
+    email: EmailStr | None = None
 
 
-class ResourceAccessRevokeRequest(BaseModel):
+class AccessRequestOut(BaseModel):
+    id: str
+    type: AccessRequestType
+    status: AccessRequestStatus
+    project_id: str
+    project_code: str
+    resource_id: str
+    resource_kind: ResourceKind
+    resource_ref: str
+    target_user_id: str
+    target_user_name: str
+    requested_by_user_id: str
+    requested_by_name: str
+    reviewed_by_user_id: str | None = None
+    reason: str
+    review_note: str
+    expires_at: date | None = None
+    created_at: datetime
+    reviewed_at: datetime | None = None
+    # Live: does the person have a linked tool account for this resource's tool? Always true for kinds
+    # that need none (e.g. test_environment). False on an approved grant = "waiting for them to connect".
+    account_linked: bool = True
+
+
+class ProjectCloseRequest(BaseModel):
     reason: str = Field(..., min_length=3, max_length=500)
 
 
-class ResourceAccessRequestOut(BaseModel):
+class ExternalIdentityOut(BaseModel):
     id: str
-    project_id: str
-    project_code: str
-    project_name: str
-    department_code: str
-    department_name: str
-    target_user_id: str
-    target_user_name: str
-    target_user_email: str
-    requested_by_pm_id: str
-    requested_by_pm_name: str
-    reviewed_by_it_id: str | None = None
-    reviewed_by_it_name: str | None = None
-    provider: WorktoolProvider
-    resource_identifier: str
-    access_level: ResourceAccessLevel
-    external_username: str
-    justification: str
-    status: ResourceAccessStatus
-    worktool_sync_status: str
-    worktool_sync_detail: str
-    review_note: str
+    user_id: str
+    provider: ExternalProvider
+    handle: str
+    email: str | None = None
+    status: ExternalIdentityStatus
     created_at: datetime
-    reviewed_at: datetime | None = None
+
+
+class ExternalIdentityUpdateRequest(BaseModel):
+    """IT correction of a recorded tool account (US30); same rules as recording it on approval."""
+
+    handle: str | None = Field(default=None, max_length=255)
+    email: EmailStr | None = None
+
+    @model_validator(mode="after")
+    def _something(self):
+        if self.handle is None and self.email is None:
+            raise ValueError("Send a handle, an email or both.")
+        return self
