@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { ChevronLeft, ChevronRight, Clock, Plus, Send, Upload, X } from "lucide-react";
+import { useAuth } from "../auth/AuthContext";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import type {
   CalendarImportResult,
@@ -82,6 +83,15 @@ const sourceLabel = (ln: TimesheetLine) =>
     ? "from app activity"
     : "from activity";
 
+const SKIP_REASONS: [Exclude<keyof CalendarImportResult, "imported" | "updated" | "unchanged">, string][] = [
+  ["skipped_not_invited", "without your work email"],
+  ["skipped_declined", "declined"],
+  ["skipped_cancelled", "cancelled"],
+  ["skipped_all_day", "all-day"],
+  ["skipped_no_end", "with no end time"],
+  ["skipped_invalid", "unreadable"],
+];
+
 const smallButton =
   "rounded-full border border-neutral-200 px-2.5 py-1 text-[11px] font-semibold text-neutral-700 hover:border-[#171717] hover:text-[#171717] transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed";
 const inputClass =
@@ -90,6 +100,7 @@ const inputClass =
 const EMPTY_FORM = { project_id: "", type: "", day: "", hours: "", note: "" };
 
 export const MyTimesheetPage: React.FC = () => {
+  const { user } = useAuth();
   const today = todayInColombo();
   const currentWeek = saturdayOf(today);
   const [weekStart, setWeekStart] = useState(currentWeek);
@@ -239,12 +250,13 @@ export const MyTimesheetPage: React.FC = () => {
         method: "POST",
         body: data,
       });
-      const skipped =
-        r.skipped_cancelled + r.skipped_all_day + r.skipped_declined + r.skipped_not_invited +
-        r.skipped_no_end + r.skipped_invalid;
+      const reasons = SKIP_REASONS.filter(([key]) => r[key] > 0);
+      const skipped = reasons.reduce((sum, [key]) => sum + r[key], 0);
       await loadData();
       setNotice(
-        `Calendar imported: ${r.imported} new, ${r.updated} updated, ${r.unchanged} unchanged, ${skipped} skipped.`
+        `Calendar imported: ${r.imported} new, ${r.updated} updated, ${r.unchanged} unchanged, ${skipped} skipped` +
+          (skipped ? ` (${reasons.map(([key, why]) => `${r[key]} ${why}`).join(", ")}).` : ".") +
+          (r.skipped_not_invited ? ` Only meetings that include ${user?.email ?? "your work email"} are counted.` : "")
       );
     }, "Failed to import the calendar file.");
   };
@@ -619,6 +631,7 @@ export const MyTimesheetPage: React.FC = () => {
                 <h2 className="font-display text-base font-bold text-[#171717]">This week's evidence</h2>
                 <p className="text-xs text-neutral-500 mt-0.5">
                   Only you see these details. Place unmatched items on a project, mark them Internal or dismiss them.
+                  Calendar files count only meetings that include your work email.
                 </p>
               </div>
               <label className={`${smallButton} inline-flex items-center gap-1.5 focus-within:ring-2 focus-within:ring-[#171717]`}>
