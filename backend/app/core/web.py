@@ -9,10 +9,10 @@ from fastapi.staticfiles import StaticFiles
 from app.core.config import Settings
 from app.demo.webhook_gateway import ALLOWED as WEBHOOK_PATHS
 
-# The Vite build has no inline script or style; fonts come from Google Fonts, the logo and favicon from surge.global.
+# The Vite build has no inline script or style; fonts come from Google Fonts.
 SPA_CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; "
-    "font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://surge.global; "
+    "font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; "
     "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
 )
 
@@ -56,7 +56,7 @@ def install_web(app: FastAPI, settings: Settings) -> None:
         if path == "api" or path.startswith("api/"):
             return JSONResponse({"detail": "Not Found"}, status_code=404)
         file = (dist / path).resolve()
-        # root files such as /surge-favicon.svg; blocks ../ escapes; index.html only via the fallback (CSP + no-cache)
+        # root files such as /surge-icon.png; blocks ../ escapes; index.html only via the fallback (CSP + no-cache)
         if file != dist / "index.html" and file.is_file() and file.is_relative_to(dist):
             return FileResponse(file)
         # no-cache so a new deploy's hashed asset names are picked up straight away
