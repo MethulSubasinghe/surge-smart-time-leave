@@ -424,3 +424,41 @@ def test_validation_and_ownership(maya):
     assert client.patch(f"/api/timesheets/lines/{line_id}", headers=liam, json={"status": "removed"}).status_code == 404
     assert client.post(f"/api/timesheets/{sheet['id']}/submit", headers=liam, json={}).status_code == 404
     assert open_week(client, liam)["id"] != sheet["id"]
+
+
+def test_evidence_without_hours_is_explained(test_env, maya):
+    client, headers, ids = maya
+    db, maya_id = maya_db(test_env)
+    short = [log(maya_id, ids["TECH-NOVA"], "issue_transition", WED, "14:00", key="NOVA-9", status_to="In Progress"),
+             log(maya_id, ids["TECH-NOVA"], "issue_transition", WED, "14:02", key="NOVA-9",
+                 status_from="In Progress", status_to="In Review")]
+    db.add_all(short)
+    db.commit()
+    short_ids = {e.id for e in short}
+
+    sheet = open_week(client, headers)
+    assert {i: r for i, r in sheet["evidence_notes"].items() if i in short_ids} == dict.fromkeys(short_ids, "too_short")
+    on_lines = {i for g in sheet["groups"] for ln in g["lines"] for i in ln["evidence_ids"]}
+    assert on_lines and not on_lines & set(sheet["evidence_notes"])  # counted evidence needs no excuse
+    assert "not_attending" in sheet["evidence_notes"].values()  # the declined Orbit planning
+
+    # Work inside a line the employee already confirmed: covered, once the page is opened again.
+    block = next(ln for ln in lines_on(sheet, TUE) if ln["source"] == "jira")
+    commit = log(maya_id, ids["TECH-NOVA"], "commit", TUE, "10:30")
+    db.add(commit)
+    db.commit()
+    confirmed = client.patch(f"/api/timesheets/lines/{block['id']}", headers=headers, json={"status": "confirmed"}).json()
+    assert commit.id not in confirmed["evidence_notes"]
+    sheet = open_week(client, headers)
+    assert sheet["evidence_notes"][commit.id] == "covered"
+    before = [(ln["id"], ln["hours"]) for g in sheet["groups"] for ln in g["lines"]]
+
+    assert client.post(f"/api/timesheets/{sheet['id']}/submit", headers=headers,
+                       json={"acknowledge_under_cap": True}).status_code == 200
+    late = log(maya_id, ids["TECH-NOVA"], "commit", THU, "10:00")
+    db.add(late)
+    db.commit()
+    locked = open_week(client, headers)
+    assert locked["evidence_notes"][late.id] == "locked"
+    assert [(ln["id"], ln["hours"]) for g in locked["groups"] for ln in g["lines"]] == before  # explained, not changed
+    db.close()

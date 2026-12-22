@@ -313,7 +313,11 @@ export interface Timesheet {
   return_reason: string;
   days: TimesheetDay[];
   groups: TimesheetGroup[];
+  evidence_notes: Record<string, EvidenceNote>; // evidence id -> why it is on no line
 }
+
+export type EvidenceNote =
+  | "too_short" | "outside_hours" | "overlap" | "in_block" | "day_full" | "weekend" | "not_attending" | "covered" | "locked";
 
 // Body of the submit 422: per-day problems.
 export interface TimesheetSubmitProblems {

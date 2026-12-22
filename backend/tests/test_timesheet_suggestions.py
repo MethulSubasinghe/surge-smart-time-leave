@@ -357,3 +357,23 @@ def test_reassignment_while_in_progress_hands_the_window_over():
         [(NOVA, "jira", Decimal(h), ("weak",))] for h in ("5.5", "6", "3")
     ]
     assert liam_week[THU].lines == ()
+
+
+def test_dropped_evidence_says_why():
+    def why(items, day=TUE, **kw):
+        return [reason for _, reason in build(items, **kw)[day].dropped]
+
+    seconds = [EvidenceItem("o", "issue_transition", NOVA, at(TUE, "14:00"), ref="N-1", status_to="In Progress"),
+               EvidenceItem("c", "issue_transition", NOVA, at(TUE, "14:00") + timedelta(seconds=2), ref="N-1",
+                            status_from="In Progress", status_to="In Review")]
+    assert build(seconds)[TUE].dropped == ((("o", "c"), "too_short"),) and build(seconds)[TUE].lines == ()
+    assert why(jira(TUE, "12:05", "12:08", "N-1")) == ["outside_hours"]  # lunch
+    assert why(jira(TUE, "18:00", "19:00", "N-1")) == ["outside_hours"]
+    assert why([meeting(TUE, "10:00", "11:00"), *jira(TUE, "10:00", "11:00", "N-1")]) == ["overlap"]
+    assert why([meeting(TUE, "08:00", "14:00"), *jira(TUE, "15:00", "16:00", "N-1")]) == ["day_full"]
+    assert why([commit(SAT, "10:00")], day=SAT) == ["weekend"]
+    assert why([meeting(TUE, "08:00", "14:00"), *seconds]) == ["too_short"]  # not "day full"
+    tuesday = build(maya_tuesday())[TUE]  # commits inside the block sit on the Jira line
+    assert {i for ids, _ in tuesday.dropped for i in ids} <= {i for ln in tuesday.lines for i in ln.evidence_ids}
+    evening = [*jira(TUE, "10:00", "10:00", "N-1", end_day=WED), commit(TUE, "20:00")]
+    assert build(evening)[TUE].dropped == (((evening[-1].id,), "in_block"),)

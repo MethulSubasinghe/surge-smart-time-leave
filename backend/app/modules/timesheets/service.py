@@ -35,7 +35,7 @@ from app.modules.timesheets.schemas import (
     SubmitRequest,
     TimesheetOut,
 )
-from app.modules.timesheets.suggestions import EvidenceItem, build_suggestions
+from app.modules.timesheets.suggestions import DaySuggestion, EvidenceItem, build_suggestions
 
 QUARTER = Decimal("0.25")
 EDITABLE = {TimesheetStatus.DRAFT.value, TimesheetStatus.RETURNED.value}
@@ -238,10 +238,11 @@ class TimesheetService:
         if sheet.status in EDITABLE and identity_contract.get_privacy_flags(db, actor.id).timesheet_suggestions_enabled:
             self._sync_suggestions(db, actor, sheet)
         db.commit()
-        return self._serialize(db, actor, sheet)
+        return self._serialize(db, actor, sheet, synced=True)
 
-    def _sync_suggestions(self, db: Session, actor: UserSummaryDTO, sheet: Timesheet) -> None:
-        """Rebuild the week from evidence; lines the employee touched stay, untouched suggestions follow the evidence."""
+    def _build_week(
+        self, db: Session, actor: UserSummaryDTO, sheet: Timesheet
+    ) -> tuple[list[EvidenceItem], dict[date, DaySuggestion]]:
         start = business_day_start(sheet.week_start)
         end = start + timedelta(days=7)
         # From 7 days earlier, so a Jira window opened last week still fills this one (suggestions.py).
@@ -249,12 +250,42 @@ class TimesheetService:
             db, user_id=actor.id, start_utc=start - timedelta(days=7), end_utc=end
         )
         now = _utcnow()
+        items = [_item(e) for e in evidence if e.match_status in ("matched", "internal") and e.occurred_at < now]
         week = build_suggestions(
-            [_item(e) for e in evidence if e.match_status in ("matched", "internal") and e.occurred_at < now],
+            items,
             week_start=sheet.week_start,
             weekly_capacity_hours=actor.weekly_capacity_hours,
             now=now if now < end else None,  # an unfinished week ends open Jira windows now
         )
+        return items, week
+
+    def _evidence_notes(
+        self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, lines: list[TimesheetLine], *, synced: bool
+    ) -> dict[str, str]:
+        """Why placed evidence is on no line. It explains the builder's result and never changes the sheet."""
+        if not identity_contract.get_privacy_flags(db, actor.id).timesheet_suggestions_enabled:
+            return {}
+        items, week = self._build_week(db, actor, sheet)
+        notes = {i.id: "not_attending" for i in items if (i.response or "").casefold() in ("declined", "cancelled")}
+        for day in week.values():
+            for ids, reason in day.dropped:
+                notes.update(dict.fromkeys(ids, reason))
+        editable = sheet.status in EDITABLE
+        for day in week.values():  # last: a window dropped on one day may have a line on another
+            for s in day.lines:
+                for evidence_id in s.evidence_ids:
+                    if editable and not synced:
+                        notes.pop(evidence_id, None)  # new since the page was opened: a line follows on the next open
+                    else:
+                        notes[evidence_id] = "covered" if editable else "locked"
+        for ln in lines:
+            for evidence_id in ln.evidence_ids or []:
+                notes.pop(evidence_id, None)
+        return notes
+
+    def _sync_suggestions(self, db: Session, actor: UserSummaryDTO, sheet: Timesheet) -> None:
+        """Rebuild the week from evidence; lines the employee touched stay, untouched suggestions follow the evidence."""
+        _, week = self._build_week(db, actor, sheet)
 
         def key(day, project_id, source, evidence_ids) -> tuple:
             return day, project_id, source, tuple(sorted(evidence_ids or []))
@@ -296,7 +327,9 @@ class TimesheetService:
             for ln in leftovers:
                 timesheet_repo.delete(db, ln)
 
-    def _serialize(self, db: Session, actor: UserSummaryDTO, sheet: Timesheet) -> TimesheetOut:
+    def _serialize(
+        self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, *, synced: bool = False
+    ) -> TimesheetOut:
         lines = timesheet_repo.list_lines(db, timesheet_id=sheet.id)
         totals = _day_totals(lines)
         days = []
@@ -317,6 +350,7 @@ class TimesheetService:
             return_reason=sheet.return_reason,
             days=days,
             groups=groups,
+            evidence_notes=self._evidence_notes(db, actor, sheet, lines, synced=synced),
         )
 
     # ---------- Write ----------

@@ -6,6 +6,7 @@ import type {
   CalendarImportResult,
   Evidence,
   EvidenceMatchStatus,
+  EvidenceNote,
   ProjectBrief,
   Timesheet,
   TimesheetLine,
@@ -79,9 +80,34 @@ const sourceLabel = (ln: TimesheetLine) =>
     ? "manual"
     : ln.status === "edited" && ln.was_hours != null
     ? `edited (was ${ln.was_hours}h)`
-    : ln.source === "app"
-    ? "from app activity"
-    : "from activity";
+    : SOURCE_LABELS[ln.source];
+
+const SOURCE_LABELS = {
+  github: "from GitHub",
+  jira: "from Jira",
+  calendar: "from calendar",
+  app: "from app activity",
+} as const;
+
+// How the suggested hours were worked out (backend: timesheets/suggestions.py).
+const HOW_COUNTED = {
+  github: "Work less than 2 hours apart counts as one session, starting 30 minutes before the first item. Rounded to 15 minutes.",
+  jira: "Time the ticket stayed In Progress between 9:00 and 17:00, without lunch (12:00–12:30), or a session of other ticket moves. Rounded to 15 minutes.",
+  calendar: "The length of the meeting, rounded to 15 minutes.",
+  app: "Actions less than 2 hours apart count as one session, starting 30 minutes before the first. Rounded to 15 minutes.",
+} as const;
+
+const NOTE_LABELS: Record<EvidenceNote, string> = {
+  too_short: "No hours: less than 8 minutes of it count, so it rounds to 0.",
+  outside_hours: "No hours: outside 9:00–17:00 or during lunch (12:00–12:30).",
+  overlap: "No hours: this time is already counted in another line.",
+  in_block: "No extra hours: done while a ticket on this project was In Progress.",
+  day_full: "No hours: the day's limit is already reached.",
+  weekend: "No hours: weekends have no daily hours.",
+  not_attending: "No hours: the meeting was declined or cancelled.",
+  covered: "Not added: you already answered for this work in another line.",
+  locked: "Not on a line: a submitted timesheet no longer changes.",
+};
 
 const SKIP_REASONS: [Exclude<keyof CalendarImportResult, "imported" | "updated" | "unchanged">, string][] = [
   ["skipped_not_invited", "without your work email"],
@@ -369,7 +395,7 @@ export const MyTimesheetPage: React.FC = () => {
               <span className="text-neutral-500">
                 Week total <span className="font-semibold text-[#171717] tabular-nums">{weekTotal}h</span>
               </span>
-              {!editable && <span className="text-neutral-500">This timesheet is read-only.</span>}
+              {!editable && <span className="text-neutral-500">This timesheet is read-only, so new activity is not added to it.</span>}
               {loading && (
                 <span role="status" className="text-neutral-500">
                   Refreshing...
@@ -482,6 +508,7 @@ export const MyTimesheetPage: React.FC = () => {
                             )}
                             {openEvidence === ln.id && (
                               <ul id={`line-evidence-${ln.id}`} className="mt-1 space-y-1">
+                                {ln.source !== "manual" && <li className="text-neutral-500">{HOW_COUNTED[ln.source]}</li>}
                                 {evidence
                                   .filter((ev) => ln.evidence_ids.includes(ev.id))
                                   .map((ev) => (
@@ -685,6 +712,10 @@ export const MyTimesheetPage: React.FC = () => {
                           <td className="px-4 py-2 text-neutral-700">
                             {ev.detail}
                             {ev.resource_ref && <div className="text-neutral-400 font-mono">{ev.resource_ref}</div>}
+                            {/* "?.": during a deploy this page can briefly talk to the previous API. */}
+                            {sheet.evidence_notes?.[ev.id] && (
+                              <div className="mt-0.5 text-amber-800">{NOTE_LABELS[sheet.evidence_notes[ev.id]]}</div>
+                            )}
                           </td>
                           <td className="px-4 py-2 whitespace-nowrap">
                             {ev.match_status === "matched" ? (
