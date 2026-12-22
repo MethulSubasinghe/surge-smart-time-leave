@@ -17,6 +17,8 @@ services:
     build: ./src
     image: surge-prod:latest
     env_file: production.env
+    environment:
+      PORT: "8095"
     depends_on:
       surge-prod-db:
         condition: service_healthy

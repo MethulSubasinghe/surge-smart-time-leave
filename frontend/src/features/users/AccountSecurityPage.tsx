@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
   CheckCircle2,
-  EyeOff,
   KeyRound,
   Laptop,
   Link2,
@@ -309,8 +308,8 @@ export const AccountSecurityPage: React.FC = () => {
                     ],
                     [
                       "calendar_enabled",
-                      "Google Calendar Activity",
-                      "Allow permitted work calendar meetings to suggest time blocks.",
+                      "Calendar Meetings",
+                      "Allow meetings from the calendar file you import to suggest time blocks.",
                     ],
                     [
                       "github_enabled",
@@ -319,22 +318,14 @@ export const AccountSecurityPage: React.FC = () => {
                     ],
                     [
                       "jira_enabled",
-                      "Jira Issue & Worklog Activity",
+                      "Jira Issue Activity",
                       "Allow transitioned Jira tasks to suggest project hours.",
-                    ],
-                    [
-                      "share_activity_titles_with_manager",
-                      "Share Activity Titles with Manager",
-                      "When off, managers only see project totals and hours — raw meeting/commit titles remain private.",
                     ],
                   ] as const
                 ).map(([field, title, desc]) => (
                   <div key={field} className="py-3.5 flex items-center justify-between gap-4">
                     <div>
                       <div className="text-sm font-semibold text-[#171717] flex items-center gap-1.5">
-                        {field === "share_activity_titles_with_manager" && (
-                          <EyeOff className="w-3.5 h-3.5 text-neutral-400" />
-                        )}
                         {title}
                       </div>
                       <p className="text-xs text-neutral-500 mt-0.5">{desc}</p>

@@ -1,4 +1,4 @@
-# Root build context (Dockerfile / heroku.yml). Compose builds use backend/ and frontend/ and their own ignores.
+# Root build context (Dockerfile). Compose builds use backend/ and frontend/ and their own ignores.
 .git
 .gstack
 **/.claude-flow

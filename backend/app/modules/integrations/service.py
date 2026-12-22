@@ -435,8 +435,9 @@ class IntegrationsService:
                 if split:
                     rows.append((assignee_event_id, assignee_id, "assignee", ev.assignee))
                 for external_event_id, person_id, role, account in rows:
-                    if person_id is None:
-                        continue
+                    person = person_id and identity_contract.get_user_summary(db, person_id)
+                    if not person or not person.is_active:
+                        continue  # people who left keep their link, but nothing new is stored about them
                     if not getattr(identity_contract.get_privacy_flags(db, person_id), flag):
                         continue  # access is not consent: discard without counting
                     project_id, match_status = self._match(db, user_id=person_id, kind=kind, ref=ev.resource_ref, day=day)

@@ -411,6 +411,10 @@ def test_validation_and_ownership(maya):
     tomorrow = business_today() + timedelta(days=1)
     future_week = tomorrow - timedelta(days=(tomorrow.weekday() - 5) % 7)
     future = add_line(client, headers, open_week(client, headers, future_week), tomorrow, 1)
+    next_sheet = open_week(client, headers, WEEK + timedelta(days=7 * 520))
+    early = client.post(f"/api/timesheets/{next_sheet['id']}/submit", headers=headers, json={"acknowledge_under_cap": True})
+    assert early.status_code == 422 and "not started" in early.json()["detail"]
+    assert add_line(client, headers, sheet, WED, 1, project_id="").status_code == 422  # not a phantom project
     assert future.status_code == 422 and "Future" in future.json()["detail"]
 
     # Liam cannot see or touch Maya's sheet or lines: they look missing.

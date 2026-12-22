@@ -121,13 +121,5 @@ class ProjectsContract:
             db, user_id=user_id, provider=provider, handle=handle, email=email, ctx=ctx
         )
 
-    def list_active_projects(
-        self, db: Session, *, department_code: str | None = None
-    ) -> list[ProjectSummaryDTO]:
-        rows = project_repo.list_projects(
-            db, department_code=department_code, status=ProjectStatus.ACTIVE.value
-        )
-        return [_summary(p) for p in rows]
-
 
 projects_contract = ProjectsContract()
