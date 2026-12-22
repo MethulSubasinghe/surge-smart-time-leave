@@ -41,7 +41,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title=settings.app_name,
         version="0.1.0-part1",
-        description="Modular Monolith API for Surge Global — Part 1: Identity, Hierarchy, Security & Account Portals",
+        description="Modular Monolith API for Surge Smart Time & Leave",
         lifespan=lifespan,
         docs_url=None if docs_off else "/docs",
         redoc_url=None if docs_off else "/redoc",

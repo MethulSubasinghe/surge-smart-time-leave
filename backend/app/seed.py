@@ -403,10 +403,10 @@ def seed_surge_organization(db: Session) -> None:
 # ---------- Demo world (US32, sprint-1-flow-concept.md section 8.1) ----------
 
 # PLACEHOLDERS: replace with the real GitHub logins and Jira account IDs from Methul
-# (jira-setup-guide.md step 4), then reset the database. thiva2k (public GitHub login) plays Maya.
+# (jira-setup-guide.md step 4), then reset the database. Link a real person's account through Connect GitHub instead.
 # The replay fixtures use @github / @jira tokens, so this dict is the only place to edit.
 DEMO_TOOL_ACCOUNTS: dict[str, dict[str, str]] = {
-    "maya.fernando@surge.global": {"github": "thiva2k", "jira": "demo-jira-maya"},
+    "maya.fernando@surge.global": {"github": "demo-maya", "jira": "demo-jira-maya"},
     "liam.perera@surge.global": {"jira": "demo-jira-liam"},
     "priya.nair@surge.global": {"github": "demo-priya", "jira": "demo-jira-priya"},
     "devon.silva@surge.global": {"github": "demo-devon", "jira": "demo-jira-devon"},

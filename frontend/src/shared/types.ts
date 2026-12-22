@@ -27,7 +27,6 @@ export interface PrivacySettings {
   calendar_enabled: boolean;
   github_enabled: boolean;
   jira_enabled: boolean;
-  share_activity_titles_with_manager: boolean;
   updated_at?: string | null;
 }
 

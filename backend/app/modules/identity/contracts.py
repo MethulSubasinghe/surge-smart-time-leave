@@ -57,7 +57,6 @@ class PrivacyFlagsDTO:
     calendar_enabled: bool
     github_enabled: bool
     jira_enabled: bool
-    share_activity_titles_with_manager: bool
 
 
 class IdentityContract:
@@ -90,7 +89,6 @@ class IdentityContract:
             calendar_enabled=setting.calendar_enabled,
             github_enabled=setting.github_enabled,
             jira_enabled=setting.jira_enabled,
-            share_activity_titles_with_manager=setting.share_activity_titles_with_manager,
         )
 
     def list_department_employees(self, db: Session, department_code: str) -> list[UserSummaryDTO]:

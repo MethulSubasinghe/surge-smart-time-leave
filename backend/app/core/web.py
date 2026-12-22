@@ -1,4 +1,4 @@
-"""Single-container hosting (Heroku): webhook-only host gate, HTTPS redirect, HSTS and the built React app."""
+"""Single-container hosting: webhook-only host gate, HTTPS redirect, HSTS and the built React app."""
 
 from pathlib import Path
 
@@ -36,7 +36,7 @@ def install_web(app: FastAPI, settings: Settings) -> None:
         host = request.headers.get("host", "").split(":")[0].lower()
         if host in webhook_hosts and (request.method != "POST" or request.url.path not in WEBHOOK_PATHS):
             return JSONResponse({"detail": "Not Found"}, status_code=404)
-        # The Heroku router (over)writes X-Forwarded-Proto; redirecting is left to the app.
+        # The Cloudflare tunnel sets X-Forwarded-Proto; redirecting is left to the app.
         if production and request.headers.get("x-forwarded-proto") == "http":
             return RedirectResponse(str(request.url.replace(scheme="https", port=None)), status_code=308)
         response = await call_next(request)

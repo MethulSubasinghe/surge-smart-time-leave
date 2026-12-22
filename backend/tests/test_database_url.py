@@ -3,7 +3,7 @@ import ssl
 from app.core.database import normalize_database_url
 
 
-def test_heroku_url_without_sslmode_is_encrypted_without_verification():
+def test_remote_url_without_sslmode_is_encrypted_without_verification():
     url, args = normalize_database_url("postgres://u:p@ec2-1-2-3-4.compute-1.amazonaws.com:5432/d1")
     assert url.startswith("postgresql+pg8000://")
     ctx = args["ssl_context"]

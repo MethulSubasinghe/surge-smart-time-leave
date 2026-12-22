@@ -169,16 +169,6 @@ def test_renaming_a_fixed_term_user_with_a_missing_date_is_allowed(test_env):
     assert still_checked.status_code == 422
 
 
-# ---------- US15-01 / NFR-09: titles not shared by default ----------
-
-
-def test_share_titles_with_manager_is_off_for_a_fresh_user(test_env):
-    client, _ = test_env
-    token = _login(client, "rohan.dias@surge.global")["access_token"]
-    privacy = client.get("/api/auth/me", headers=_auth(token)).json()["privacy"]
-    assert privacy["share_activity_titles_with_manager"] is False
-
-
 # ---------- Hosting safety ----------
 
 
@@ -214,6 +204,8 @@ def test_production_refuses_default_or_short_secrets_and_demo_login():
     }
     with pytest.raises(RuntimeError, match="JWT_SECRET_KEY"):
         check_production_settings(_settings(**{**safe, "environment": "Production", "jwt_secret_key": "short"}))
+    with pytest.raises(RuntimeError, match="JWT_SECRET_KEY"):
+        check_production_settings(_settings(**{**safe, "jwt_secret_key": "replace-with-a-long-random-secret-key-min-32-chars"}))
 
     check_production_settings(_settings(**safe))
     # The default seed password is fine once seeding is off

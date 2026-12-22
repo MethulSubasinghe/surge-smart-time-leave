@@ -277,6 +277,16 @@ def test_ping_redelivery_unknown_account_and_privacy(world):
         db.close()
 
 
+def test_nothing_is_stored_about_people_who_left(world):
+    client, SessionLocal, ids = world
+    db = SessionLocal()
+    db.get(User, ids["maya"]).is_active = False
+    db.commit()
+    db.close()
+    resp = _gh(client, "push", _push("surge-global-pppm/nova", _commit("a" * 40)), "left-1")
+    assert resp.status_code == 200 and _rows(SessionLocal) == {}
+
+
 def test_concurrent_duplicate_commit_keeps_rest_of_delivery(world, monkeypatch):
     client, SessionLocal, _ = world
     assert _gh(client, "push", _push("Surge-Global-PPPM/Nova", _commit("c1")), "d1").status_code == 200

@@ -8,7 +8,7 @@ from app.modules.timesheets.models import LineSource, LineStatus, TimesheetStatu
 
 
 class ManualLineRequest(BaseModel):
-    project_id: str | None = None  # None = Internal
+    project_id: str | None = Field(default=None, min_length=1, max_length=36)  # None = Internal
     # Free text: 6.0.1 lets HR add types beyond the preset list (e.g. "fire-safety training").
     type: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=64)]
     day: date

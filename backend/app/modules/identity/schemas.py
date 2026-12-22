@@ -31,7 +31,6 @@ class PrivacySettingsOut(BaseModel):
     calendar_enabled: bool
     github_enabled: bool
     jira_enabled: bool
-    share_activity_titles_with_manager: bool
     updated_at: datetime | None = None
 
 
@@ -40,7 +39,6 @@ class PrivacySettingsUpdate(BaseModel):
     calendar_enabled: bool | None = None
     github_enabled: bool | None = None
     jira_enabled: bool | None = None
-    share_activity_titles_with_manager: bool | None = None
 
 
 class UserCapabilities(BaseModel):

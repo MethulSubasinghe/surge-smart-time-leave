@@ -2,8 +2,8 @@
 # One-time setup of a fresh Ubuntu 24.04 EC2 host (run as the ubuntu user with sudo).
 set -euo pipefail
 
-sudo apt-get update -q
-sudo apt-get install -yq docker.io docker-compose-v2
+sudo apt-get update -q </dev/null
+sudo apt-get install -yq docker.io docker-compose-v2 </dev/null
 sudo usermod -aG docker "$USER"
 
 # 2 GB swap: a t4g.small has 2 GB RAM and the frontend build needs headroom.
