@@ -12,6 +12,7 @@ const FLAG_LABELS: Record<string, string> = {
   weak: "weak",
   overlap: "overlap",
   estimate: "estimate",
+  overtime: "Overtime",
 };
 
 const STAGE_LABELS: Record<Approval["stage"], string> = {
@@ -22,6 +23,8 @@ const STAGE_LABELS: Record<Approval["stage"], string> = {
 // No groups means hours were planned but none logged: the names are then on the allocations.
 const projectNames = (a: Approval) =>
   (a.groups.length > 0 ? a.groups : a.allocations ?? []).map((p) => p.name).join(", ") || "-";
+
+const hoursApart = (normal: number, overtime: number) => `${normal}h normal, ${overtime}h overtime`;
 
 const inputClass =
   "w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs focus:outline-none focus:border-[#171717]";
@@ -205,6 +208,7 @@ export const ApprovalsPage: React.FC = () => {
               approvals.map((a) => {
                 const open = expanded === a.id;
                 const total = a.groups.reduce((s, g) => s + g.lines.reduce((t, ln) => t + ln.hours, 0), 0);
+                const overtime = a.groups.reduce((s, g) => s + g.overtime_hours, 0);
                 return (
                   <Fragment key={a.id}>
                     <tr>
@@ -213,7 +217,7 @@ export const ApprovalsPage: React.FC = () => {
                       <td className="px-4 py-3">{STAGE_LABELS[a.stage]}</td>
                       <td className="px-4 py-3 text-neutral-600">
                         {projectNames(a)}
-                        <span className="text-neutral-400"> &bull; {total}h</span>
+                        <span className="text-neutral-400"> &bull; {overtime > 0 ? hoursApart(total - overtime, overtime) : `${total}h`}</span>
                       </td>
                       <td className="px-4 py-3">
                         <div className="flex justify-end gap-2">
@@ -267,7 +271,7 @@ export const ApprovalsPage: React.FC = () => {
                               aria-label="Planned and actual hours"
                               className="mt-3 bg-white rounded-xl border border-neutral-200 overflow-x-auto"
                             >
-                              <PlannedHoursTable projects={a.allocations} />
+                              <PlannedHoursTable projects={a.allocations} withOvertime={overtime > 0} />
                             </section>
                           )}
                           {view === "pending" && <PresencePanel userId={a.user_id} weekStart={a.week_start} />}
@@ -366,6 +370,11 @@ export const ApprovalsPage: React.FC = () => {
 const HoursGrid: React.FC<{ approval: Approval }> = ({ approval }) => {
   const days = weekDays(approval.week_start);
   const lines = approval.groups.flatMap((g) => g.lines);
+  const totals = [{ label: "Day total", lines: lines.filter((ln) => !ln.overtime) }];
+  if (lines.some((ln) => ln.overtime)) {
+    totals[0].label = "Normal hours";
+    totals.push({ label: "Overtime", lines: lines.filter((ln) => ln.overtime) });
+  }
   return (
     <table className="w-full text-xs mt-3 bg-white rounded-xl border border-neutral-200">
       <caption className="sr-only">
@@ -393,6 +402,9 @@ const HoursGrid: React.FC<{ approval: Approval }> = ({ approval }) => {
           <tr className="bg-neutral-50">
             <th scope="rowgroup" colSpan={days.length + 1} className="text-left px-4 py-2 font-bold text-[#171717]">
               {g.name}
+              {g.overtime_hours > 0 && (
+                <span className="font-normal text-neutral-600"> &bull; {hoursApart(g.normal_hours, g.overtime_hours)}</span>
+              )}
             </th>
           </tr>
           {g.lines.map((ln, i) => (
@@ -409,7 +421,12 @@ const HoursGrid: React.FC<{ approval: Approval }> = ({ approval }) => {
                     </span>
                   ))}
                 </div>
-                {ln.note && <div className="text-neutral-500 mt-1">{ln.note}</div>}
+                {ln.note && (
+                  <div className="text-neutral-500 mt-1">
+                    {ln.overtime && "Reason: "}
+                    {ln.note}
+                  </div>
+                )}
               </td>
               {days.map((d) => (
                 <td key={d} className="px-2 py-2 text-center tabular-nums align-top font-semibold text-[#171717]">
@@ -422,14 +439,16 @@ const HoursGrid: React.FC<{ approval: Approval }> = ({ approval }) => {
       ))}
       <TimeOffRows timeOff={approval.time_off} days={days} />
       <tfoot className="border-t-2 border-neutral-200">
-        <tr>
-          <th scope="row" className="text-left px-4 py-2 font-bold text-[#171717]">Day total</th>
-          {days.map((d) => (
-            <td key={d} className="px-2 py-2 text-center tabular-nums font-bold text-[#171717]">
-              {lines.filter((ln) => ln.day === d).reduce((s, ln) => s + ln.hours, 0) || "–"}
-            </td>
-          ))}
-        </tr>
+        {totals.map((t) => (
+          <tr key={t.label}>
+            <th scope="row" className="text-left px-4 py-2 font-bold text-[#171717]">{t.label}</th>
+            {days.map((d) => (
+              <td key={d} className="px-2 py-2 text-center tabular-nums font-bold text-[#171717]">
+                {t.lines.filter((ln) => ln.day === d).reduce((s, ln) => s + ln.hours, 0) || "–"}
+              </td>
+            ))}
+          </tr>
+        ))}
       </tfoot>
     </table>
   );

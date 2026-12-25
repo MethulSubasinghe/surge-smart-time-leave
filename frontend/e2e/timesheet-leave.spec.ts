@@ -20,7 +20,7 @@ test("us07 approved leave shows in last week's timesheet, which can be submitted
   await rohan.getByRole("button", { name: "Send request" }).click();
   await expect(rohan.getByText(/was sent to Kavya Silva/)).toBeVisible();
 
-  // The page stays open with 8 confirmed hours on that day while the leave is approved.
+  // The page stays open with 8 confirmed hours and 2h of overtime on that day while the leave is approved.
   await openTab(rohan, "My timesheet");
   await rohan.getByRole("button", { name: "Go to last week" }).click();
   await expect(rohan.getByText("Last week", { exact: true })).toBeVisible();
@@ -30,6 +30,15 @@ test("us07 approved leave shows in last week's timesheet, which can be submitted
   await rohan.locator("#line-hours").fill("8");
   await rohan.getByRole("button", { name: "Add line", exact: true }).click();
   await expect(rohan.getByText("Line added.")).toBeVisible();
+  await rohan.getByRole("button", { name: "Add a line" }).click();
+  await rohan.locator("#line-type").fill("campaign launch");
+  await rohan.getByRole("checkbox", { name: "Overtime" }).check();
+  await rohan.locator("#line-day").selectOption(day);
+  await rohan.locator("#line-hours").fill("2");
+  await rohan.getByLabel("Reason for overtime *").fill("Launch evening");
+  await rohan.getByRole("button", { name: "Add line", exact: true }).click();
+  const overtime = rohan.getByRole("row", { name: /^campaign launch/ });
+  await expect(overtime).toBeVisible();
   const acknowledge = rohan.getByRole("checkbox", { name: /Acknowledge short days/ });
   await acknowledge.check();
 
@@ -50,9 +59,12 @@ test("us07 approved leave shows in last week's timesheet, which can be submitted
   await expect(leave.nth(index - 1)).toHaveText("8h off");
   await expect(total).toHaveText("8 / 0");
   await expect(column.nth(index)).toContainText("Over the day's hours");
+  await expect(column.nth(index)).toContainText("Overtime on a full day of leave");
   await expect(acknowledge).not.toBeChecked();
-  await rohan.getByRole("button", { name: "Remove", exact: true }).click();
+  await rohan.getByRole("row", { name: /^training/ }).getByRole("button", { name: "Remove", exact: true }).click();
   await expect(total).toHaveText("0 / 0");
+  await overtime.getByRole("button", { name: "Remove", exact: true }).click();
+  await expect(overtime.getByRole("button", { name: "Restore" })).toBeVisible();
 
   await acknowledge.check();
   await rohan.getByRole("button", { name: "Submit timesheet" }).click();

@@ -41,7 +41,8 @@ export const DescribeLeave: React.FC<{
   const [result, setResult] = useState<LeaveInterpretation | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Goes up when the request is sent and when this box goes away: an answer to an older turn comes too late.
+  // Goes up each time `disabled` changes (sending starts or ends) and when this box goes away: an answer to an
+  // older turn comes too late.
   const turn = useRef(0);
   useEffect(() => () => void turn.current++, [disabled]);
 

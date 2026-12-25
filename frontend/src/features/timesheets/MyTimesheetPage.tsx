@@ -5,7 +5,7 @@ import { ApiError, apiRequest } from "../../shared/api/client";
 import { PlannedHoursTable } from "../../shared/components/PlannedHoursTable";
 import { TimeOffRows } from "../../shared/components/TimeOffRows";
 import { WeekPicker } from "../../shared/components/WeekPicker";
-import { addDays, dateLabel, dayLabel, saturdayOf, todayInColombo, TZ } from "../../shared/dates";
+import { addDays, dateLabel, dayLabel, saturdayOf, todayInColombo, TZ, withReadableDates } from "../../shared/dates";
 import type {
   CalendarImportResult,
   Evidence,
@@ -14,6 +14,7 @@ import type {
   MyAllocation,
   ProjectBrief,
   Timesheet,
+  TimesheetDay,
   TimesheetLine,
   TimesheetStatus,
   TimesheetSubmitProblems,
@@ -40,6 +41,7 @@ const FLAG_LABELS: Record<string, string> = {
   weak: "weak",
   overlap: "overlap",
   estimate: "estimate",
+  overtime: "Overtime",
 };
 
 const DAY_PROBLEM_LABELS: Record<string, string> = {
@@ -47,6 +49,8 @@ const DAY_PROBLEM_LABELS: Record<string, string> = {
   unanswered_meeting: "Answer the meeting question",
   unassigned: "Hours left unassigned",
   leave_changed: "Leave or a holiday changed",
+  overtime_on_leave: "Overtime on a full day of leave",
+  over_total: "Too many hours with overtime",
 };
 
 const STATUS_LABELS: Record<TimesheetStatus, string> = {
@@ -115,11 +119,29 @@ const smallButton =
 const inputClass =
   "w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs focus:outline-none focus:border-[#171717]";
 
+const MAX_DAY_HOURS = 12; // normal hours plus overtime (backend: timesheets/service.py)
+
+// Most normal hours plus overtime on a day: less with leave, 0 on a full day of leave. A holiday takes nothing off.
+const overtimeLimit = (d: TimesheetDay, sheet: Timesheet) => {
+  const leave = (sheet.time_off ?? [])
+    .filter((o) => o.day === d.day && o.kind === "leave")
+    .reduce((sum, o) => sum + o.hours, 0);
+  return leave > 0 && d.cap_hours === 0 ? 0 : Math.max(MAX_DAY_HOURS - leave, 0);
+};
+
+const overtimeProblem = (d: TimesheetDay, sheet: Timesheet) => {
+  if (!d.overtime_hours) return null;
+  const limit = overtimeLimit(d, sheet);
+  if (limit === 0) return "overtime_on_leave";
+  return d.total_hours + d.overtime_hours > limit ? "over_total" : null;
+};
+
 // Whether a flag of a refused submit is still true of the reloaded sheet, which can have new suggestions.
 const stillTrue = (flag: string, day: string, sheet: Timesheet) => {
   const d = sheet.days.find((x) => x.day === day);
   if (flag === "over_cap") return !!d && d.total_hours > d.cap_hours;
   if (flag === "unassigned") return !!d && d.total_hours < d.cap_hours;
+  if (flag === "overtime_on_leave" || flag === "over_total") return !!d && overtimeProblem(d, sheet) === flag;
   if (flag === "unanswered_meeting")
     return sheet.groups.some((g) =>
       g.lines.some((ln) => ln.day === day && ln.status === "suggested" && ln.flags.includes("did_you_attend"))
@@ -127,7 +149,7 @@ const stillTrue = (flag: string, day: string, sheet: Timesheet) => {
   return true;
 };
 
-const EMPTY_FORM = { project_id: "", type: "", day: "", hours: "", note: "" };
+const EMPTY_FORM = { project_id: "", type: "", day: "", hours: "", note: "", overtime: false };
 
 export const MyTimesheetPage: React.FC = () => {
   const { user } = useAuth();
@@ -142,7 +164,7 @@ export const MyTimesheetPage: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [dayProblems, setDayProblems] = useState<Record<string, string[]>>({});
-  const [editing, setEditing] = useState<{ id: string; value: string } | null>(null);
+  const [editing, setEditing] = useState<{ id: string; value: string; reason?: string } | null>(null);
   const [acknowledge, setAcknowledge] = useState(false);
   // Projects the last submit asked a reason for. The text outlives the questions, so an edit does not lose it.
   const [questions, setQuestions] = useState<VarianceQuestion[]>([]);
@@ -211,7 +233,7 @@ export const MyTimesheetPage: React.FC = () => {
     }
   };
 
-  const patchLine = (id: string, body: { hours?: number; status?: "confirmed" | "removed" }) =>
+  const patchLine = (id: string, body: { hours?: number; note?: string; status?: "confirmed" | "removed" }) =>
     run(async () => {
       setSheet(
         await apiRequest<Timesheet>(`/api/timesheets/lines/${id}`, {
@@ -224,7 +246,7 @@ export const MyTimesheetPage: React.FC = () => {
 
   const saveHours = (e: React.FormEvent) => {
     e.preventDefault();
-    if (editing) void patchLine(editing.id, { hours: Number(editing.value) });
+    if (editing) void patchLine(editing.id, { hours: Number(editing.value), note: editing.reason?.trim() });
   };
 
   const addLine = (e: React.FormEvent) => {
@@ -240,6 +262,7 @@ export const MyTimesheetPage: React.FC = () => {
             day: form.day,
             hours: Number(form.hours),
             note: form.note.trim(),
+            overtime: form.overtime,
           }),
         })
       );
@@ -289,22 +312,19 @@ export const MyTimesheetPage: React.FC = () => {
         // Leave may have been approved since the page opened, so the flags could be about hours not shown here.
         const fresh = await loadData(); // keeps the typed reasons
         // The tick was about the hours shown before.
-        if (fresh && JSON.stringify(fresh.days) !== JSON.stringify(sheet.days)) setAcknowledge(false);
-        setDayProblems(
-          Object.fromEntries(
-            flagged
-              // The other flags of a changed day were about the hours before the reload.
-              .map((d) => [
-                d.day,
-                changed.includes(d) ? ["leave_changed"] : d.flags.filter((f) => !fresh || stillTrue(f, d.day, fresh)),
-              ] as const)
-              .filter(([, flags]) => flags.length > 0)
-          )
-        );
+        const ticked = acknowledge && (!fresh || JSON.stringify(fresh.days) === JSON.stringify(sheet.days));
+        setAcknowledge(ticked);
+        const shown = flagged
+          .map((d) => [d.day, d.flags.filter((f) => !fresh || stillTrue(f, d.day, fresh))] as const)
+          .filter(([, flags]) => flags.length > 0);
+        setDayProblems(Object.fromEntries(shown));
         const text = changed.length === 0 ? refused :
           `Leave or a holiday changed ${changed.map((d) => dateLabel(d.day)).join(", ")} after you opened this page. ` +
           "The week is now up to date. Check it, then submit again." +
-          (flagged.length > changed.length ? " Fix the other flagged days too." : "") +
+          (shown.some(([, flags]) => flags.some((f) => f !== "leave_changed")) ? " Fix the flagged days too." : "") +
+          (!ticked && fresh?.days.some((d) => d.total_hours < d.cap_hours)
+            ? " Tick the short days box if those days are correct."
+            : "") +
           (asked?.length ? " Give the reasons asked for below." : "");
         setError((loadFailed) => loadFailed ?? text);
         return;
@@ -357,15 +377,21 @@ export const MyTimesheetPage: React.FC = () => {
   const days = sheet?.days ?? [];
   const weekTotal = days.reduce((sum, d) => sum + d.total_hours, 0);
 
-  // Weekends, full days off (cap 0) and future days cannot take hours.
-  const canLog = (d: { day: string; cap_hours: number }) => d.day <= today && d.cap_hours > 0;
+  const isIntern = user?.employment_type === "intern"; // the server refuses their overtime
+
+  // Weekends, full days off (cap 0) and future days cannot take normal hours. Overtime also fits on weekends and holidays.
+  const canLog = (d: TimesheetDay, overtime: boolean) =>
+    d.day <= today && (overtime && sheet ? overtimeLimit(d, sheet) : d.cap_hours) > 0;
 
   const overAfterTimeOff = editable
-    ? days.filter((d) => d.total_hours > d.cap_hours && sheet?.time_off?.some((o) => o.day === d.day))
+    ? days.filter(
+        (d) =>
+          (d.total_hours > d.cap_hours || overtimeProblem(d, sheet)) && sheet.time_off?.some((o) => o.day === d.day)
+      )
     : [];
 
   const openAddForm = () => {
-    const openDays = days.filter(canLog).map((d) => d.day);
+    const openDays = days.filter((d) => canLog(d, false)).map((d) => d.day);
     setForm({ ...EMPTY_FORM, day: openDays[openDays.length - 1] ?? "" });
     setError(null);
     setShowAdd(true);
@@ -405,7 +431,7 @@ export const MyTimesheetPage: React.FC = () => {
       {/* Feedback Alerts */}
       {error && !showAdd && (
         <div role="alert" className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-[#E91D27] flex items-center justify-between gap-3">
-          <span>{error}</span>
+          <span>{withReadableDates(error)}</span>
           <button type="button" aria-label="Dismiss error" onClick={() => setError(null)} className="cursor-pointer">
             <X className="w-4 h-4" />
           </button>
@@ -435,6 +461,12 @@ export const MyTimesheetPage: React.FC = () => {
               </span>
               <span className="text-neutral-500">
                 Week total <span className="font-semibold text-[#171717] tabular-nums">{weekTotal}h</span>
+                {sheet.overtime_hours > 0 && (
+                  <>
+                    {" "}normal hours, plus{" "}
+                    <span className="font-semibold text-[#171717] tabular-nums">{sheet.overtime_hours}h</span> overtime
+                  </>
+                )}
               </span>
               {!editable && <span className="text-neutral-500">This timesheet is read-only, so new activity is not added to it.</span>}
               {loading && (
@@ -468,8 +500,17 @@ export const MyTimesheetPage: React.FC = () => {
               <ul className="list-disc pl-5">
                 {overAfterTimeOff.map((d) => (
                   <li key={d.day}>
-                    {dayLabel(d.day)}: {d.total_hours}h on your lines,{" "}
-                    {d.cap_hours === 0 ? "but it is a full day off" : `at most ${d.cap_hours}h possible`}
+                    {dayLabel(d.day)}:{" "}
+                    {d.total_hours > d.cap_hours ? (
+                      <>
+                        {d.total_hours}h on your lines,{" "}
+                        {d.cap_hours === 0 ? "but it is a full day off" : `at most ${d.cap_hours}h possible`}
+                      </>
+                    ) : overtimeLimit(d, sheet) === 0 ? (
+                      `${d.overtime_hours}h of overtime, but it is a full day of leave`
+                    ) : (
+                      `${d.total_hours + d.overtime_hours}h with overtime, at most ${overtimeLimit(d, sheet)}h possible`
+                    )}
                   </li>
                 ))}
               </ul>
@@ -549,7 +590,30 @@ export const MyTimesheetPage: React.FC = () => {
                                 </span>
                               ))}
                             </div>
-                            {ln.note && <div className="text-neutral-500 mt-1">{ln.note}</div>}
+                            {isEditing && ln.overtime ? (
+                              <label className="block mt-2 font-semibold text-neutral-700">
+                                Reason for overtime *
+                                <textarea
+                                  form={`edit-${ln.id}`}
+                                  rows={3}
+                                  autoFocus
+                                  required
+                                  minLength={3}
+                                  maxLength={500}
+                                  value={editing.reason}
+                                  onChange={(e) => setEditing({ ...editing, reason: e.target.value })}
+                                  onKeyDown={(e) => e.key === "Escape" && setEditing(null)}
+                                  className={`${inputClass} mt-1 font-normal`}
+                                />
+                              </label>
+                            ) : (
+                              ln.note && (
+                                <div className="text-neutral-500 mt-1">
+                                  {ln.overtime && "Reason: "}
+                                  {ln.note}
+                                </div>
+                              )
+                            )}
                             {ln.evidence_ids.length > 0 && (
                               <button
                                 type="button"
@@ -584,12 +648,12 @@ export const MyTimesheetPage: React.FC = () => {
                                     type="number"
                                     step={0.25}
                                     min={0}
-                                    max={24}
+                                    max={ln.overtime ? MAX_DAY_HOURS : 24}
                                     required
-                                    autoFocus
+                                    autoFocus={!ln.overtime}
                                     aria-label={`Hours for ${ln.type} on ${dayLabel(ln.day)}`}
                                     value={editing.value}
-                                    onChange={(e) => setEditing({ id: ln.id, value: e.target.value })}
+                                    onChange={(e) => setEditing({ ...editing, value: e.target.value })}
                                     onKeyDown={(e) => e.key === "Escape" && setEditing(null)}
                                     className="w-16 rounded-lg border border-neutral-300 px-1.5 py-1 text-xs text-center focus:outline-none focus:border-[#171717]"
                                   />
@@ -631,8 +695,8 @@ export const MyTimesheetPage: React.FC = () => {
                                         Confirm
                                       </button>
                                     )}
-                                    <button type="button" disabled={busy} onClick={() => setEditing({ id: ln.id, value: String(ln.hours) })} className={smallButton}>
-                                      Edit hours
+                                    <button type="button" disabled={busy} onClick={() => setEditing({ id: ln.id, value: String(ln.hours), reason: ln.overtime ? ln.note : undefined })} className={smallButton}>
+                                      {ln.overtime ? "Edit overtime" : "Edit hours"}
                                     </button>
                                     <button type="button" disabled={busy} onClick={() => void patchLine(ln.id, { status: "removed" })} className={smallButton}>
                                       Remove
@@ -666,6 +730,24 @@ export const MyTimesheetPage: React.FC = () => {
                   ))}
                   <td className="px-4 py-2 text-right font-bold tabular-nums">{weekTotal}h</td>
                 </tr>
+                {sheet.overtime_hours > 0 && (
+                  <tr>
+                    <th scope="row" className="text-left px-4 py-2 font-bold text-[#171717]">
+                      Overtime <span className="font-normal text-neutral-500">(not in the day total)</span>
+                    </th>
+                    {days.map((d) => (
+                      <td
+                        key={d.day}
+                        className={`px-2 py-2 text-center tabular-nums ${
+                          overtimeProblem(d, sheet) ? "text-[#E91D27] font-bold" : "text-[#171717]"
+                        }`}
+                      >
+                        {d.overtime_hours || "–"}
+                      </td>
+                    ))}
+                    <td className="px-4 py-2 text-right font-bold tabular-nums">{sheet.overtime_hours}h</td>
+                  </tr>
+                )}
                 <tr className="bg-amber-50">
                   <th scope="row" className="text-left px-4 py-2 font-bold text-amber-800">Unassigned</th>
                   {days.map((d) => (
@@ -692,7 +774,7 @@ export const MyTimesheetPage: React.FC = () => {
               <h2 id="planned-hours-title" className="font-display text-base font-bold text-[#171717] px-4 pt-4 pb-1">
                 Planned and actual hours
               </h2>
-              <PlannedHoursTable projects={sheet.allocations} />
+              <PlannedHoursTable projects={sheet.allocations} withOvertime={sheet.overtime_hours > 0} />
             </section>
           )}
 
@@ -804,7 +886,10 @@ export const MyTimesheetPage: React.FC = () => {
                             {ev.resource_ref && <div className="text-neutral-400 font-mono">{ev.resource_ref}</div>}
                             {/* "?.": during a deploy this page can briefly talk to the previous API. */}
                             {sheet.evidence_notes?.[ev.id] && (
-                              <div className="mt-0.5 text-amber-800">{NOTE_LABELS[sheet.evidence_notes[ev.id]]}</div>
+                              <div className="mt-0.5 text-amber-800">
+                                {NOTE_LABELS[sheet.evidence_notes[ev.id]]}
+                                {sheet.evidence_notes[ev.id] === "weekend" && editable && !isIntern && " Add overtime if you worked."}
+                              </div>
                             )}
                           </td>
                           <td className="px-4 py-2 whitespace-nowrap">
@@ -905,7 +990,7 @@ export const MyTimesheetPage: React.FC = () => {
 
             {error && (
               <div role="alert" className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-[#E91D27] mb-4">
-                {error}
+                {withReadableDates(error)}
               </div>
             )}
 
@@ -952,6 +1037,28 @@ export const MyTimesheetPage: React.FC = () => {
                     ))}
                   </datalist>
                 </div>
+                {!isIntern && (
+                  <div className="sm:col-span-2 text-xs">
+                    <label className="flex items-center gap-2 font-semibold text-neutral-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        aria-describedby="line-overtime-help"
+                        checked={form.overtime}
+                        onChange={(e) => {
+                          const overtime = e.target.checked;
+                          const day = days.some((d) => d.day === form.day && canLog(d, overtime)) ? form.day : "";
+                          setForm({ ...form, overtime, day });
+                        }}
+                        className="w-4 h-4 accent-[#171717]"
+                      />
+                      Overtime
+                    </label>
+                    <p id="line-overtime-help" className="text-neutral-500 mt-1">
+                      Overtime is work on top of your normal hours, also on a weekend or a holiday, and a day can have at
+                      most {MAX_DAY_HOURS}h in total.
+                    </p>
+                  </div>
+                )}
                 <div>
                   <label htmlFor="line-day" className="block text-xs font-semibold text-neutral-700 mb-1">
                     Day *
@@ -967,7 +1074,7 @@ export const MyTimesheetPage: React.FC = () => {
                       Choose a day
                     </option>
                     {days.map((d) => (
-                      <option key={d.day} value={d.day} disabled={!canLog(d)}>
+                      <option key={d.day} value={d.day} disabled={!canLog(d, form.overtime)}>
                         {dayLabel(d.day)}
                       </option>
                     ))}
@@ -983,7 +1090,7 @@ export const MyTimesheetPage: React.FC = () => {
                     required
                     step={0.25}
                     min={0.25}
-                    max={24}
+                    max={form.overtime ? MAX_DAY_HOURS : 24}
                     value={form.hours}
                     onChange={(e) => setForm({ ...form, hours: e.target.value })}
                     className={inputClass}
@@ -992,11 +1099,13 @@ export const MyTimesheetPage: React.FC = () => {
               </div>
               <div>
                 <label htmlFor="line-note" className="block text-xs font-semibold text-neutral-700 mb-1">
-                  Note
+                  {form.overtime ? "Reason for overtime *" : "Note"}
                 </label>
                 <textarea
                   id="line-note"
                   rows={2}
+                  required={form.overtime}
+                  minLength={form.overtime ? 3 : undefined}
                   maxLength={500}
                   value={form.note}
                   onChange={(e) => setForm({ ...form, note: e.target.value })}

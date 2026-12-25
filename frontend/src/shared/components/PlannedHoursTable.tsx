@@ -1,14 +1,14 @@
 import React from "react";
 import type { ProjectHours } from "../types";
 
-// Planned next to actual, per project: used by My timesheet and Approvals.
-export const PlannedHoursTable: React.FC<{ projects: ProjectHours[] }> = ({ projects }) => (
+// Planned next to actual, per project: used by My timesheet and Approvals. Actual hours include overtime.
+export const PlannedHoursTable: React.FC<{ projects: ProjectHours[]; withOvertime: boolean }> = ({ projects, withOvertime }) => (
   <table className="w-full text-xs">
     <thead>
       <tr className="text-neutral-500">
         <th scope="col" className="text-left font-semibold px-4 py-2">Project</th>
         <th scope="col" className="text-right font-semibold px-4 py-2">Planned</th>
-        <th scope="col" className="text-right font-semibold px-4 py-2">Actual</th>
+        <th scope="col" className="text-right font-semibold px-4 py-2">{withOvertime ? "Actual (with overtime)" : "Actual"}</th>
         <th scope="col" className="text-left font-semibold px-4 py-2 w-1/2">Reason for the difference</th>
       </tr>
     </thead>

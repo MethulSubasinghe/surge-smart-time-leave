@@ -311,7 +311,8 @@ export interface TimesheetLine {
   was_hours: number | null;
   note: string;
   evidence_ids: string[];
-  flags: string[]; // did_you_attend | weak | overlap | estimate
+  flags: string[]; // did_you_attend | weak | overlap | estimate | overtime
+  overtime: boolean; // the note is then the required reason
 }
 
 // Leave or a holiday on one day: never the type of leave or a reason, because approvers see it too.
@@ -326,8 +327,9 @@ export interface TimeOff {
 export interface TimesheetDay {
   day: string;
   cap_hours: number; // what is left for work after time off
-  total_hours: number;
+  total_hours: number; // normal hours only
   unassigned_hours: number;
+  overtime_hours: number;
 }
 
 export interface TimesheetGroup {
@@ -343,6 +345,8 @@ export interface Timesheet {
   status: TimesheetStatus;
   submitted_at: string | null;
   return_reason: string;
+  normal_hours: number;
+  overtime_hours: number;
   days: TimesheetDay[];
   groups: TimesheetGroup[];
   allocations?: ProjectHours[]; // missing from an API older than this page
@@ -381,7 +385,8 @@ export interface VarianceSettings {
 // Body of the submit 422: per-day problems and projects that need a reason.
 export interface TimesheetSubmitProblems {
   message: string;
-  days: { day: string; flags: string[] }[]; // over_cap | unanswered_meeting | unassigned | leave_changed
+  // over_cap | unanswered_meeting | unassigned | leave_changed | overtime_on_leave | over_total
+  days: { day: string; flags: string[] }[];
   projects?: VarianceQuestion[];
 }
 
@@ -460,11 +465,14 @@ export interface ApprovalLine {
   source_label: string; // from activity | edited (was Xh) | manual
   note: string;
   flags: string[];
+  overtime: boolean; // the note is then the reason
 }
 
 export interface ApprovalGroup {
   project_id: string | null; // null = Internal
   name: string;
+  normal_hours: number;
+  overtime_hours: number;
   lines: ApprovalLine[];
 }
 
