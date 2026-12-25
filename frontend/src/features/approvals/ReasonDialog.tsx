@@ -9,15 +9,21 @@ interface Props {
   submitLabel: string;
   busy: boolean;
   error: string | null;
+  optional?: boolean; // the reason may stay empty
+  blocked?: boolean; // something in children is still missing
+  children?: React.ReactNode; // more fields, above the reason
   onSubmit: (reason: string) => void;
   onClose: () => void;
 }
 
-/** Asks for the reason of a leave decision. A native dialog: it keeps the focus inside and gives it back. */
-export const ReasonDialog: React.FC<Props> = ({ title, about, label, help, submitLabel, busy, error, onSubmit, onClose }) => {
+/** Asks for the reason of a leave action. A native dialog: it keeps the focus inside and gives it back. */
+export const ReasonDialog: React.FC<Props> = ({
+  title, about, label, help, submitLabel, busy, error, optional = false, blocked = false, children, onSubmit, onClose,
+}) => {
   const dialog = useRef<HTMLDialogElement>(null);
   const [reason, setReason] = useState("");
   const trimmed = reason.trim();
+  const ready = !busy && !blocked && (optional || trimmed.length >= 3);
 
   useLayoutEffect(() => {
     const el = dialog.current!;
@@ -43,15 +49,16 @@ export const ReasonDialog: React.FC<Props> = ({ title, about, label, help, submi
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          if (!busy && trimmed.length >= 3) onSubmit(trimmed);
+          if (ready) onSubmit(trimmed);
         }}
         className="mt-4 space-y-4"
       >
+        {children}
         <label className={labelClass}>
           {label}
           <textarea
             rows={3}
-            required
+            required={!optional}
             maxLength={500}
             value={reason}
             onChange={(e) => setReason(e.target.value)}
@@ -68,7 +75,7 @@ export const ReasonDialog: React.FC<Props> = ({ title, about, label, help, submi
           >
             Cancel
           </button>
-          <button type="submit" disabled={busy || trimmed.length < 3} className={buttonClass}>
+          <button type="submit" disabled={!ready} className={buttonClass}>
             {busy ? "Saving..." : submitLabel}
           </button>
         </div>

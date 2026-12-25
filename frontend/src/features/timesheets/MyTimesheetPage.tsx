@@ -115,6 +115,18 @@ const smallButton =
 const inputClass =
   "w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs focus:outline-none focus:border-[#171717]";
 
+// Whether a flag of a refused submit is still true of the reloaded sheet, which can have new suggestions.
+const stillTrue = (flag: string, day: string, sheet: Timesheet) => {
+  const d = sheet.days.find((x) => x.day === day);
+  if (flag === "over_cap") return !!d && d.total_hours > d.cap_hours;
+  if (flag === "unassigned") return !!d && d.total_hours < d.cap_hours;
+  if (flag === "unanswered_meeting")
+    return sheet.groups.some((g) =>
+      g.lines.some((ln) => ln.day === day && ln.status === "suggested" && ln.flags.includes("did_you_attend"))
+    );
+  return true;
+};
+
 const EMPTY_FORM = { project_id: "", type: "", day: "", hours: "", note: "" };
 
 export const MyTimesheetPage: React.FC = () => {
@@ -141,7 +153,7 @@ export const MyTimesheetPage: React.FC = () => {
   const [assignChoice, setAssignChoice] = useState<Record<string, string>>({});
   const [openEvidence, setOpenEvidence] = useState<string | null>(null);
 
-  // isLive lets the week effect drop a response that arrives after the user moved to another week.
+  // Returns the sheet it showed, or null. isLive lets the week effect drop a response that arrives after the user moved to another week.
   const loadData = useCallback(async (isLive: () => boolean = () => true) => {
     setLoading(true);
     setError(null);
@@ -156,13 +168,15 @@ export const MyTimesheetPage: React.FC = () => {
         // The week buttons stop at this week, so next week's plan is shown here. Extra information: never blocks the page.
         apiRequest<MyAllocation[]>(`/api/me/allocations?week_start=${addDays(saturdayOf(today), 7)}`).catch(() => []),
       ]);
-      if (!isLive()) return;
+      if (!isLive()) return null;
       setSheet(ts);
       setEvidence(ev);
       setMyProjects(mine);
       setNextWeekPlan(next);
+      return ts;
     } catch (err) {
       if (isLive()) setError(err instanceof ApiError ? err.detail : "Unable to load your timesheet.");
+      return null;
     } finally {
       if (isLive()) setLoading(false);
     }
@@ -265,18 +279,29 @@ export const MyTimesheetPage: React.FC = () => {
       const problems = err instanceof ApiError ? (err.body as TimesheetSubmitProblems | undefined) : undefined;
       const flagged = Array.isArray(problems?.days) ? problems.days : [];
       const changed = flagged.filter((d) => d.flags.includes("leave_changed"));
-      if (Array.isArray(problems?.days)) {
-        // The other flags of a changed day were about the hours before the reload below.
-        setDayProblems(Object.fromEntries(flagged.map((d) => [d.day, changed.includes(d) ? ["leave_changed"] : d.flags])));
-      }
       const asked = problems?.projects;
       if (Array.isArray(asked)) {
         // The server names only projects still without a reason, so keep the boxes already filled in.
         setQuestions([...questions.filter((q) => !asked.some((a) => a.project_id === q.project_id)), ...asked]);
       }
-      if (changed.length > 0) {
-        await loadData(); // keeps the typed reasons
-        const text =
+      const refused = err instanceof ApiError ? err.detail : "Failed to submit the timesheet.";
+      if (flagged.length > 0) {
+        // Leave may have been approved since the page opened, so the flags could be about hours not shown here.
+        const fresh = await loadData(); // keeps the typed reasons
+        // The tick was about the hours shown before.
+        if (fresh && JSON.stringify(fresh.days) !== JSON.stringify(sheet.days)) setAcknowledge(false);
+        setDayProblems(
+          Object.fromEntries(
+            flagged
+              // The other flags of a changed day were about the hours before the reload.
+              .map((d) => [
+                d.day,
+                changed.includes(d) ? ["leave_changed"] : d.flags.filter((f) => !fresh || stillTrue(f, d.day, fresh)),
+              ] as const)
+              .filter(([, flags]) => flags.length > 0)
+          )
+        );
+        const text = changed.length === 0 ? refused :
           `Leave or a holiday changed ${changed.map((d) => dateLabel(d.day)).join(", ")} after you opened this page. ` +
           "The week is now up to date. Check it, then submit again." +
           (flagged.length > changed.length ? " Fix the other flagged days too." : "") +
@@ -284,7 +309,8 @@ export const MyTimesheetPage: React.FC = () => {
         setError((loadFailed) => loadFailed ?? text);
         return;
       }
-      setError(err instanceof ApiError ? err.detail : "Failed to submit the timesheet.");
+      if (Array.isArray(problems?.days)) setDayProblems({});
+      setError(refused);
     } finally {
       setBusy(false);
     }
@@ -450,8 +476,8 @@ export const MyTimesheetPage: React.FC = () => {
             </div>
           )}
 
-          {/* Week grid */}
-          <div className="bg-white rounded-2xl border border-neutral-200/90 overflow-x-auto">
+          {/* Week grid. relative keeps its sr-only header inside the scroller; without it the page itself scrolls sideways. */}
+          <div className="relative bg-white rounded-2xl border border-neutral-200/90 overflow-x-auto">
             <table className="w-full text-xs">
               <thead>
                 <tr className="text-neutral-500">
@@ -741,7 +767,7 @@ export const MyTimesheetPage: React.FC = () => {
             {evidence.length === 0 ? (
               <div className="p-8 text-center text-xs text-neutral-500">No evidence for this week.</div>
             ) : (
-              <div className="overflow-x-auto">
+              <div className="relative overflow-x-auto">
                 <table className="w-full text-xs">
                   <thead>
                     <tr className="text-neutral-500 border-b border-neutral-100">

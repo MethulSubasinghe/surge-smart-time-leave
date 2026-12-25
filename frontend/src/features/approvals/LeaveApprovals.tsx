@@ -7,7 +7,7 @@ import { LeaveFiguresView } from "../leave/LeaveFiguresView";
 import { SettingsCard } from "../settings/SettingsCard";
 import { ReasonDialog } from "./ReasonDialog";
 
-type Mode = "keep_paid" | "reject" | "signoff_yes" | "signoff_no";
+type Mode = "keep_paid" | "reject" | "signoff_yes" | "signoff_no" | "refuse_cancellation";
 
 const DIALOGS: Record<Mode, { title: string; label: string; help: string; submitLabel: string }> = {
   keep_paid: {
@@ -34,6 +34,12 @@ const DIALOGS: Record<Mode, { title: string; label: string; help: string; submit
     help: "The leave is still approved, with these hours unpaid. The employee sees this reason.",
     submitLabel: "Leave unpaid",
   },
+  refuse_cancellation: {
+    title: "Refuse the cancellation",
+    label: "Reason (required, at least 3 characters)",
+    help: "The leave stays approved. The employee sees this reason.",
+    submitLabel: "Refuse",
+  },
 };
 
 const approveButton =
@@ -43,6 +49,12 @@ const otherButton =
 
 // Tells screen readers which request a button belongs to.
 const about = (a: LeaveApproval) => ({ "aria-describedby": `leave-who-${a.id} leave-when-${a.id}` });
+
+// Not paid_hours: hours above the balance that were kept paid never came off it.
+const givenBack = (a: LeaveApproval) => {
+  const hours = a.balances.reduce((sum, b) => sum + b.after_hours - b.before_hours, 0);
+  return hours > 0 ? `If you agree, ${hours}h go back to the balance.` : "If you agree, no yearly balance changes.";
+};
 
 // The refusal that carries new figures: more hours would be unpaid than this page showed.
 const whatChanged = (a: LeaveApproval, body: unknown): string | null => {
@@ -86,7 +98,9 @@ export const LeaveApprovals: React.FC = () => {
     void load();
   }, [load]);
 
-  const decide = async (item: LeaveApproval, action: "approve" | "reject" | "signoff", body: object, done: string) => {
+  const decide = async (
+    item: LeaveApproval, action: "approve" | "reject" | "signoff" | "cancellation", body: object, done: string
+  ) => {
     setBusy(true);
     setNotice(null);
     setProblem(null);
@@ -126,6 +140,8 @@ export const LeaveApprovals: React.FC = () => {
     // The figure on this screen: the server refuses when it became worse.
     const { unpaid_hours, user_name } = item;
     if (mode === "reject") void decide(item, "reject", { reason }, `Rejected ${user_name}'s leave.`);
+    else if (mode === "refuse_cancellation")
+      void decide(item, "cancellation", { approve: false, reason }, `Refused. ${user_name}'s leave stays approved.`);
     else if (mode === "keep_paid")
       void decide(
         item, "approve", { unpaid_hours, keep_paid: true, paid_reason: reason },
@@ -151,9 +167,10 @@ export const LeaveApprovals: React.FC = () => {
     <SettingsCard
       id="leave-approvals"
       title={`Leave requests${items ? ` (${items.length})` : ""}`}
-      help="Leave waiting for your decision. Hours above the balance are unpaid unless you ask to keep them paid and HR or Leadership agrees."
+      help="Leave and cancellations waiting for your decision. Hours above the balance are unpaid unless you ask to keep them paid and HR or Leadership agrees."
       error={gone ? `${problem.item.user_name}: ${problem.text}` : loadError}
       notice={notice}
+      focusNotice
       wide
     >
       {items === null ? (
@@ -169,6 +186,11 @@ export const LeaveApprovals: React.FC = () => {
                   {a.user_name}: {a.type_name}
                 </h3>
                 <p id={`leave-when-${a.id}`}>{leavePeriod(a)}</p>
+                {a.stage === "cancellation" && (
+                  <p className="mt-1 font-semibold text-amber-800">
+                    Asks to cancel this approved leave. It stays valid until you agree.
+                  </p>
+                )}
               </div>
               <LeaveFiguresView figures={a} />
               {a.weeks.length > 0 && (
@@ -184,7 +206,17 @@ export const LeaveApprovals: React.FC = () => {
                   </ul>
                 </details>
               )}
-              {a.reason && <p>Private reason, for you only: {a.reason}</p>}
+              {a.reason && <p>Private reason{a.stage === "cancellation" && " for the leave"}, for you only: {a.reason}</p>}
+              {a.stage === "cancellation" && (
+                <>
+                  <p>
+                    {a.cancellation_reason
+                      ? `Private reason for cancelling, for you only: ${a.cancellation_reason}`
+                      : "No reason was given for cancelling."}
+                  </p>
+                  <p className="tabular-nums">{givenBack(a)}</p>
+                </>
+              )}
               {a.stage === "signoff" && (
                 <p>
                   The approver asks to keep {a.unpaid_hours}h above the limit paid: {a.paid_reason}
@@ -194,7 +226,7 @@ export const LeaveApprovals: React.FC = () => {
                 <div role="alert" className="rounded-xl bg-red-50 border border-red-200 p-3 text-[#E91D27]">{problem.text}</div>
               )}
               <div className="flex flex-wrap gap-2">
-                {a.stage === "approval" ? (
+                {a.stage === "approval" && (
                   <>
                     <button
                       type="button"
@@ -216,13 +248,32 @@ export const LeaveApprovals: React.FC = () => {
                       Reject
                     </button>
                   </>
-                ) : (
+                )}
+                {a.stage === "signoff" && (
                   <>
                     <button type="button" {...about(a)} disabled={busy} onClick={() => openDialog(a, "signoff_yes")} className={approveButton}>
                       Yes, pay the extra hours
                     </button>
                     <button type="button" {...about(a)} disabled={busy} onClick={() => openDialog(a, "signoff_no")} className={otherButton}>
                       No, leave them unpaid
+                    </button>
+                  </>
+                )}
+                {a.stage === "cancellation" && (
+                  <>
+                    <button
+                      type="button"
+                      {...about(a)}
+                      disabled={busy}
+                      onClick={() =>
+                        void decide(a, "cancellation", { approve: true }, `Cancelled ${a.user_name}'s leave, ${leavePeriod(a)}.`)
+                      }
+                      className={approveButton}
+                    >
+                      Agree to cancel
+                    </button>
+                    <button type="button" {...about(a)} disabled={busy} onClick={() => openDialog(a, "refuse_cancellation")} className={otherButton}>
+                      Refuse
                     </button>
                   </>
                 )}

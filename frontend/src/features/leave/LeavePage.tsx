@@ -6,6 +6,7 @@ import { fullDateLabel, thisAndNextYear } from "../../shared/dates";
 import { dayHours, FULL_TIME_WEEK, inDays } from "../../shared/leave";
 import type { Holiday, LeaveBalance, LeaveBalances, LeaveType } from "../../shared/types";
 import { useAuth } from "../auth/AuthContext";
+import { HrLeaveCorrections } from "./HrLeaveCorrections";
 import { HrLeaveRequests } from "./HrLeaveRequests";
 import { LeaveRequestForm } from "./LeaveRequestForm";
 import { MyLeaveRequests } from "./MyLeaveRequests";
@@ -131,7 +132,12 @@ export const LeavePage: React.FC = () => {
 
       {data && <LeaveRequestForm types={requestable} weekly={weekly} version={version} onChanged={reload} />}
       <MyLeaveRequests weekly={weekly} version={version} onChanged={reload} />
-      {user.capabilities.can_edit_users && <HrLeaveRequests version={version} />}
+      {user.capabilities.can_edit_users && (
+        <>
+          <HrLeaveCorrections version={version} onChanged={reload} />
+          <HrLeaveRequests myId={user.id} version={version} onChanged={reload} />
+        </>
+      )}
 
       {shown && data && (
         <section aria-labelledby="holidays-title" className="bg-white rounded-2xl border border-neutral-200/90 p-6">

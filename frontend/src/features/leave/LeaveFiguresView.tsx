@@ -23,7 +23,7 @@ export const LeaveFiguresView: React.FC<{ figures: LeaveFigures; weekly?: number
           ))}
           {freeDays > 0 && (
             <li className="text-neutral-500">
-              {freeDays} {freeDays === 1 ? "day costs" : "days cost"} no hours (weekend, public holiday or other leave).
+              {freeDays} {freeDays === 1 ? "day costs" : "days cost"} no hours (for example a weekend, a public holiday or other leave).
             </li>
           )}
         </ul>

@@ -599,7 +599,7 @@ export interface LeavePreview extends LeaveFigures {
 
 export interface LeaveApproval extends LeaveFigures {
   id: string;
-  stage: "approval" | "signoff";
+  stage: "approval" | "signoff" | "cancellation"; // at cancellation, balances show what agreeing gives back
   user_id: string;
   user_name: string;
   type_name: string;
@@ -607,6 +607,7 @@ export interface LeaveApproval extends LeaveFigures {
   reason: string | null; // private; null at sign-off
   paid_reason: string | null; // the approver's justification, at sign-off
   can_keep_paid: boolean;
+  cancellation_reason: string | null; // private; "" when none was given, null at the other stages
 }
 
 export interface LeaveDecision {
@@ -624,6 +625,9 @@ export interface LeaveRequest extends LeavePeriod {
   approver_name: string;
   decision_reason: string;
   paid_exception: { hours: number; approved: boolean | null; signoff_reason: string } | null; // approved null = waiting
+  // The latest one. Its approver_name is who decides it, which can be someone else than who approved the leave.
+  // approved null = waiting, false = refused and the leave is still valid.
+  cancellation: { reason: string; approved: boolean | null; decision_reason: string; approver_name: string; requested_at: string } | null;
   can_withdraw: boolean;
   submitted_at: string;
 }
@@ -642,6 +646,31 @@ export interface HrLeaveRequest {
   approver_name: string;
   approver_active: boolean; // false = nobody can decide it now
   submitted_at: string;
+}
+
+// What one sentence says about the leave: null where it says nothing, and at most one question.
+export interface LeaveInterpretation {
+  type_id: string | null;
+  start_date: string | null;
+  end_date: string | null;
+  part: LeavePart | null;
+  start_time: string | null;
+  end_time: string | null;
+  question: string | null;
+}
+
+// HR only: approved leave that a submitted timesheet does not show (timesheets/schemas.py).
+export interface LeaveCorrectionNeeded {
+  leave_request_id: string;
+  user_id: string;
+  user_name: string;
+  weeks: { week_start: string; hours: number }[];
+}
+
+export interface LeaveCorrection {
+  leave_request_id: string;
+  action: "cancel" | "remove_days" | "return_sheets";
+  returned_weeks: string[];
 }
 
 // ---------- Notifications (notifications/schemas.py) ----------

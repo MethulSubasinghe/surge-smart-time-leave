@@ -164,7 +164,8 @@ export const PlanningPage: React.FC = () => {
             )}
           </div>
 
-          <div className="overflow-x-auto">
+          {/* relative keeps the sr-only header inside the scroller; without it the page itself scrolls sideways. */}
+          <div className="relative overflow-x-auto">
             <table className="w-full text-xs">
               <thead className="bg-[#F7F7F8] text-left text-[11px] uppercase tracking-wider text-neutral-500">
                 <tr>

@@ -16,11 +16,16 @@ const EVENT_TYPES = [
   "privacy.updated", "rbac.denied",
   "project.creation_requested", "project.approved", "project.rejected", "project.cancelled",
   "project.pm_reassigned", "project.member_added", "project.member_removed",
-  "project.resource_registered", "project.resource_retired", "project.closed",
+  "project.resource_registered", "project.resource_retired", "project.closed", "project.allocation_changed",
   "access_request.created", "access_request.approved", "access_request.rejected",
   "external_identity.linked", "external_identity.corrected", "external_identity.self_connected", "external_identity.self_connect_refused",
   "timesheet.line_added", "timesheet.line_edited", "timesheet.submitted", "timesheet.group_approved",
-  "timesheet.approved", "timesheet.returned", "timesheet.reopened",
+  "timesheet.approved", "timesheet.returned", "timesheet.reopened", "settings.variance_changed",
+  "leave.requested", "leave.withdrawn", "leave.approved", "leave.rejected",
+  "leave.signoff_requested", "leave.signoff_cancelled", "leave.paid_exception_approved", "leave.paid_exception_refused",
+  "leave.cancellation_requested", "leave.cancelled", "leave.cancellation_refused", "leave.corrected",
+  "leave.type_created", "leave.type_updated", "leave.policy_added", "leave.policy_corrected",
+  "leave.holiday_added", "leave.holiday_deleted", "leave.balance_adjusted",
 ];
 
 export const AuditLogPage: React.FC = () => {

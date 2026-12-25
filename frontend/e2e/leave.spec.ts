@@ -1,24 +1,11 @@
-import { expect, test, type Page } from "@playwright/test";
-import { openTab, signIn } from "./helpers";
-
-// The second Wednesday of March next year: always in the future, a working day and no seeded holiday.
-const year = new Date().getUTCFullYear() + 1;
-const march = new Date(Date.UTC(year, 2, 8));
-march.setUTCDate(8 + ((3 - march.getUTCDay() + 7) % 7));
-const day = march.toISOString().slice(0, 10);
-
-async function annualHours(page: Page) {
-  const card = page.getByRole("heading", { name: "Annual leave", exact: true, level: 3 }).first().locator("..");
-  return Number.parseFloat(await card.locator("dd").last().innerText());
-}
+import { expect, test } from "@playwright/test";
+import { annualHoursNextYear, futureDay as day, openTab, signIn } from "./helpers";
 
 test("us05 us06 us11 an employee asks for leave, the manager approves it, and the balance goes down", async ({ browser }) => {
   const daniel = await (await browser.newContext()).newPage();
   await signIn(daniel, "daniel.okafor@surge.global");
   await openTab(daniel, "Leave");
-  await daniel.getByRole("button", { name: String(year), exact: true }).click();
-  await expect(daniel.getByRole("heading", { name: `Balances for ${year}` })).toBeVisible();
-  const before = await annualHours(daniel);
+  const before = await annualHoursNextYear(daniel);
 
   const send = daniel.getByRole("button", { name: "Send request" });
   await expect(send).toBeDisabled();
@@ -47,9 +34,7 @@ test("us05 us06 us11 an employee asks for leave, the manager approves it, and th
   await openTab(daniel, "Leave");
   await expect(mine.getByText("Approved", { exact: true })).toBeVisible();
   await expect(mine.getByRole("button", { name: /^Withdraw/ })).toHaveCount(0);
-  await daniel.getByRole("button", { name: String(year), exact: true }).click();
-  await expect(daniel.getByRole("heading", { name: `Balances for ${year}` })).toBeVisible();
-  expect(await annualHours(daniel)).toBe(before - 8);
+  expect(await annualHoursNextYear(daniel)).toBe(before - 8);
 });
 
 test("us05 when the answer is lost, the saved request shows up and cannot be sent twice", async ({ page }) => {

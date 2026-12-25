@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef } from "react";
 
 export const labelClass = "block text-xs font-semibold text-neutral-700";
 export const inputClass =
@@ -15,21 +15,29 @@ interface SettingsCardProps {
   error: string | null;
   notice: string | null;
   wide?: boolean;
+  focusNotice?: boolean; // for actions whose button is gone afterwards, or the keyboard focus would be lost
   children: React.ReactNode;
 }
 
-export const SettingsCard: React.FC<SettingsCardProps> = ({ id, title, help, error, notice, wide, children }) => (
-  <section aria-labelledby={id} className={`bg-white rounded-2xl border border-neutral-200/90 p-6 space-y-4 ${wide ? "" : "max-w-3xl"}`}>
-    <div>
-      <h2 id={id} className="font-display text-base font-bold text-[#171717]">{title}</h2>
-      <p className="text-xs text-neutral-500 mt-1">{help}</p>
-    </div>
-    {error && (
-      <div role="alert" className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-[#E91D27]">{error}</div>
-    )}
-    {notice && (
-      <div role="status" className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-800">{notice}</div>
-    )}
-    {children}
-  </section>
-);
+export const SettingsCard: React.FC<SettingsCardProps> = ({ id, title, help, error, notice, wide, focusNotice, children }) => {
+  const result = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (focusNotice && notice) result.current?.focus();
+  }, [focusNotice, notice]);
+
+  return (
+    <section aria-labelledby={id} className={`bg-white rounded-2xl border border-neutral-200/90 p-6 space-y-4 ${wide ? "" : "max-w-3xl"}`}>
+      <div>
+        <h2 id={id} className="font-display text-base font-bold text-[#171717]">{title}</h2>
+        <p className="text-xs text-neutral-500 mt-1">{help}</p>
+      </div>
+      {error && (
+        <div role="alert" className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-[#E91D27]">{error}</div>
+      )}
+      {notice && (
+        <div ref={result} tabIndex={-1} role="status" className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-800">{notice}</div>
+      )}
+      {children}
+    </section>
+  );
+};

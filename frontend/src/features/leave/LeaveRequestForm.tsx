@@ -5,6 +5,7 @@ import { LEAVE_PART_LABELS, LEAVE_STATUS_LABELS, leavePeriod, paidSplit } from "
 import type { LeavePart, LeavePreview, LeaveRequest, LeaveType } from "../../shared/types";
 import { buttonClass, inputClass, labelClass, SettingsCard, smallButton } from "../settings/SettingsCard";
 import { useCardAction } from "../settings/useCardAction";
+import { DescribeLeave } from "./DescribeLeave";
 import { LeaveFiguresView } from "./LeaveFiguresView";
 
 const EMPTY = {
@@ -16,12 +17,12 @@ const EMPTY = {
   end_time: "",
   reason: "",
 };
-type Form = typeof EMPTY;
+export type LeaveForm = typeof EMPTY;
 
 const PREVIEW_DELAY_MS = 400;
 
 /** What the preview and the request share, or null while something is missing. */
-const toPayload = (f: Form) => {
+const toPayload = (f: LeaveForm) => {
   const part = f.start_date === f.end_date ? f.part : "full"; // parts are for a single day
   // A year that is still being typed reads as 0002.
   if (!f.type_id || f.start_date < "2000-01-01" || f.end_date < "2000-01-01") return null;
@@ -44,9 +45,10 @@ interface Props {
 
 export const LeaveRequestForm: React.FC<Props> = ({ types, weekly, version, onChanged }) => {
   const { busy, error, notice, setError, setNotice, run } = useCardAction();
-  const [values, setValues] = useState<Form>(EMPTY);
+  const [values, setValues] = useState<LeaveForm>(EMPTY);
   // Someone with one possible type does not have to choose it.
   const form = types.length === 1 ? { ...values, type_id: types[0].id } : values;
+  const [sentCount, setSentCount] = useState(0); // empties the description after each sent request
   const [attempt, setAttempt] = useState(0);
   const [answer, setAnswer] = useState<{
     key: string;
@@ -84,8 +86,9 @@ export const LeaveRequestForm: React.FC<Props> = ({ types, weekly, version, onCh
     };
   }, [body, key]);
 
-  const change = (changes: Partial<Form>) => {
-    setValues({ ...form, ...changes });
+  const change = (changes: Partial<LeaveForm>) => {
+    // On the newest values: an answer about the described leave can land after more was typed.
+    setValues((v) => ({ ...v, ...changes }));
     setError(null);
     setNotice(null);
   };
@@ -114,6 +117,7 @@ export const LeaveRequestForm: React.FC<Props> = ({ types, weekly, version, onCh
           );
         }
         setValues(EMPTY);
+        setSentCount((n) => n + 1);
         return `Your request for ${leavePeriod(saved)} was sent to ${saved.approver_name}: ${saved.total_hours}h, ${paidSplit(saved)}.`;
       } catch (err) {
         // A refusal saved nothing. After a lost answer or a server error the id stays for the retry.
@@ -136,6 +140,7 @@ export const LeaveRequestForm: React.FC<Props> = ({ types, weekly, version, onCh
       notice={null}
       wide
     >
+      <DescribeLeave key={sentCount} types={types} disabled={busy} onUnderstood={change} />
       <form onSubmit={submit}>
         <fieldset disabled={busy} className="min-w-0 space-y-4">
           <legend className="sr-only">Leave request</legend>
