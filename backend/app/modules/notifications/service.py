@@ -158,6 +158,51 @@ def _on_timesheet_decided(e: DomainEvent) -> None:
     )
 
 
+def _leave_dates(e: DomainEvent) -> str:
+    start, end = e.payload["start_date"], e.payload["end_date"]
+    return f"on {start}" if start == end else f"from {start} to {end}"
+
+
+# Leave messages never carry a reason or the type of leave (US11).
+def _on_leave_awaiting(e: DomainEvent) -> None:
+    """
+    leave.requested / signoff_requested / signoff_cancelled: tell the people who can act now. ref_id is the
+    paid exception for the last two, so a second sign-off round of the same request notifies again.
+    """
+    who = f"{e.payload['user_name']}'s leave request {_leave_dates(e)}"
+    message = {
+        "leave.requested": f"{who} is waiting for your decision.",
+        "leave.signoff_requested": f"{who} needs your sign-off to keep {e.payload.get('hours', 0):g}h paid.",
+        "leave.signoff_cancelled": f"Nobody can sign off {who} any more. Please decide it again.",
+    }[e.name]
+    notification_service.notify(
+        e.db, event=e.name, recipient_user_ids=e.payload["recipient_ids"],
+        ref_type="leave_request" if e.name == "leave.requested" else "leave_paid_exception",
+        ref_id=e.payload["ref_id"], message=message, link="approvals",
+    )
+
+
+def _on_leave_decided(e: DomainEvent) -> None:
+    """leave.approved / rejected: tell the employee."""
+    decision = e.name.removeprefix("leave.")
+    notification_service.notify(
+        e.db, event=e.name, recipient_user_ids=[e.payload["user_id"]],
+        ref_type="leave_request", ref_id=e.payload["request_id"],
+        message=f"Your leave request {_leave_dates(e)} was {decision}. Open Leave for the details.", link="leave",
+    )
+
+
+def _on_leave_shortfall(e: DomainEvent) -> None:
+    """leave.allocation_shortfall: one message per project manager, with hours only."""
+    for manager_id, weeks in e.payload["weeks_by_manager"].items():
+        hours = "; ".join(f"week of {w['week_start']}: {w['available']:g}h left, {w['short']:g}h short" for w in weeks)
+        notification_service.notify(
+            e.db, event=e.name, recipient_user_ids=[manager_id],
+            ref_type="leave_request", ref_id=e.payload["request_id"],
+            message=f"{e.payload['user_name']} has fewer hours than planned. {hours}.", link="planning",
+        )
+
+
 _SUBSCRIBERS = {
     "projects.creation_requested": _on_project_creation_requested,
     "projects.project_approved": _on_project_reviewed,
@@ -171,6 +216,12 @@ _SUBSCRIBERS = {
     "timesheets.approved": _on_timesheet_decided,
     "timesheets.returned": _on_timesheet_decided,
     "timesheets.reopened": _on_timesheet_decided,
+    "leave.requested": _on_leave_awaiting,
+    "leave.signoff_requested": _on_leave_awaiting,
+    "leave.signoff_cancelled": _on_leave_awaiting,
+    "leave.approved": _on_leave_decided,
+    "leave.rejected": _on_leave_decided,
+    "leave.allocation_shortfall": _on_leave_shortfall,
 }
 # Module import runs once per process, so these never double up (never subscribe in create_app()).
 for _name, _handler in _SUBSCRIBERS.items():

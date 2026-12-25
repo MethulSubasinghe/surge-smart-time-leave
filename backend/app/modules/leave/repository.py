@@ -1,7 +1,8 @@
+from collections.abc import Collection
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -9,6 +10,7 @@ from app.modules.leave.models import (
     LeaveAccount,
     LeaveAdjustment,
     LeaveHoliday,
+    LeavePaidException,
     LeavePolicy,
     LeaveRequest,
     LeaveRequestDay,
@@ -90,6 +92,89 @@ class LeaveRepository:
             .group_by(LeaveRequest.type_id, LeaveRequest.status)
         )
         return {(type_id, status): hours for type_id, status, hours in rows}
+
+    def paid_hours_submitted_before(
+        self, db: Session, request: LeaveRequest, *, year: int, statuses: Collection[str]
+    ) -> Decimal:
+        """Paid hours in the year of the person's requests of the same type that are older than this one."""
+        return db.scalar(
+            select(func.sum(LeaveRequestDay.paid_hours))
+            .join(LeaveRequest, LeaveRequest.id == LeaveRequestDay.request_id)
+            .where(
+                LeaveRequest.user_id == request.user_id,
+                LeaveRequest.type_id == request.type_id,
+                LeaveRequest.status.in_(statuses),
+                or_(
+                    LeaveRequest.created_at < request.created_at,
+                    and_(LeaveRequest.created_at == request.created_at, LeaveRequest.id < request.id),
+                ),
+                LeaveRequestDay.day.between(date(year, 1, 1), date(year, 12, 31)),
+            )
+        ) or Decimal(0)
+
+    # ---------- Requests ----------
+
+    def get_request(self, db: Session, request_id: str, *, for_update: bool = False) -> LeaveRequest | None:
+        return db.get(LeaveRequest, request_id, with_for_update=for_update or None, populate_existing=for_update)
+
+    def get_request_by_client_id(self, db: Session, *, user_id: str, client_request_id: str) -> LeaveRequest | None:
+        return db.scalar(
+            select(LeaveRequest).where(
+                LeaveRequest.user_id == user_id, LeaveRequest.client_request_id == client_request_id
+            )
+        )
+
+    def list_requests(
+        self, db: Session, *, user_id: str | None = None, approver_id: str | None = None, status: str | None = None
+    ) -> list[LeaveRequest]:
+        stmt = select(LeaveRequest).order_by(LeaveRequest.created_at.desc())
+        if user_id:
+            stmt = stmt.where(LeaveRequest.user_id == user_id)
+        if approver_id:
+            stmt = stmt.where(LeaveRequest.approver_id == approver_id)
+        if status:
+            stmt = stmt.where(LeaveRequest.status == status)
+        return list(db.scalars(stmt).all())
+
+    def list_days(self, db: Session, *, request_id: str) -> list[LeaveRequestDay]:
+        stmt = select(LeaveRequestDay).where(LeaveRequestDay.request_id == request_id).order_by(LeaveRequestDay.day)
+        return list(db.scalars(stmt).all())
+
+    def get_exception(self, db: Session, *, request_id: str) -> LeavePaidException | None:
+        return db.scalar(select(LeavePaidException).where(LeavePaidException.request_id == request_id))
+
+    def list_leave_days(
+        self, db: Session, *, user_id: str, start: date, end: date, statuses: Collection[str],
+        exclude_request_id: str | None = None,
+    ) -> list[tuple[LeaveRequestDay, str]]:
+        """The person's days that count hours, each with the status of its request."""
+        stmt = (
+            select(LeaveRequestDay, LeaveRequest.status)
+            .join(LeaveRequest, LeaveRequest.id == LeaveRequestDay.request_id)
+            .where(
+                LeaveRequest.user_id == user_id,
+                LeaveRequest.status.in_(statuses),
+                LeaveRequestDay.day.between(start, end),
+                LeaveRequestDay.start_time.is_not(None),
+            )
+        )
+        if exclude_request_id:
+            stmt = stmt.where(LeaveRequest.id != exclude_request_id)
+        return [(day, status) for day, status in db.execute(stmt)]
+
+    def count_people_on_leave(
+        self, db: Session, *, user_ids: Collection[str], days: Collection[date], statuses: Collection[str]
+    ) -> int:
+        return db.scalar(
+            select(func.count(LeaveRequest.user_id.distinct()))
+            .join(LeaveRequestDay, LeaveRequestDay.request_id == LeaveRequest.id)
+            .where(
+                LeaveRequest.user_id.in_(user_ids),
+                LeaveRequest.status.in_(statuses),
+                LeaveRequestDay.day.in_(days),
+                LeaveRequestDay.start_time.is_not(None),
+            )
+        )
 
 
 leave_repo = LeaveRepository()

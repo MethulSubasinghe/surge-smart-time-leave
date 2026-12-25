@@ -134,7 +134,13 @@ class LeaveRequest(Base):
 
 
 class LeaveRequestDay(Base):
-    """Hours of one day as calculated on submission; later policy or holiday changes leave them alone."""
+    """
+    Hours of one calendar day as calculated on submission; later policy or holiday changes leave them
+    alone. Weekends and holidays inside the request have a row with 0 hours.
+
+    paid_hours come from the balance. unpaid_hours are above it: they are paid after all when the
+    request has an approved LeavePaidException, without ever counting against the balance.
+    """
 
     __tablename__ = "leave_request_days"
     __table_args__ = (UniqueConstraint("request_id", "day", name="uq_leave_request_day"),)
@@ -147,3 +153,23 @@ class LeaveRequestDay(Base):
     end_time: Mapped[time | None] = mapped_column(Time, nullable=True)
     paid_hours: Mapped[Decimal] = mapped_column(Numeric(5, 2), default=Decimal(0), nullable=False)
     unpaid_hours: Mapped[Decimal] = mapped_column(Numeric(5, 2), default=Decimal(0), nullable=False)
+
+
+class LeavePaidException(Base):
+    """The approver's wish to keep the hours above the balance paid; someone else signs it off (US06)."""
+
+    __tablename__ = "leave_paid_exceptions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    request_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("leave_requests.id"), unique=True, nullable=False
+    )
+    hours: Mapped[Decimal] = mapped_column(Numeric(6, 2), nullable=False)
+    reason: Mapped[str] = mapped_column(String(500), nullable=False)  # the approver's justification
+    approved: Mapped[bool | None] = mapped_column(Boolean, nullable=True)  # None until signed off
+    signoff_reason: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    signed_off_by_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("identity_users.id"), nullable=True
+    )
+    signed_off_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)

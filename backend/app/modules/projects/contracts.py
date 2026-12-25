@@ -93,6 +93,10 @@ class ProjectsContract:
             )
         )
 
+    def list_teammate_ids(self, db: Session, *, user_id: str, start: date, end: date) -> list[str]:
+        """Other people who are on an active project with this person at some point from start to end."""
+        return project_repo.list_teammate_ids(db, user_id=user_id, start=start, end=end)
+
     def list_allocations(
         self, db: Session, *, week_start: date, user_id: str | None = None, project_id: str | None = None
     ) -> list[AllocationDTO]:

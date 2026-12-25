@@ -512,7 +512,7 @@ class TimesheetService:
                               "actual": p.actual_hours} for p in missing],
             })
 
-        final_approver_id = self._final_approver_id(db, actor)
+        final_approver_id = identity_contract.final_approver_id(db, actor)
         if final_approver_id is None:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT,
                                 detail="No one can approve this timesheet: you have no manager on record.")
@@ -547,13 +547,6 @@ class TimesheetService:
             awaiting.setdefault(step.approver_user_id, step.id)
         _publish(db, "timesheets.submitted", sheet, approvals=awaiting)
         return self._serialize(db, actor, sheet)
-
-    def _final_approver_id(self, db: Session, employee: UserSummaryDTO) -> str | None:
-        """The department manager (sector manager for sector staff); managers have none, so Leadership."""
-        if employee.manager_id:
-            return employee.manager_id
-        leaders = identity_contract.list_department_employees(db, "leadership")
-        return next((u.id for u in leaders if u.id != employee.id), None)
 
     # ---------- Variance limits (US33) ----------
 
@@ -785,7 +778,7 @@ def _on_user_deactivated(e: DomainEvent) -> None:
         if step.project_id is None:
             sheet = timesheet_repo.get(e.db, step.timesheet_id)
             employee = identity_contract.get_user_summary(e.db, sheet.user_id)
-            step.approver_user_id = timesheet_service._final_approver_id(e.db, employee) or step.approver_user_id
+            step.approver_user_id = identity_contract.final_approver_id(e.db, employee) or step.approver_user_id
             moved.append(sheet)
     e.db.commit()
     _tell_final_approver(e.db, moved)

@@ -1,6 +1,6 @@
 """Pure leave arithmetic (US03, US04): no database and no clock."""
 
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import date, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -82,6 +82,20 @@ def calculate_leave(
 def scale_to_week(full_time_hours: Decimal, weekly_capacity_hours: float | Decimal) -> Decimal:
     """Hours stated for a 40h week, for this person's week, to the nearest 0.25h."""
     return _quarters(full_time_hours * Decimal(str(weekly_capacity_hours)) / FULL_TIME_WEEK)
+
+
+def pay_earliest(hours: Iterable[Decimal], available: Decimal) -> list[Decimal]:
+    """Paid hours of each day: the available hours go to the earliest days, the rest is unpaid."""
+    paid = []
+    for h in hours:
+        paid.append(max(min(h, available), Decimal(0)))
+        available -= paid[-1]
+    return paid
+
+
+def week_start(day: date) -> date:
+    """The Saturday that starts the timesheet week of this day."""
+    return day - timedelta(days=(day.weekday() + 2) % 7)
 
 
 def policy_hours_for_year(policies: Collection[tuple[date, Decimal]], year: int) -> Decimal:

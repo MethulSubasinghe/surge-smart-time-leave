@@ -50,6 +50,10 @@ class UserSummaryDTO:
     def is_hr(self) -> bool:
         return self.department_code == DepartmentCode.HR.value
 
+    @property
+    def is_hr_manager(self) -> bool:
+        return self.is_hr and self.role == UserRole.MANAGER.value
+
 
 @dataclass(frozen=True)
 class PrivacyFlagsDTO:
@@ -90,6 +94,13 @@ class IdentityContract:
             github_enabled=setting.github_enabled,
             jira_enabled=setting.jira_enabled,
         )
+
+    def final_approver_id(self, db: Session, employee: UserSummaryDTO) -> str | None:
+        """The department manager (sector manager for sector staff); managers have none, so Leadership."""
+        if employee.manager_id:
+            return employee.manager_id
+        leaders = self.list_department_employees(db, "leadership")
+        return next((u.id for u in leaders if u.id != employee.id), None)
 
     def list_department_employees(self, db: Session, department_code: str) -> list[UserSummaryDTO]:
         users = identity_repo.list_users(db, department_code=department_code, is_active=True)

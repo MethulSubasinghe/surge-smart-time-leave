@@ -1,7 +1,7 @@
 from datetime import date, timedelta
 
 from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from app.core.dates import business_today
 from app.modules.projects.models import (
@@ -14,6 +14,7 @@ from app.modules.projects.models import (
     ProjectAllocation,
     ProjectMembership,
     ProjectResource,
+    ProjectStatus,
     ResourceKind,
     ResourceStatus,
 )
@@ -107,6 +108,21 @@ class ProjectRepository:
         )
         if project_id:
             stmt = stmt.where(ProjectMembership.project_id == project_id)
+        return list(db.scalars(stmt).all())
+
+    def list_teammate_ids(self, db: Session, *, user_id: str, start: date, end: date) -> list[str]:
+        mine, other = aliased(ProjectMembership), aliased(ProjectMembership)
+        in_period = lambda m: (m.start_date <= end) & or_(m.end_date.is_(None), m.end_date >= start)
+        stmt = (
+            select(other.user_id)
+            .join(mine, mine.project_id == other.project_id)
+            .join(Project, Project.id == other.project_id)
+            .where(
+                Project.status == ProjectStatus.ACTIVE.value,
+                mine.user_id == user_id, other.user_id != user_id, in_period(mine), in_period(other),
+            )
+            .distinct()
+        )
         return list(db.scalars(stmt).all())
 
     # ---------- Weekly allocations (US33) ----------
