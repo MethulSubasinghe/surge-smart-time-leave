@@ -1,10 +1,10 @@
 # Timesheets vertical domain module: weekly timesheet, suggested and manual lines (US18, US08, US09).
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from enum import Enum
 
-from sqlalchemy import Date, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Date, DateTime, ForeignKey, Integer, Numeric, String, Text, Time, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base, JSONDocument
@@ -125,6 +125,26 @@ class VarianceReason(Base):
     project_id: Mapped[str] = mapped_column(String(36), nullable=False)
     allocated_hours: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
     reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
+
+
+class LeaveEntry(Base):
+    """
+    Leave or holiday hours of one day, copied when the sheet is submitted (US07), so leave decided later
+    never changes a submitted sheet. While the sheet is editable they are read live from leave instead.
+    """
+
+    __tablename__ = "timesheets_leave_entries"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    timesheet_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("timesheets_timesheets.id"), index=True, nullable=False
+    )
+    day: Mapped[date] = mapped_column(Date, nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)  # leave | holiday, never the leave type
+    hours: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+    start_time: Mapped[time] = mapped_column(Time, nullable=False)
+    end_time: Mapped[time] = mapped_column(Time, nullable=False)
+    leave_request_id: Mapped[str | None] = mapped_column(String(36), nullable=True)  # None = holiday
 
 
 class VarianceSetting(Base):

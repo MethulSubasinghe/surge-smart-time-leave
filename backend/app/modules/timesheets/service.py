@@ -10,10 +10,12 @@ from app.core.events import DomainEvent, event_bus
 from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
 from app.modules.integrations.contracts import EvidenceDTO, integrations_contract
+from app.modules.leave.contracts import TimeOff, leave_contract
 from app.modules.projects.contracts import projects_contract
 from app.modules.timesheets.models import (
     ApprovalDecision,
     GroupApproval,
+    LeaveEntry,
     LineSource,
     LineStatus,
     Timesheet,
@@ -36,10 +38,11 @@ from app.modules.timesheets.schemas import (
     ProjectHoursOut,
     ReturnRequest,
     SubmitRequest,
+    TimeOffOut,
     TimesheetOut,
     VarianceSettings,
 )
-from app.modules.timesheets.suggestions import DaySuggestion, EvidenceItem, build_suggestions
+from app.modules.timesheets.suggestions import DaySuggestion, EvidenceItem, SuggestedLine, build_suggestions, week_limits
 
 QUARTER = Decimal("0.25")
 DEFAULT_VARIANCE_HOURS, DEFAULT_VARIANCE_PERCENT = Decimal(4), 20  # until HR changes them (US33)
@@ -52,13 +55,6 @@ def _utcnow() -> datetime:
 
 def _week_days(week_start: date) -> list[date]:
     return [week_start + timedelta(days=n) for n in range(7)]
-
-
-def _day_cap(weekly_capacity_hours: float, day: date) -> Decimal:
-    """weekly / 5 on weekdays in whole quarters, floored (as in suggestions.py); weekends 0."""
-    if day.weekday() >= 5:
-        return Decimal(0)
-    return Decimal(int(Decimal(str(weekly_capacity_hours)) * 4 / 5)) / 4
 
 
 def _item(e: EvidenceDTO) -> EvidenceItem:
@@ -162,6 +158,30 @@ def _project_hours(db: Session, sheet: Timesheet, lines: list[TimesheetLine]) ->
     return sorted(result, key=lambda p: (p.name, p.project_id))
 
 
+def _live_time_off(db: Session, employee: UserSummaryDTO, week_start: date) -> list[TimeOff]:
+    return leave_contract.time_off(
+        db, user_id=employee.id, weekly_capacity_hours=employee.weekly_capacity_hours,
+        start=week_start, end=week_start + timedelta(days=6))
+
+
+def _saved_time_off(db: Session, sheet: Timesheet) -> list[TimeOff]:
+    return [TimeOff(e.day, e.kind, e.hours, e.start_time, e.end_time, e.leave_request_id)
+            for e in timesheet_repo.list_leave_entries(db, timesheet_id=sheet.id)]
+
+
+def _time_off(db: Session, employee: UserSummaryDTO, sheet: Timesheet) -> list[TimeOff]:
+    """Leave and holidays of the week: live while the sheet is editable, as saved at submission afterwards (US07)."""
+    return _live_time_off(db, employee, sheet.week_start) if sheet.status in EDITABLE else _saved_time_off(db, sheet)
+
+
+def _time_off_out(time_off: list[TimeOff]) -> list[TimeOffOut]:
+    return [TimeOffOut(day=o.day, kind=o.kind, hours=o.hours, start=o.start, end=o.end) for o in time_off]
+
+
+def _suggestion_key(s: TimesheetLine | SuggestedLine) -> tuple:
+    return s.day, s.project_id, s.source, tuple(sorted(s.evidence_ids or []))
+
+
 def _source_label(ln: TimesheetLine) -> str:
     if ln.source == LineSource.MANUAL.value:
         return "manual"
@@ -255,13 +275,15 @@ class TimesheetService:
             raise _unprocessable("Hours must be in 0.25h steps.")
 
     def _check_cap(
-        self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, day: date, hours: Decimal, *, exclude: str | None = None
+        self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, time_off: list[TimeOff], day: date, hours: Decimal,
+        *, exclude: str | None = None,
     ) -> None:
         lines = [ln for ln in timesheet_repo.list_lines(db, timesheet_id=sheet.id) if ln.id != exclude]
         total = _day_totals(lines).get(day, Decimal(0)) + hours
-        cap = _day_cap(actor.weekly_capacity_hours, day)
+        cap = week_limits(actor.weekly_capacity_hours, sheet.week_start, time_off)[day]
         if total > cap:
-            raise _unprocessable(f"{day.isoformat()} would total {total:g}h, over its {cap:g}h cap.")
+            why = " after leave or a holiday" if any(o.day == day for o in time_off) else ""
+            raise _unprocessable(f"{day.isoformat()} would total {total:g}h, over its {float(cap):g}h cap{why}.")
 
     # ---------- Read ----------
 
@@ -277,13 +299,14 @@ class TimesheetService:
             except IntegrityError:  # a simultaneous first open created it: use that one
                 db.rollback()
                 sheet = timesheet_repo.get_for_week(db, user_id=actor.id, week_start=week_start)
+        time_off = _time_off(db, actor, sheet)
         if sheet.status in EDITABLE and identity_contract.get_privacy_flags(db, actor.id).timesheet_suggestions_enabled:
-            self._sync_suggestions(db, actor, sheet)
+            self._sync_suggestions(db, actor, sheet, time_off)
         db.commit()
-        return self._serialize(db, actor, sheet, synced=True)
+        return self._serialize(db, actor, sheet, time_off, synced=True)
 
     def _build_week(
-        self, db: Session, actor: UserSummaryDTO, sheet: Timesheet
+        self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, time_off: list[TimeOff]
     ) -> tuple[list[EvidenceItem], dict[date, DaySuggestion]]:
         start = business_day_start(sheet.week_start)
         end = start + timedelta(days=7)
@@ -298,16 +321,18 @@ class TimesheetService:
             week_start=sheet.week_start,
             weekly_capacity_hours=actor.weekly_capacity_hours,
             now=now if now < end else None,  # an unfinished week ends open Jira windows now
+            time_off=time_off,
         )
         return items, week
 
     def _evidence_notes(
-        self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, lines: list[TimesheetLine], *, synced: bool
+        self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, lines: list[TimesheetLine],
+        time_off: list[TimeOff], *, synced: bool,
     ) -> dict[str, str]:
         """Why placed evidence is on no line. It explains the builder's result and never changes the sheet."""
         if not identity_contract.get_privacy_flags(db, actor.id).timesheet_suggestions_enabled:
             return {}
-        items, week = self._build_week(db, actor, sheet)
+        items, week = self._build_week(db, actor, sheet, time_off)
         notes = {i.id: "not_attending" for i in items if (i.response or "").casefold() in ("declined", "cancelled")}
         for day in week.values():
             for ids, reason in day.dropped:
@@ -325,19 +350,30 @@ class TimesheetService:
                 notes.pop(evidence_id, None)
         return notes
 
-    def _sync_suggestions(self, db: Session, actor: UserSummaryDTO, sheet: Timesheet) -> None:
-        """Rebuild the week from evidence; lines the employee touched stay, untouched suggestions follow the evidence."""
-        _, week = self._build_week(db, actor, sheet)
+    def _leave_changed_days(
+        self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, lines: list[TimesheetLine], time_off: list[TimeOff]
+    ) -> set[date]:
+        """Days with time off where a suggestion on the employee's page is no longer what the builder gives (US07)."""
+        off_days = {o.day for o in time_off}
+        suggested = [ln for ln in lines if ln.day in off_days and ln.status == LineStatus.SUGGESTED.value]
+        if not suggested or not identity_contract.get_privacy_flags(db, actor.id).timesheet_suggestions_enabled:
+            return set()
+        _, week = self._build_week(db, actor, sheet, time_off)
+        current = {(_suggestion_key(s), s.hours) for d in off_days for s in week[d].lines}
+        return {ln.day for ln in suggested if (_suggestion_key(ln), ln.hours) not in current}
 
-        def key(day, project_id, source, evidence_ids) -> tuple:
-            return day, project_id, source, tuple(sorted(evidence_ids or []))
+    def _sync_suggestions(
+        self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, time_off: list[TimeOff]
+    ) -> None:
+        """Rebuild the week from evidence; lines the employee touched stay, untouched suggestions follow the evidence."""
+        _, week = self._build_week(db, actor, sheet, time_off)
 
         kept, stale = [], {}
         for ln in timesheet_repo.list_lines(db, timesheet_id=sheet.id):
             if ln.status != LineStatus.SUGGESTED.value or ln.source == LineSource.MANUAL.value:
                 kept.append(ln)  # confirmed, edited, removed or manual
             else:
-                stale.setdefault(key(ln.day, ln.project_id, ln.source, ln.evidence_ids), []).append(ln)
+                stale.setdefault(_suggestion_key(ln), []).append(ln)
         # Calendar vs work (jira + github): a confirmed Jira line lists the meeting inside its window, but the
         # meeting keeps its own line; a session relabelled github <-> jira is still the same work.
         def bucket(source: str) -> str:
@@ -355,7 +391,7 @@ class TimesheetService:
                     "estimate" in s.flags and covered.get((b, True), set()).intersection(s.evidence_ids)
                 ):
                     continue  # the employee already answered for this evidence
-                same = stale.get(key(s.day, s.project_id, s.source, s.evidence_ids))
+                same = stale.get(_suggestion_key(s))
                 if same:
                     ln = same.pop()
                     ln.type, ln.hours, ln.flags = s.type, s.hours, list(s.flags)
@@ -370,13 +406,13 @@ class TimesheetService:
                 timesheet_repo.delete(db, ln)
 
     def _serialize(
-        self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, *, synced: bool = False
+        self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, time_off: list[TimeOff], *, synced: bool = False
     ) -> TimesheetOut:
         lines = timesheet_repo.list_lines(db, timesheet_id=sheet.id)
         totals = _day_totals(lines)
         days = []
-        for day in _week_days(sheet.week_start):
-            cap, total = _day_cap(actor.weekly_capacity_hours, day), totals.get(day, Decimal(0))
+        for day, cap in week_limits(actor.weekly_capacity_hours, sheet.week_start, time_off).items():
+            total = totals.get(day, Decimal(0))
             days.append(DayOut(day=day, cap_hours=float(cap), total_hours=float(total),
                                unassigned_hours=float(max(cap - total, Decimal(0)))))
 
@@ -393,7 +429,8 @@ class TimesheetService:
             days=days,
             groups=groups,
             allocations=_project_hours(db, sheet, lines),
-            evidence_notes=self._evidence_notes(db, actor, sheet, lines, synced=synced),
+            time_off=_time_off_out(time_off),
+            evidence_notes=self._evidence_notes(db, actor, sheet, lines, time_off, synced=synced),
         )
 
     # ---------- Write ----------
@@ -408,7 +445,8 @@ class TimesheetService:
         if payload.day > business_today():
             raise _unprocessable("Future days cannot be logged yet.")
         self._check_hours(payload.hours)
-        self._check_cap(db, actor, sheet, payload.day, payload.hours)
+        time_off = _time_off(db, actor, sheet)
+        self._check_cap(db, actor, sheet, time_off, payload.day, payload.hours)
         if payload.project_id and not projects_contract.is_member(
             db, user_id=actor.id, project_id=payload.project_id, on_date=payload.day
         ):
@@ -431,7 +469,7 @@ class TimesheetService:
             "project_id": payload.project_id, "hours": str(payload.hours),
         })
         db.commit()
-        return self._serialize(db, actor, sheet)
+        return self._serialize(db, actor, sheet, time_off)
 
     def update_line(
         self, db: Session, actor_user_id: str, line_id: str, payload: LineUpdateRequest, ctx: RequestContext
@@ -458,8 +496,9 @@ class TimesheetService:
             new_status = LineStatus.CONFIRMED.value
         else:
             new_status = line.status
+        time_off = _time_off(db, actor, sheet)
         if new_status != LineStatus.REMOVED.value and hours > old_counted:  # cutting hours never needs the cap check
-            self._check_cap(db, actor, sheet, line.day, hours, exclude=line.id)
+            self._check_cap(db, actor, sheet, time_off, line.day, hours, exclude=line.id)
 
         line.hours, line.status = hours, new_status
         if payload.note is not None:
@@ -470,7 +509,7 @@ class TimesheetService:
             "was_hours": str(line.was_hours) if line.was_hours is not None else None,
         })
         db.commit()
-        return self._serialize(db, actor, sheet)
+        return self._serialize(db, actor, sheet, time_off)
 
     def submit(
         self, db: Session, actor_user_id: str, timesheet_id: str, payload: SubmitRequest, ctx: RequestContext
@@ -486,8 +525,12 @@ class TimesheetService:
         for ln in lines:
             if ln.status == LineStatus.SUGGESTED.value and "did_you_attend" in (ln.flags or []):
                 problems.setdefault(ln.day, set()).add("unanswered_meeting")
-        for day in _week_days(sheet.week_start):
-            cap, total = _day_cap(actor.weekly_capacity_hours, day), totals.get(day, Decimal(0))
+        # After the sheet lock, so leave approved at this moment is either in this read or finds a submitted sheet.
+        leave_contract.lock_time_off(db, user_id=actor.id)
+        time_off = _time_off(db, actor, sheet)
+        leave_changed = self._leave_changed_days(db, actor, sheet, lines, time_off)
+        for day, cap in week_limits(actor.weekly_capacity_hours, sheet.week_start, time_off).items():
+            total = totals.get(day, Decimal(0))
             if total > cap:
                 problems.setdefault(day, set()).add("over_cap")
             elif total < cap and not payload.acknowledge_under_cap:
@@ -497,14 +540,19 @@ class TimesheetService:
         planned = [p for p in _project_hours(db, sheet, lines) if p.allocated_hours is not None]
         over = [p for p in planned if _needs_reason(Decimal(p.allocated_hours), Decimal(p.actual_hours), limits)]
         missing = [p for p in over if not payload.variance_reasons.get(p.project_id)]
-        if problems or missing:
+        if problems or missing or leave_changed:
             messages = []
+            if leave_changed:
+                messages.append(f"Leave or a holiday changed {', '.join(d.isoformat() for d in sorted(leave_changed))}. "
+                                "Reload the week and check it before submitting.")
             if problems:
                 messages.append("Fix the flagged days before submitting: answer every 'did you attend?' line, "
                                 "keep each day within its cap, and place Unassigned hours "
                                 "(or acknowledge a short day).")
             if missing:
                 messages.append("Give a reason for each project whose hours differ from its allocation.")
+            for day in leave_changed:
+                problems.setdefault(day, set()).add("leave_changed")
             raise _unprocessable({
                 "message": " ".join(messages),
                 "days": [{"day": d.isoformat(), "flags": sorted(f)} for d, f in sorted(problems.items())],
@@ -534,6 +582,11 @@ class TimesheetService:
             timesheet_repo.add(db, VarianceReason(
                 timesheet_id=sheet.id, project_id=p.project_id, allocated_hours=Decimal(p.allocated_hours),
                 reason=reasons.get(p.project_id, "")))
+        timesheet_repo.delete_leave_entries(db, timesheet_id=sheet.id)
+        for o in time_off:
+            timesheet_repo.add(db, LeaveEntry(
+                timesheet_id=sheet.id, day=o.day, kind=o.kind, hours=o.hours, start_time=o.start, end_time=o.end,
+                leave_request_id=o.leave_request_id))
 
         sheet.status, sheet.submitted_at, sheet.return_reason = TimesheetStatus.SUBMITTED.value, _utcnow(), ""
         self._audit(db, actor, ctx, "timesheet.submitted", sheet,
@@ -546,7 +599,7 @@ class TimesheetService:
         for step in steps or [final]:
             awaiting.setdefault(step.approver_user_id, step.id)
         _publish(db, "timesheets.submitted", sheet, approvals=awaiting)
-        return self._serialize(db, actor, sheet)
+        return self._serialize(db, actor, sheet, time_off)
 
     # ---------- Variance limits (US33) ----------
 
@@ -631,6 +684,7 @@ class TimesheetService:
             groups=groups,
             allocations=[p for p in _project_hours(db, sheet, lines)
                          if step.project_id is None or p.project_id == step.project_id],
+            time_off=_time_off_out(_saved_time_off(db, sheet)),
         )
 
     def _actionable_step(
@@ -784,6 +838,24 @@ def _on_user_deactivated(e: DomainEvent) -> None:
     _tell_final_approver(e.db, moved)
 
 
+def _on_leave_approved(e: DomainEvent) -> None:
+    """leave.approved: weeks already submitted without this leave stay as they are, so HR has to correct them (US07)."""
+    request_id, user_id = e.payload["request_id"], e.payload["user_id"]
+    start, end = date.fromisoformat(e.payload["start_date"]), date.fromisoformat(e.payload["end_date"])
+    employee, weeks = identity_contract.get_user_summary(e.db, user_id), []
+    for sheet in timesheet_repo.list_locked(e.db, user_id=user_id, start=start - timedelta(days=6), end=end):
+        if any(o.leave_request_id == request_id for o in _saved_time_off(e.db, sheet)):
+            continue  # submitted just after the approval, with this leave in it
+        hours = sum(o.hours for o in _live_time_off(e.db, employee, sheet.week_start)
+                    if o.leave_request_id == request_id)
+        if hours:
+            weeks.append({"week_start": sheet.week_start.isoformat(), "hours": float(hours)})
+    if weeks:
+        event_bus.publish(DomainEvent("timesheets.leave_correction_needed", db=e.db, payload={
+            "request_id": request_id, "user_id": user_id, "user_name": e.payload["user_name"], "weeks": weeks}))
+
+
 # Module import runs once per process, so this never doubles up (never subscribe in create_app()).
 event_bus.subscribe("projects.pm_reassigned", _on_pm_reassigned)
 event_bus.subscribe("identity.user_deactivated", _on_user_deactivated)
+event_bus.subscribe("leave.approved", _on_leave_approved)

@@ -203,6 +203,19 @@ def _on_leave_shortfall(e: DomainEvent) -> None:
         )
 
 
+def _on_leave_correction_needed(e: DomainEvent) -> None:
+    """timesheets.leave_correction_needed: HR managers, or other HR staff when it is the HR manager's own leave."""
+    hr = [u for u in identity_contract.list_department_employees(e.db, "hr") if u.id != e.payload["user_id"]]
+    weeks = "; ".join(f"week of {w['week_start']}: {w['hours']:g}h" for w in e.payload["weeks"])
+    notification_service.notify(
+        e.db, event=e.name, recipient_user_ids=[u.id for u in hr if u.is_hr_manager] or [u.id for u in hr],
+        ref_type="leave_request", ref_id=e.payload["request_id"],
+        message=f"{e.payload['user_name']}'s leave was approved after the timesheet was submitted. "
+                f"A correction is needed. {weeks[0].upper()}{weeks[1:]}.",
+        link="leave",
+    )
+
+
 _SUBSCRIBERS = {
     "projects.creation_requested": _on_project_creation_requested,
     "projects.project_approved": _on_project_reviewed,
@@ -216,6 +229,7 @@ _SUBSCRIBERS = {
     "timesheets.approved": _on_timesheet_decided,
     "timesheets.returned": _on_timesheet_decided,
     "timesheets.reopened": _on_timesheet_decided,
+    "timesheets.leave_correction_needed": _on_leave_correction_needed,
     "leave.requested": _on_leave_awaiting,
     "leave.signoff_requested": _on_leave_awaiting,
     "leave.signoff_cancelled": _on_leave_awaiting,

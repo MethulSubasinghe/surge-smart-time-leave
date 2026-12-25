@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from app.modules.timesheets.models import (
     ApprovalDecision,
     GroupApproval,
+    LeaveEntry,
     Timesheet,
     TimesheetLine,
     TimesheetStatus,
@@ -28,6 +29,18 @@ class TimesheetRepository:
 
     def get_line(self, db: Session, line_id: str) -> TimesheetLine | None:
         return db.get(TimesheetLine, line_id)
+
+    def list_locked(self, db: Session, *, user_id: str, start: date, end: date) -> list[Timesheet]:
+        """Submitted or approved sheets of the weeks that start in this period."""
+        return list(db.scalars(
+            select(Timesheet)
+            .where(
+                Timesheet.user_id == user_id,
+                Timesheet.week_start.between(start, end),
+                Timesheet.status.not_in((TimesheetStatus.DRAFT.value, TimesheetStatus.RETURNED.value)),
+            )
+            .order_by(Timesheet.week_start)
+        ).all())
 
     def list_lines(self, db: Session, *, timesheet_id: str) -> list[TimesheetLine]:
         stmt = (
@@ -75,11 +88,22 @@ class TimesheetRepository:
     def delete_variance_reasons(self, db: Session, *, timesheet_id: str) -> None:
         db.execute(delete(VarianceReason).where(VarianceReason.timesheet_id == timesheet_id))
 
+    def list_leave_entries(self, db: Session, *, timesheet_id: str) -> list[LeaveEntry]:
+        return list(db.scalars(
+            select(LeaveEntry)
+            .where(LeaveEntry.timesheet_id == timesheet_id)
+            .order_by(LeaveEntry.day, LeaveEntry.start_time)
+        ).all())
+
+    def delete_leave_entries(self, db: Session, *, timesheet_id: str) -> None:
+        db.execute(delete(LeaveEntry).where(LeaveEntry.timesheet_id == timesheet_id))
+
     def get_variance_setting(self, db: Session, *, for_update: bool = False) -> VarianceSetting | None:
         return db.get(VarianceSetting, 1, with_for_update=for_update or None, populate_existing=for_update)
 
     def add(
-        self, db: Session, row: Timesheet | TimesheetLine | GroupApproval | VarianceReason | VarianceSetting
+        self, db: Session,
+        row: Timesheet | TimesheetLine | GroupApproval | VarianceReason | VarianceSetting | LeaveEntry,
     ) -> None:
         db.add(row)
         db.flush()

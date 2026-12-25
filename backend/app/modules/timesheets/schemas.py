@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Annotated, Literal
 
@@ -47,9 +47,19 @@ class LineOut(BaseModel):
     flags: list[str]
 
 
+class TimeOffOut(BaseModel):
+    """Leave or a holiday on one day. Never the type of leave or a reason: approvers see this too."""
+
+    day: date
+    kind: Literal["leave", "holiday"]
+    hours: float
+    start: time
+    end: time
+
+
 class DayOut(BaseModel):
     day: date
-    cap_hours: float
+    cap_hours: float  # what is left for work after leave and holidays
     total_hours: float
     unassigned_hours: float
 
@@ -81,8 +91,9 @@ class TimesheetOut(BaseModel):
     days: list[DayOut]
     groups: list[GroupOut]
     allocations: list[ProjectHoursOut]
+    time_off: list[TimeOffOut]
     # Evidence id -> why it is on no line: too_short | outside_hours | overlap | in_block | day_full | weekend |
-    # not_attending | covered | locked. Employee view only.
+    # not_attending | covered | locked | on_leave | holiday. Employee view only.
     evidence_notes: dict[str, str]
 
 
@@ -114,6 +125,7 @@ class ApprovalOut(BaseModel):
     submitted_at: datetime | None
     groups: list[ApprovalGroupOut]
     allocations: list[ProjectHoursOut]  # a project step has only its own project
+    time_off: list[TimeOffOut]
 
 
 class ApprovalDecisionOut(BaseModel):

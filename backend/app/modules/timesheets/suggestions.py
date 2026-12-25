@@ -8,6 +8,9 @@ counts once (earlier placement wins), each line is rounded to the nearest 0.25h,
 capped at weekly_capacity_hours / 5 and what is left is Unassigned. Weekend days have cap 0
 and get no lines, whatever their evidence. No database access.
 
+Approved leave and holidays (US07) lower the day's cap, and work inside them is not suggested: a meeting,
+block or session keeps only its part outside, and one with no part outside is dropped.
+
 In Progress time belongs to the issue's assignee (integrations stores one row per person with a
 role): "-> In Progress" opens a window only on the owner's rows (role assignee or both); the window
 closes at the issue's next status change in that person's evidence, whoever made it. A move out of
@@ -25,11 +28,14 @@ is labelled "github" if it holds any GitHub event, else "jira" if it holds any J
 (only in-app actions, type "admin"); mixed sessions keep the tool label, the stronger evidence.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 
 from app.core.dates import BUSINESS_TZ
+from app.core.working_time import LUNCH_END, LUNCH_START, WORK_END, WORK_START, day_limit
+from app.modules.leave.contracts import TimeOff
 
 QUARTER = 15 * 60  # seconds in 0.25h
 SESSION_GAP = timedelta(hours=2)
@@ -78,7 +84,7 @@ class DaySuggestion:
     lines: tuple[SuggestedLine, ...]
     unassigned_hours: Decimal
     # (evidence ids, reason) for time that became no line, so the page can say why:
-    # weekend | outside_hours | overlap | in_block | day_full | too_short
+    # weekend | outside_hours | overlap | in_block | day_full | too_short | on_leave | holiday
     dropped: tuple[tuple[tuple[str, ...], str], ...] = ()
 
 
@@ -130,14 +136,25 @@ def _jira_windows(items: list[EvidenceItem]) -> list[tuple[EvidenceItem, datetim
     return windows
 
 
+def week_limits(
+    weekly_capacity_hours: float | Decimal, week_start: date, time_off: Sequence[TimeOff]
+) -> dict[date, Decimal]:
+    """Hours that can be worked on each day of the week: the daily limit less leave and holidays, never below 0."""
+    limits = {d: day_limit(weekly_capacity_hours, d) for d in (week_start + timedelta(days=n) for n in range(7))}
+    for off in time_off:
+        limits[off.day] = max(limits[off.day] - off.hours, Decimal(0))
+    return limits
+
+
 def build_suggestions(
     items: list[EvidenceItem],
     *,
     week_start: date,
     weekly_capacity_hours: float | Decimal,
-    working_hours: tuple[time, time] = (time(9), time(17)),
-    lunch: tuple[time, time] = (time(12), time(12, 30)),
+    working_hours: tuple[time, time] = (WORK_START, WORK_END),
+    lunch: tuple[time, time] = (LUNCH_START, LUNCH_END),
     now: datetime | None = None,
+    time_off: Sequence[TimeOff] = (),
 ) -> dict[date, DaySuggestion]:
     """Suggestions for each day of the Saturday-Friday week.
 
@@ -149,9 +166,16 @@ def build_suggestions(
     still In Progress (default: the week's Friday at the end of working hours).
     """
     # shortcut: a window opened more than 7 days before week_start is missed, load from its opener if that matters.
-    weekday_cap = int(Decimal(str(weekly_capacity_hours)) * 3600 / 5 / QUARTER)  # whole quarters, floored
+    limits = week_limits(weekly_capacity_hours, week_start, time_off)
+    days = list(limits)
+    off_reason = {o.day: "holiday" if o.kind == "holiday" else "on_leave" for o in time_off}
+    blocked: dict[date, list[Interval]] = {}
+    for o in time_off:
+        blocked.setdefault(o.day, []).append((_at(o.day, o.start), _at(o.day, o.end)))
 
-    days = [week_start + timedelta(days=n) for n in range(7)]
+    def is_off(t: datetime) -> bool:
+        return t.date() in off_reason and (not limits[t.date()] or any(s <= t < e for s, e in blocked[t.date()]))
+
     now = _local(now) if now else _at(days[-1], working_hours[1])
     # (day, priority, start, project, type, source, pieces, flags, evidence ids)
     candidates: list[tuple] = []
@@ -181,19 +205,21 @@ def build_suggestions(
         while day <= end.date():
             # Each day's piece is clipped to working hours less lunch and judged on its own activity.
             lo, hi = max(start, _at(day, working_hours[0])), min(end, _at(day, working_hours[1]))
-            inside = tuple(a.id for a in activity if a.project_id == project_id and lo <= _local(a.start) < hi)
+            inside = tuple(a.id for a in activity if a.project_id == project_id
+                           and lo <= _local(a.start) < hi and not is_off(_local(a.start)))
             pieces = _subtract([(lo, hi)], [(_at(day, lunch[0]), _at(day, lunch[1]))])  # also drops an empty clip
             candidates.append((day, 1, start, project_id, "development", "jira", pieces,
                                () if inside else ("weak",), (opening.id, *((close_id,) if close_id else ()), *inside)))
             day += timedelta(days=1)
 
     points: dict[str, list[EvidenceItem]] = {}
-    in_block: dict[date, list[str]] = {}
+    in_block: dict[tuple[date, str], list[str]] = {}
     for p in sorted(filter(_is_point, items), key=lambda i: _local(i.start)):
         if not any(s <= _local(p.start) < e and pid == p.project_id for s, e, pid in blocks):
             points.setdefault(p.project_id, []).append(p)
         else:
-            in_block.setdefault(_local(p.start).date(), []).append(p.id)
+            t = _local(p.start)
+            in_block.setdefault((t.date(), off_reason[t.date()] if is_off(t) else "in_block"), []).append(p.id)
     for project_id, seq in points.items():
         sessions: list[list[EvidenceItem]] = []
         for p in seq:
@@ -211,16 +237,20 @@ def build_suggestions(
 
     result: dict[date, DaySuggestion] = {}
     for day in days:
-        cap = weekday_cap if day.weekday() < 5 else 0
-        left, taken, lines, dropped = cap, [], [], []
-        if in_block.get(day):
-            dropped.append((tuple(in_block[day]), "in_block"))
+        cap = int(limits[day] * 4)  # in whole quarters
+        left, taken, lines = cap, [], []
+        dropped = [(tuple(ids), reason) for (d, reason), ids in in_block.items() if d == day]
         for _, _, _, project_id, type_, source, pieces, flags, ids in sorted(
             (c for c in candidates if c[0] == day), key=lambda c: (c[1], c[2])
         ):
             if not cap:
-                dropped.append((ids, "weekend"))
+                dropped.append((ids, off_reason.get(day, "weekend")))
                 continue
+            if pieces and day in blocked:
+                pieces = _subtract(pieces, blocked[day])
+                if not pieces:
+                    dropped.append((ids, off_reason[day]))
+                    continue
             free = _subtract(pieces, taken)
             taken += free
             if _seconds(free) < _seconds(pieces):  # lost time to an earlier-placed line
