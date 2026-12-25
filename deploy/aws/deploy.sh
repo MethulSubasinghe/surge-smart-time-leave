@@ -5,6 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 ref=${1:-HEAD}
 commit=$(git rev-parse --short "$ref^{commit}")
+# Only released work goes live: Sprint 2 stays off the server until it is merged to main.
+git merge-base --is-ancestor "$commit" origin/main || { echo "Refusing: $commit is not in origin/main." >&2; exit 1; }
 [ -z "$(git status --porcelain)" ] || echo "Note: uncommitted changes are not deployed."
 
 echo "Deploying $ref ($commit)"
