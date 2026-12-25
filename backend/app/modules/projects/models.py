@@ -1,8 +1,9 @@
 import uuid
 from datetime import date, datetime, timezone
+from decimal import Decimal
 from enum import Enum
 
-from sqlalchemy import Date, DateTime, ForeignKey, String, Text, UniqueConstraint
+from sqlalchemy import Date, DateTime, ForeignKey, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -143,6 +144,31 @@ class ProjectMembership(Base):
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+
+class ProjectAllocation(Base):
+    """Planned hours of one member on one project for one Saturday-Friday week (US33). No row = "not set"."""
+
+    __tablename__ = "projects_allocations"
+    __table_args__ = (
+        UniqueConstraint("project_id", "user_id", "week_start", name="uq_allocation_project_user_week"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects_projects.id"), index=True, nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("identity_users.id"), index=True, nullable=False
+    )
+    week_start: Mapped[date] = mapped_column(Date, index=True, nullable=False)  # a Saturday
+    hours: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+    set_by_user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("identity_users.id"), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
     )
 
 

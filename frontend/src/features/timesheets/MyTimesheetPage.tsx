@@ -1,36 +1,24 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { ChevronLeft, ChevronRight, Clock, Plus, Send, Upload, X } from "lucide-react";
+import { Clock, Plus, Send, Upload, X } from "lucide-react";
 import { useAuth } from "../auth/AuthContext";
 import { ApiError, apiRequest } from "../../shared/api/client";
+import { PlannedHoursTable } from "../../shared/components/PlannedHoursTable";
+import { WeekPicker } from "../../shared/components/WeekPicker";
+import { addDays, dayLabel, saturdayOf, todayInColombo, TZ } from "../../shared/dates";
 import type {
   CalendarImportResult,
   Evidence,
   EvidenceMatchStatus,
   EvidenceNote,
+  MyAllocation,
   ProjectBrief,
   Timesheet,
   TimesheetLine,
   TimesheetStatus,
   TimesheetSubmitProblems,
+  VarianceQuestion,
 } from "../../shared/types";
 
-const TZ = "Asia/Colombo";
-const DAY_MS = 86_400_000;
-
-// ISO dates parse as UTC midnight, so plain UTC day arithmetic never shifts a date.
-const addDays = (iso: string, n: number) =>
-  new Date(Date.parse(iso) + n * DAY_MS).toISOString().slice(0, 10);
-const todayInColombo = () => new Date().toLocaleDateString("en-CA", { timeZone: TZ });
-const saturdayOf = (iso: string) => addDays(iso, -((new Date(iso).getUTCDay() + 1) % 7));
-console.assert(
-  saturdayOf("2026-12-18") === "2026-12-12" && saturdayOf("2026-12-19") === "2026-12-19",
-  "saturdayOf must return the Saturday on or before the date"
-);
-
-const dayLabel = (iso: string) =>
-  new Date(iso).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", timeZone: "UTC" });
-const dateLabel = (iso: string) =>
-  new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
 const timeLabel = (iso: string) =>
   new Date(iso).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: TZ });
 const whenLabel = (iso: string) =>
@@ -128,8 +116,7 @@ const EMPTY_FORM = { project_id: "", type: "", day: "", hours: "", note: "" };
 export const MyTimesheetPage: React.FC = () => {
   const { user } = useAuth();
   const today = todayInColombo();
-  const currentWeek = saturdayOf(today);
-  const [weekStart, setWeekStart] = useState(currentWeek);
+  const [weekStart, setWeekStart] = useState(() => saturdayOf(today));
   const [sheet, setSheet] = useState<Timesheet | null>(null);
   const [evidence, setEvidence] = useState<Evidence[]>([]);
   const [myProjects, setMyProjects] = useState<ProjectBrief[] | null>(null);
@@ -141,6 +128,10 @@ export const MyTimesheetPage: React.FC = () => {
   const [dayProblems, setDayProblems] = useState<Record<string, string[]>>({});
   const [editing, setEditing] = useState<{ id: string; value: string } | null>(null);
   const [acknowledge, setAcknowledge] = useState(false);
+  // Projects the last submit asked a reason for. The text outlives the questions, so an edit does not lose it.
+  const [questions, setQuestions] = useState<VarianceQuestion[]>([]);
+  const [reasons, setReasons] = useState<Record<string, string>>({});
+  const [nextWeekPlan, setNextWeekPlan] = useState<MyAllocation[]>([]);
   const [showAdd, setShowAdd] = useState(false);
   const [form, setForm] = useState(EMPTY_FORM);
   const [assignChoice, setAssignChoice] = useState<Record<string, string>>({});
@@ -153,16 +144,19 @@ export const MyTimesheetPage: React.FC = () => {
     try {
       const friday = addDays(weekStart, 6);
       const onDate = friday < today ? friday : today;
-      const [ts, ev, mine] = await Promise.all([
+      const [ts, ev, mine, next] = await Promise.all([
         apiRequest<Timesheet>(`/api/timesheets/me?week_start=${weekStart}`),
         apiRequest<Evidence[]>(`/api/integrations/evidence?week_start=${weekStart}`),
         // null falls back to the projects already on the sheet
         apiRequest<ProjectBrief[]>(`/api/projects/mine?on_date=${onDate}`).catch(() => null),
+        // The week buttons stop at this week, so next week's plan is shown here. Extra information: never blocks the page.
+        apiRequest<MyAllocation[]>(`/api/me/allocations?week_start=${addDays(saturdayOf(today), 7)}`).catch(() => []),
       ]);
       if (!isLive()) return;
       setSheet(ts);
       setEvidence(ev);
       setMyProjects(mine);
+      setNextWeekPlan(next);
     } catch (err) {
       if (isLive()) setError(err instanceof ApiError ? err.detail : "Unable to load your timesheet.");
     } finally {
@@ -178,13 +172,18 @@ export const MyTimesheetPage: React.FC = () => {
     };
   }, [loadData]);
 
-  useEffect(() => setAcknowledge(false), [weekStart]);
+  useEffect(() => {
+    setAcknowledge(false);
+    setQuestions([]);
+    setReasons({});
+  }, [weekStart]);
 
   const run = async (action: () => Promise<void>, failMessage: string) => {
     setBusy(true);
     setError(null);
     setNotice(null);
-    setDayProblems({}); // any change makes the last submit's day flags stale
+    setDayProblems({}); // any change makes the last submit's day flags and questions stale
+    setQuestions([]);
     try {
       await action();
     } catch (err) {
@@ -231,7 +230,12 @@ export const MyTimesheetPage: React.FC = () => {
     }, "Failed to add the line.");
   };
 
-  const submit = async () => {
+  // Typed now, else the reason given before the sheet was returned.
+  const reasonFor = (projectId: string) =>
+    reasons[projectId] ?? sheet?.allocations?.find((p) => p.project_id === projectId)?.variance_reason ?? "";
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
     if (!sheet) return;
     setBusy(true);
     setError(null);
@@ -240,15 +244,28 @@ export const MyTimesheetPage: React.FC = () => {
       setSheet(
         await apiRequest<Timesheet>(`/api/timesheets/${sheet.id}/submit`, {
           method: "POST",
-          body: JSON.stringify({ acknowledge_under_cap: acknowledge }),
+          body: JSON.stringify({
+            acknowledge_under_cap: acknowledge,
+            // Everything typed, since a line edit clears the questions; the server ignores reasons it does not need.
+            variance_reasons: {
+              ...reasons,
+              ...Object.fromEntries(questions.map((q) => [q.project_id, reasonFor(q.project_id)])),
+            },
+          }),
         })
       );
       setDayProblems({});
+      setQuestions([]);
       setNotice("Timesheet submitted for approval.");
     } catch (err) {
       const problems = err instanceof ApiError ? (err.body as TimesheetSubmitProblems | undefined) : undefined;
       if (Array.isArray(problems?.days)) {
         setDayProblems(Object.fromEntries(problems.days.map((d) => [d.day, d.flags])));
+      }
+      const asked = problems?.projects;
+      if (Array.isArray(asked)) {
+        // The server names only projects still without a reason, so keep the boxes already filled in.
+        setQuestions([...questions.filter((q) => !asked.some((a) => a.project_id === q.project_id)), ...asked]);
       }
       setError(err instanceof ApiError ? err.detail : "Failed to submit the timesheet.");
     } finally {
@@ -296,8 +313,6 @@ export const MyTimesheetPage: React.FC = () => {
     [...projectOptions, ...sheetProjects].find((p) => p.id === id)?.name ?? "a project";
   const days = sheet?.days ?? [];
   const weekTotal = days.reduce((sum, d) => sum + d.total_hours, 0);
-  const weeksAgo = Math.round((Date.parse(currentWeek) - Date.parse(weekStart)) / (7 * DAY_MS));
-  const weekName = ["This week", "Last week"][weeksAgo] ?? `${weeksAgo} weeks ago`;
 
   // Weekends (cap 0) and future days cannot take hours.
   const canLog = (d: { day: string; cap_hours: number }) => d.day <= today && d.cap_hours > 0;
@@ -325,40 +340,19 @@ export const MyTimesheetPage: React.FC = () => {
               Check the hours suggested from your activity, add anything missing, then submit the week
               (Saturday to Friday). Today is {dayLabel(today)}.
             </p>
+            {nextWeekPlan.length > 0 && (
+              <p className="text-sm text-neutral-700 mt-1 max-w-2xl">
+                Planned for next week: {nextWeekPlan.map((p) => `${p.project_name} ${p.hours}h`).join(", ")}.
+              </p>
+            )}
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            aria-label="Previous week"
-            onClick={() => setWeekStart(addDays(weekStart, -7))}
-            className="p-2 rounded-full border border-neutral-200 hover:border-[#171717] cursor-pointer"
-          >
-            <ChevronLeft className="w-4 h-4" />
-          </button>
-          <div className="text-sm font-semibold text-[#171717] tabular-nums min-w-52 text-center" aria-live="polite">
-            <div className="text-[11px] font-bold uppercase tracking-wider text-[#E91D27]">{weekName}</div>
-            {dayLabel(weekStart)} – {dayLabel(addDays(weekStart, 6))} {dateLabel(addDays(weekStart, 6)).replace(/^\d+ /, "")}
-          </div>
-          <button
-            type="button"
-            aria-label="Next week"
-            disabled={weekStart >= currentWeek}
-            onClick={() => setWeekStart(addDays(weekStart, 7))}
-            className="p-2 rounded-full border border-neutral-200 hover:border-[#171717] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            <ChevronRight className="w-4 h-4" />
-          </button>
-          {/* One jump each way: last week is often still open after a new week starts on Saturday. */}
-          <button
-            type="button"
-            onClick={() => setWeekStart(weeksAgo === 0 ? addDays(currentWeek, -7) : currentWeek)}
-            className={smallButton}
-          >
-            {weeksAgo === 0 ? "Go to last week" : "Back to this week"}
-          </button>
-        </div>
+        {/* The fieldset stops a week switch while a save is on its way. */}
+        <fieldset disabled={saving} className="min-w-0 lg:shrink-0">
+          <legend className="sr-only">Week</legend>
+          <WeekPicker weekStart={weekStart} onChange={setWeekStart} />
+        </fieldset>
       </div>
 
       {/* Feedback Alerts */}
@@ -627,28 +621,61 @@ export const MyTimesheetPage: React.FC = () => {
             </table>
           </div>
 
+          {sheet.allocations?.some((p) => p.allocated_hours !== null) && (
+            <section
+              aria-labelledby="planned-hours-title"
+              className="bg-white rounded-2xl border border-neutral-200/90 overflow-x-auto pb-2"
+            >
+              <h2 id="planned-hours-title" className="font-display text-base font-bold text-[#171717] px-4 pt-4 pb-1">
+                Planned and actual hours
+              </h2>
+              <PlannedHoursTable projects={sheet.allocations} />
+            </section>
+          )}
+
           {/* Submit */}
           {editable && (
-            <div className="bg-white rounded-2xl border border-neutral-200/90 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-              <label className="flex items-center gap-2 text-xs text-neutral-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={acknowledge}
-                  onChange={(e) => setAcknowledge(e.target.checked)}
-                  className="w-4 h-4 accent-[#171717]"
-                />
-                Acknowledge short days (some days are under my daily hours and that is correct)
-              </label>
-              <button
-                type="button"
-                onClick={() => void submit()}
-                disabled={busy}
-                className="inline-flex items-center justify-center gap-2 rounded-full bg-[#E91D27] hover:bg-[#171717] text-white text-xs font-semibold px-5 py-2.5 transition-colors cursor-pointer disabled:opacity-50"
-              >
-                <Send className="w-4 h-4" />
-                Submit timesheet
-              </button>
-            </div>
+            <form onSubmit={submit} className="bg-white rounded-2xl border border-neutral-200/90 p-4 space-y-4">
+              {questions.length > 0 && (
+                <div className="space-y-3">
+                  <p className="text-xs text-neutral-700">
+                    These projects differ from the planned hours. Say why for your approver, then submit again.
+                  </p>
+                  {questions.map((q, i) => (
+                    <label key={q.project_id} className="block text-xs font-semibold text-neutral-700">
+                      Reason for {q.name} (planned {q.allocated}h, actual {q.actual}h)
+                      <textarea
+                        rows={2}
+                        autoFocus={i === 0}
+                        maxLength={500}
+                        value={reasonFor(q.project_id)}
+                        onChange={(e) => setReasons({ ...reasons, [q.project_id]: e.target.value })}
+                        className={`${inputClass} mt-1 font-normal`}
+                      />
+                    </label>
+                  ))}
+                </div>
+              )}
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                <label className="flex items-center gap-2 text-xs text-neutral-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={acknowledge}
+                    onChange={(e) => setAcknowledge(e.target.checked)}
+                    className="w-4 h-4 accent-[#171717]"
+                  />
+                  Acknowledge short days (some days are under my daily hours and that is correct)
+                </label>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="inline-flex items-center justify-center gap-2 rounded-full bg-[#E91D27] hover:bg-[#171717] text-white text-xs font-semibold px-5 py-2.5 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Send className="w-4 h-4" />
+                  Submit timesheet
+                </button>
+              </div>
+            </form>
           )}
 
           {/* Evidence panel */}

@@ -24,6 +24,8 @@ class LineUpdateRequest(BaseModel):
 
 class SubmitRequest(BaseModel):
     acknowledge_under_cap: bool = False
+    # project_id -> why its hours differ from the allocation (US33); a blank reason counts as missing.
+    variance_reasons: dict[str, Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)]] = {}
 
 
 class ReturnRequest(BaseModel):
@@ -58,6 +60,17 @@ class GroupOut(BaseModel):
     lines: list[LineOut]
 
 
+class ProjectHoursOut(BaseModel):
+    """Allocated versus actual on one project: every project with an allocation or with counted hours."""
+
+    project_id: str
+    project_code: str
+    name: str
+    allocated_hours: float | None  # None = not set
+    actual_hours: float
+    variance_reason: str | None
+
+
 class TimesheetOut(BaseModel):
     id: str
     user_id: str
@@ -67,6 +80,7 @@ class TimesheetOut(BaseModel):
     return_reason: str
     days: list[DayOut]
     groups: list[GroupOut]
+    allocations: list[ProjectHoursOut]
     # Evidence id -> why it is on no line: too_short | outside_hours | overlap | in_block | day_full | weekend |
     # not_attending | covered | locked. Employee view only.
     evidence_notes: dict[str, str]
@@ -99,6 +113,7 @@ class ApprovalOut(BaseModel):
     status: TimesheetStatus
     submitted_at: datetime | None
     groups: list[ApprovalGroupOut]
+    allocations: list[ProjectHoursOut]  # a project step has only its own project
 
 
 class ApprovalDecisionOut(BaseModel):
@@ -106,3 +121,10 @@ class ApprovalDecisionOut(BaseModel):
     decision: str
     timesheet_id: str
     timesheet_status: TimesheetStatus
+
+
+class VarianceSettings(BaseModel):
+    """A reason is needed when the difference is more than `hours`, or more than `percent` of the allocation."""
+
+    hours: Annotated[float, Field(ge=0, le=60, multiple_of=0.25)]
+    percent: Annotated[int, Field(ge=0, le=100)]

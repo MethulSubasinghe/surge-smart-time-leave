@@ -7,6 +7,7 @@ module instead of touching projects repositories/tables directly.
 
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
 
 from sqlalchemy.orm import Session
 
@@ -39,6 +40,14 @@ class MembershipDTO:
     start_date: date
     end_date: date | None
     status: str
+
+
+@dataclass(frozen=True)
+class AllocationDTO:
+    project_id: str
+    user_id: str
+    week_start: date
+    hours: Decimal
 
 
 def _summary(project: Project) -> ProjectSummaryDTO:
@@ -83,6 +92,16 @@ class ProjectsContract:
                 db, user_id=user_id, on_date=on_date, project_id=project_id
             )
         )
+
+    def list_allocations(
+        self, db: Session, *, week_start: date, user_id: str | None = None, project_id: str | None = None
+    ) -> list[AllocationDTO]:
+        """Planned hours for one week, by person and/or project. A missing pair is "not set", not zero."""
+        rows = project_repo.list_allocations(db, week_start=week_start, user_id=user_id, project_id=project_id)
+        return [
+            AllocationDTO(project_id=a.project_id, user_id=a.user_id, week_start=a.week_start, hours=a.hours)
+            for a in rows
+        ]
 
     def find_projects_for_resource(
         self, db: Session, *, kind: str, ref: str

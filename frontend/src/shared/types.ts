@@ -218,6 +218,29 @@ export interface ProjectMembership {
   created_at: string;
 }
 
+// GET /api/me/allocations?week_start=
+export interface MyAllocation {
+  project_id: string;
+  project_code: string;
+  project_name: string;
+  hours: number;
+}
+
+// GET/PUT /api/projects/{id}/allocations?week_start=
+export interface MemberAllocation {
+  user_id: string;
+  user_name: string;
+  hours: number | null; // null = not set
+  weekly_capacity_hours: number;
+  total_allocated_hours: number; // over all projects that week, this one included
+}
+
+export interface ProjectAllocations {
+  project_id: string;
+  week_start: string;
+  members: MemberAllocation[];
+}
+
 export type ResourceKind =
   | "jira_project"
   | "github_repo"
@@ -313,16 +336,42 @@ export interface Timesheet {
   return_reason: string;
   days: TimesheetDay[];
   groups: TimesheetGroup[];
+  allocations?: ProjectHours[]; // missing from an API older than this page
   evidence_notes: Record<string, EvidenceNote>; // evidence id -> why it is on no line
 }
 
 export type EvidenceNote =
   | "too_short" | "outside_hours" | "overlap" | "in_block" | "day_full" | "weekend" | "not_attending" | "covered" | "locked";
 
-// Body of the submit 422: per-day problems.
+// Planned next to actual hours on one project.
+export interface ProjectHours {
+  project_id: string;
+  project_code: string;
+  name: string;
+  allocated_hours: number | null; // null = not set
+  actual_hours: number;
+  variance_reason: string | null;
+}
+
+// A project whose hours differ too much from the plan, as the submit 422 names it.
+export interface VarianceQuestion {
+  project_id: string;
+  name: string;
+  allocated: number;
+  actual: number;
+}
+
+// GET/PUT /api/settings/variance (HR only).
+export interface VarianceSettings {
+  hours: number;
+  percent: number;
+}
+
+// Body of the submit 422: per-day problems and projects that need a reason.
 export interface TimesheetSubmitProblems {
   message: string;
   days: { day: string; flags: string[] }[]; // over_cap | unanswered_meeting | unassigned
+  projects?: VarianceQuestion[];
 }
 
 // ---------- Evidence (backend/app/modules/integrations/schemas.py) ----------
@@ -417,7 +466,8 @@ export interface Approval {
   week_start: string;
   status: TimesheetStatus;
   submitted_at: string | null;
-  groups: ApprovalGroup[];
+  groups: ApprovalGroup[]; // can be empty on a project step: hours planned, none logged
+  allocations?: ProjectHours[]; // missing from an API older than this page
 }
 
 export interface ApprovalDecision {

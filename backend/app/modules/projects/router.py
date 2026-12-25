@@ -12,10 +12,13 @@ from app.modules.projects.schemas import (
     AccessRequestCreateRequest,
     AccessRequestOut,
     AccessRequestReviewRequest,
+    AllocationSetRequest,
     ExternalIdentityOut,
     ExternalIdentityUpdateRequest,
     MemberAddRequest,
     MembershipOut,
+    MyAllocationOut,
+    ProjectAllocationsOut,
     ProjectAssignPMRequest,
     ProjectBriefOut,
     ProjectCloseRequest,
@@ -159,6 +162,41 @@ def remove_project_member(
     ctx: RequestContext = Depends(get_request_context),
 ):
     return project_service.remove_member(db, actor.id, project_id, membership_id, ctx)
+
+
+# ---------- Weekly Allocations (Project Manager sets) ----------
+
+
+@router.get("/api/projects/{project_id}/allocations", response_model=ProjectAllocationsOut)
+def list_project_allocations(
+    project_id: str,
+    week_start: date = Query(...),
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.list_project_allocations(db, actor.id, project_id, week_start, ctx)
+
+
+@router.put("/api/projects/{project_id}/allocations", response_model=ProjectAllocationsOut)
+def set_project_allocations(
+    project_id: str,
+    payload: list[AllocationSetRequest],
+    week_start: date = Query(...),
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return project_service.set_allocations(db, actor.id, project_id, week_start, payload, ctx)
+
+
+@router.get("/api/me/allocations", response_model=list[MyAllocationOut])
+def list_my_allocations(
+    week_start: date = Query(...),
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return project_service.list_my_allocations(db, actor.id, week_start)
 
 
 # ---------- Project Resources (Project Manager) ----------

@@ -1,0 +1,21 @@
+export const TZ = "Asia/Colombo";
+export const DAY_MS = 86_400_000;
+
+// ISO dates parse as UTC midnight, so plain UTC day arithmetic never shifts a date.
+export const addDays = (iso: string, n: number) =>
+  new Date(Date.parse(iso) + n * DAY_MS).toISOString().slice(0, 10);
+export const todayInColombo = () => new Date().toLocaleDateString("en-CA", { timeZone: TZ });
+export const saturdayOf = (iso: string) => addDays(iso, -((new Date(iso).getUTCDay() + 1) % 7));
+export const weekDays = (weekStart: string) => Array.from({ length: 7 }, (_, n) => addDays(weekStart, n));
+console.assert(
+  saturdayOf("2026-12-18") === "2026-12-12" &&
+    saturdayOf("2026-12-19") === "2026-12-19" &&
+    saturdayOf("2027-01-01") === "2026-12-26",
+  "saturdayOf must return the Saturday on or before the date"
+);
+console.assert(weekDays("2026-12-12")[6] === "2026-12-18", "weekDays must span the 7 days from week_start");
+
+export const dayLabel = (iso: string) =>
+  new Date(iso).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", timeZone: "UTC" });
+export const dateLabel = (iso: string) =>
+  new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });

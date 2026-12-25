@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
@@ -11,6 +11,7 @@ from app.modules.projects.models import (
     ExternalIdentityStatus,
     ExternalProvider,
     Project,
+    ProjectAllocation,
     ProjectMembership,
     ProjectResource,
     ResourceKind,
@@ -41,11 +42,20 @@ def _covers(on_date: date):
     )
 
 
+def _overlaps_week(week_start: date):
+    return (ProjectMembership.start_date <= week_start + timedelta(days=6)) & or_(
+        ProjectMembership.end_date.is_(None), ProjectMembership.end_date >= week_start
+    )
+
+
 class ProjectRepository:
     """Data-access layer strictly scoped to projects-owned tables."""
 
-    def get_by_id(self, db: Session, project_id: str) -> Project | None:
-        return db.scalar(select(Project).where(Project.id == project_id))
+    def get_by_id(self, db: Session, project_id: str, *, for_update: bool = False) -> Project | None:
+        stmt = select(Project).where(Project.id == project_id)
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return db.scalar(stmt)
 
     def get_by_code(self, db: Session, code: str) -> Project | None:
         normalized = code.strip().upper()
@@ -97,6 +107,37 @@ class ProjectRepository:
         )
         if project_id:
             stmt = stmt.where(ProjectMembership.project_id == project_id)
+        return list(db.scalars(stmt).all())
+
+    # ---------- Weekly allocations (US33) ----------
+
+    def list_week_member_ids(self, db: Session, *, project_id: str, week_start: date) -> list[str]:
+        """People who are members on at least one day of the week, once each."""
+        stmt = (
+            select(ProjectMembership.user_id)
+            .where(ProjectMembership.project_id == project_id, _overlaps_week(week_start))
+            .distinct()
+        )
+        return list(db.scalars(stmt).all())
+
+    def list_allocations(
+        self, db: Session, *, week_start: date, user_id: str | None = None, project_id: str | None = None
+    ) -> list[ProjectAllocation]:
+        """Only for people still members that week: hours planned ahead stop counting when a membership ends."""
+        stmt = select(ProjectAllocation).where(
+            ProjectAllocation.week_start == week_start,
+            select(ProjectMembership.id)
+            .where(
+                ProjectMembership.project_id == ProjectAllocation.project_id,
+                ProjectMembership.user_id == ProjectAllocation.user_id,
+                _overlaps_week(week_start),
+            )
+            .exists(),
+        )
+        if user_id:
+            stmt = stmt.where(ProjectAllocation.user_id == user_id)
+        if project_id:
+            stmt = stmt.where(ProjectAllocation.project_id == project_id)
         return list(db.scalars(stmt).all())
 
     # ---------- Resources ----------

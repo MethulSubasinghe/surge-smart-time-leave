@@ -1,4 +1,5 @@
 from datetime import date, datetime
+from decimal import Decimal
 
 from pydantic import BaseModel, EmailStr, Field, model_validator
 
@@ -91,6 +92,33 @@ class MembershipOut(BaseModel):
     status: MembershipStatus
     created_by_user_id: str
     created_at: datetime
+
+
+class AllocationSetRequest(BaseModel):
+    user_id: str = Field(..., min_length=1, max_length=36)
+    # Required, so leaving it out never clears an allocation by accident; null = "not set".
+    hours: Decimal | None = Field(..., ge=0, le=60, multiple_of=Decimal("0.25"))
+
+
+class MemberAllocationOut(BaseModel):
+    user_id: str
+    user_name: str
+    hours: float | None  # None = not set
+    weekly_capacity_hours: float
+    total_allocated_hours: float  # over all projects that week, this one included
+
+
+class ProjectAllocationsOut(BaseModel):
+    project_id: str
+    week_start: date
+    members: list[MemberAllocationOut]
+
+
+class MyAllocationOut(BaseModel):
+    project_id: str
+    project_code: str
+    project_name: str
+    hours: float
 
 
 class ResourceRegisterRequest(BaseModel):

@@ -1,18 +1,9 @@
 import React, { Fragment, useCallback, useEffect, useState } from "react";
 import { ClipboardCheck, X } from "lucide-react";
 import { ApiError, apiRequest } from "../../shared/api/client";
+import { PlannedHoursTable } from "../../shared/components/PlannedHoursTable";
+import { dateLabel, dayLabel, weekDays } from "../../shared/dates";
 import type { Approval, ApprovalDecision, EvidencePresence } from "../../shared/types";
-
-const DAY_MS = 86_400_000;
-// ISO dates parse as UTC midnight, so plain UTC day arithmetic never shifts a date.
-const addDays = (iso: string, n: number) =>
-  new Date(Date.parse(iso) + n * DAY_MS).toISOString().slice(0, 10);
-const weekDays = (weekStart: string) => Array.from({ length: 7 }, (_, n) => addDays(weekStart, n));
-console.assert(weekDays("2026-12-12")[6] === "2026-12-18", "weekDays must span the 7 days from week_start");
-const dayLabel = (iso: string) =>
-  new Date(iso).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", timeZone: "UTC" });
-const dateLabel = (iso: string) =>
-  new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
 
 const FLAG_LABELS: Record<string, string> = {
   did_you_attend: "did you attend?",
@@ -25,6 +16,10 @@ const STAGE_LABELS: Record<Approval["stage"], string> = {
   project: "Project manager",
   final: "Final",
 };
+
+// No groups means hours were planned but none logged: the names are then on the allocations.
+const projectNames = (a: Approval) =>
+  (a.groups.length > 0 ? a.groups : a.allocations ?? []).map((p) => p.name).join(", ") || "-";
 
 const inputClass =
   "w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs focus:outline-none focus:border-[#171717]";
@@ -212,7 +207,7 @@ export const ApprovalsPage: React.FC = () => {
                       <td className="px-4 py-3">{dateLabel(a.week_start)}</td>
                       <td className="px-4 py-3">{STAGE_LABELS[a.stage]}</td>
                       <td className="px-4 py-3 text-neutral-600">
-                        {a.groups.map((g) => g.name).join(", ") || "-"}
+                        {projectNames(a)}
                         <span className="text-neutral-400"> &bull; {total}h</span>
                       </td>
                       <td className="px-4 py-3">
@@ -262,6 +257,14 @@ export const ApprovalsPage: React.FC = () => {
                       <tr id={`approval-${a.id}`}>
                         <td colSpan={5} className="px-4 pb-4 bg-[#F7F7F8]">
                           <HoursGrid approval={a} />
+                          {a.allocations?.some((p) => p.allocated_hours !== null) && (
+                            <section
+                              aria-label="Planned and actual hours"
+                              className="mt-3 bg-white rounded-xl border border-neutral-200 overflow-x-auto"
+                            >
+                              <PlannedHoursTable projects={a.allocations} />
+                            </section>
+                          )}
                           {view === "pending" && <PresencePanel userId={a.user_id} weekStart={a.week_start} />}
                         </td>
                       </tr>
@@ -301,7 +304,7 @@ export const ApprovalsPage: React.FC = () => {
               <div className="font-bold text-[#171717]">{dialog.approval.employee_name}</div>
               <div className="text-neutral-600">
                 Week of {dateLabel(dialog.approval.week_start)} &bull; {STAGE_LABELS[dialog.approval.stage]} &bull;{" "}
-                {dialog.approval.groups.map((g) => g.name).join(", ")}
+                {projectNames(dialog.approval)}
               </div>
             </div>
 
@@ -373,6 +376,13 @@ const HoursGrid: React.FC<{ approval: Approval }> = ({ approval }) => {
           ))}
         </tr>
       </thead>
+      {approval.groups.length === 0 && (
+        <tbody className="border-t border-neutral-200">
+          <tr>
+            <td colSpan={days.length + 1} className="px-4 py-2 text-neutral-500">No hours logged.</td>
+          </tr>
+        </tbody>
+      )}
       {approval.groups.map((g) => (
         <tbody key={g.project_id ?? "internal"} className="border-t border-neutral-200">
           <tr className="bg-neutral-50">

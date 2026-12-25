@@ -1,9 +1,17 @@
 from datetime import date
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.modules.timesheets.models import ApprovalDecision, GroupApproval, Timesheet, TimesheetLine, TimesheetStatus
+from app.modules.timesheets.models import (
+    ApprovalDecision,
+    GroupApproval,
+    Timesheet,
+    TimesheetLine,
+    TimesheetStatus,
+    VarianceReason,
+    VarianceSetting,
+)
 
 
 class TimesheetRepository:
@@ -61,7 +69,18 @@ class TimesheetRepository:
             stmt = stmt.where(GroupApproval.approver_user_id == approver_user_id)
         return list(db.scalars(stmt).all())
 
-    def add(self, db: Session, row: Timesheet | TimesheetLine | GroupApproval) -> None:
+    def list_variance_reasons(self, db: Session, *, timesheet_id: str) -> list[VarianceReason]:
+        return list(db.scalars(select(VarianceReason).where(VarianceReason.timesheet_id == timesheet_id)).all())
+
+    def delete_variance_reasons(self, db: Session, *, timesheet_id: str) -> None:
+        db.execute(delete(VarianceReason).where(VarianceReason.timesheet_id == timesheet_id))
+
+    def get_variance_setting(self, db: Session, *, for_update: bool = False) -> VarianceSetting | None:
+        return db.get(VarianceSetting, 1, with_for_update=for_update or None, populate_existing=for_update)
+
+    def add(
+        self, db: Session, row: Timesheet | TimesheetLine | GroupApproval | VarianceReason | VarianceSetting
+    ) -> None:
         db.add(row)
         db.flush()
 

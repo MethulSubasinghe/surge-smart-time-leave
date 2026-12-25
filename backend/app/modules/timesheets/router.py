@@ -16,6 +16,7 @@ from app.modules.timesheets.schemas import (
     ReturnRequest,
     SubmitRequest,
     TimesheetOut,
+    VarianceSettings,
 )
 from app.modules.timesheets.service import timesheet_service
 
@@ -103,3 +104,22 @@ def reopen_timesheet(
     ctx: RequestContext = Depends(get_request_context),
 ):
     return timesheet_service.reopen(db, actor.id, timesheet_id, payload, ctx)
+
+
+@router.get("/api/settings/variance", response_model=VarianceSettings)
+def get_variance_settings(
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return timesheet_service.get_variance_settings(db, actor.id, ctx)
+
+
+@router.put("/api/settings/variance", response_model=VarianceSettings)
+def update_variance_settings(
+    payload: VarianceSettings,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return timesheet_service.update_variance_settings(db, actor.id, payload, ctx)

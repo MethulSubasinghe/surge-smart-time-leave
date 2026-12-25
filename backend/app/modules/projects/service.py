@@ -18,6 +18,7 @@ from app.modules.projects.models import (
     ExternalProvider,
     MembershipStatus,
     Project,
+    ProjectAllocation,
     ProjectMembership,
     ProjectResource,
     ProjectStatus,
@@ -29,10 +30,14 @@ from app.modules.projects.schemas import (
     AccessRequestCreateRequest,
     AccessRequestOut,
     AccessRequestReviewRequest,
+    AllocationSetRequest,
     ExternalIdentityOut,
     ExternalIdentityUpdateRequest,
     MemberAddRequest,
+    MemberAllocationOut,
     MembershipOut,
+    MyAllocationOut,
+    ProjectAllocationsOut,
     ProjectAssignPMRequest,
     ProjectBriefOut,
     ProjectCloseRequest,
@@ -710,8 +715,8 @@ class ProjectService:
 
     # ---------- Members & Resources (US21, US29) ----------
 
-    def _load_project(self, db: Session, project_id: str) -> Project:
-        project = project_repo.get_by_id(db, project_id)
+    def _load_project(self, db: Session, project_id: str, *, for_update: bool = False) -> Project:
+        project = project_repo.get_by_id(db, project_id, for_update=for_update)
         if project is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
         return project
@@ -782,14 +787,19 @@ class ProjectService:
             )
 
     def _require_project_pm(
-        self, db: Session, actor: UserSummaryDTO, project: Project, ctx: RequestContext
+        self,
+        db: Session,
+        actor: UserSummaryDTO,
+        project: Project,
+        ctx: RequestContext,
+        action: str = "register or retire its resources",
     ) -> None:
         if project.project_manager_id != actor.id:
             self._deny(
                 db,
                 actor,
                 ctx,
-                "Only this project's Project Manager may register or retire its resources.",
+                f"Only this project's Project Manager may {action}.",
                 metadata={"project_id": project.id},
             )
 
@@ -911,6 +921,142 @@ class ProjectService:
         db.commit()
         db.refresh(membership)
         return self._serialize_membership(db, membership)
+
+    # ---------- Weekly allocations (US33) ----------
+
+    def _require_saturday(self, week_start: date) -> None:
+        if week_start.weekday() != 5:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="week_start must be a Saturday (weeks run Saturday to Friday).",
+            )
+
+    def _allocations_out(self, db: Session, project: Project, week_start: date) -> ProjectAllocationsOut:
+        hours = {
+            a.user_id: a.hours
+            for a in project_repo.list_allocations(db, week_start=week_start, project_id=project.id)
+        }
+        members = []
+        for user_id in project_repo.list_week_member_ids(db, project_id=project.id, week_start=week_start):
+            user = identity_contract.get_user_summary(db, user_id)
+            total = sum(a.hours for a in project_repo.list_allocations(db, week_start=week_start, user_id=user_id))
+            members.append(
+                MemberAllocationOut(
+                    user_id=user_id,
+                    user_name=user.full_name if user else "Unknown User",
+                    hours=hours.get(user_id),
+                    weekly_capacity_hours=user.weekly_capacity_hours if user else 0,
+                    total_allocated_hours=total,
+                )
+            )
+        members.sort(key=lambda m: (m.user_name, m.user_id))
+        return ProjectAllocationsOut(project_id=project.id, week_start=week_start, members=members)
+
+    def list_project_allocations(
+        self, db: Session, actor_user_id: str, project_id: str, week_start: date, ctx: RequestContext
+    ) -> ProjectAllocationsOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        project = self._load_project(db, project_id)
+        # Narrower than _require_view: members must not see each other's planned hours.
+        if not (
+            actor.is_leadership
+            or (actor.is_sector_manager and project.department_code == actor.department_code)
+            or project.project_manager_id == actor.id
+        ):
+            self._deny(
+                db,
+                actor,
+                ctx,
+                "Only Leadership, the sector Manager and the project's PM may view its allocations.",
+                metadata={"project_id": project.id},
+            )
+        self._require_saturday(week_start)
+        return self._allocations_out(db, project, week_start)
+
+    def set_allocations(
+        self,
+        db: Session,
+        actor_user_id: str,
+        project_id: str,
+        week_start: date,
+        payload: list[AllocationSetRequest],
+        ctx: RequestContext,
+    ) -> ProjectAllocationsOut:
+        """All or nothing: every item is checked before the first one is written."""
+        actor = self._get_actor_summary(db, actor_user_id)
+        # Locked: two saves at once would otherwise both insert the same person's row.
+        project = self._load_project(db, project_id, for_update=True)
+        self._require_project_pm(db, actor, project, ctx, "set its allocations")
+        self._require_active(project, "set allocations")
+        self._require_saturday(week_start)
+        user_ids = {item.user_id for item in payload}
+        if len(user_ids) != len(payload):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Each person may appear only once."
+            )
+        if user_ids - set(project_repo.list_week_member_ids(db, project_id=project.id, week_start=week_start)):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Everyone must be a member of {project.code} in the week of {week_start.isoformat()}.",
+            )
+
+        existing = {
+            a.user_id: a for a in project_repo.list_allocations(db, week_start=week_start, project_id=project.id)
+        }
+        for item in payload:
+            row = existing.get(item.user_id)
+            old = row.hours if row else None
+            if item.hours == old:
+                continue
+            if item.hours is None:
+                db.delete(row)
+            elif row:
+                row.hours, row.set_by_user_id = item.hours, actor.id
+            else:
+                db.add(
+                    ProjectAllocation(
+                        project_id=project.id,
+                        user_id=item.user_id,
+                        week_start=week_start,
+                        hours=item.hours,
+                        set_by_user_id=actor.id,
+                    )
+                )
+            old_hours, new_hours = (None if h is None else float(h) for h in (old, item.hours))
+            before, after = ("not set" if h is None else f"{h:g}h" for h in (old_hours, new_hours))
+            identity_contract.record_audit_log(
+                db,
+                event_type="project.allocation_changed",
+                status="success",
+                detail=f"Allocation on {project.code} for the week of {week_start.isoformat()}: {before} -> {after}",
+                actor_user_id=actor.id,
+                actor_email=actor.email,
+                target_user_id=item.user_id,
+                ip_address=ctx.ip_address,
+                user_agent=ctx.user_agent,
+                metadata_json={
+                    "project_id": project.id,
+                    "project_code": project.code,
+                    "week_start": week_start.isoformat(),
+                    "old_hours": old_hours,
+                    "new_hours": new_hours,
+                },
+            )
+        db.commit()
+        return self._allocations_out(db, project, week_start)
+
+    def list_my_allocations(self, db: Session, actor_user_id: str, week_start: date) -> list[MyAllocationOut]:
+        actor = self._get_actor_summary(db, actor_user_id)
+        self._require_saturday(week_start)
+        result = []
+        for a in project_repo.list_allocations(db, week_start=week_start, user_id=actor.id):
+            project = project_repo.get_by_id(db, a.project_id)
+            result.append(
+                MyAllocationOut(
+                    project_id=project.id, project_code=project.code, project_name=project.name, hours=a.hours
+                )
+            )
+        return sorted(result, key=lambda a: a.project_code)
 
     def list_resources(
         self, db: Session, actor_user_id: str, project_id: str, ctx: RequestContext

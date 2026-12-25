@@ -1,12 +1,15 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Bell,
+  CalendarRange,
+  ChevronDown,
   ClipboardCheck,
   Clock,
   FolderKanban,
   KeyRound,
   LayoutDashboard,
   LogOut,
+  Settings,
   ShieldAlert,
   UserCog,
   Users,
@@ -22,8 +25,10 @@ export type NavTab =
   | "projects"
   | "timesheet"
   | "approvals"
+  | "planning"
   | "access_requests"
   | "audit_logs"
+  | "settings"
   | "account";
 
 interface LayoutProps {
@@ -32,6 +37,16 @@ interface LayoutProps {
   children: React.ReactNode;
 }
 
+interface NavItem {
+  id: NavTab;
+  label: string;
+  icon: React.ReactNode;
+  visible: boolean;
+}
+
+// The desktop bar has room for this many tabs; a person's other tabs go under "More".
+const BAR_TABS = 5;
+
 export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children }) => {
   const { user, logout } = useAuth();
   if (!user) return null;
@@ -39,7 +54,8 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
   const caps = user.capabilities;
   const canSeeDirectory = caps.can_view_full_directory || user.role === "manager";
 
-  const navItems: { id: NavTab; label: string; icon: React.ReactNode; visible: boolean }[] = [
+  // In order of importance: a person's first BAR_TABS visible tabs stay in the bar.
+  const allItems: NavItem[] = [
     {
       id: "overview",
       label: "Overview",
@@ -72,6 +88,7 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
       // Role-based like the timesheet tab: PMs, sector managers and Leadership approve.
       visible: user.role !== "employee",
     },
+    { id: "planning", label: "Planning", icon: <CalendarRange className="w-4 h-4" />, visible: caps.can_view_projects },
     {
       id: "access_requests",
       label: "Access requests",
@@ -84,6 +101,7 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
       icon: <ShieldAlert className="w-4 h-4" />,
       visible: caps.can_view_audit_logs,
     },
+    { id: "settings", label: "Settings", icon: <Settings className="w-4 h-4" />, visible: caps.can_edit_users }, // HR
     {
       id: "account",
       label: "Account & Security",
@@ -91,6 +109,7 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
       visible: true,
     },
   ];
+  const navItems = allItems.filter((item) => item.visible);
 
   const roleDisplay =
     user.role === "leadership"
@@ -116,43 +135,43 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
           </button>
 
           {/* Center: Clean Horizontal Navigation Links */}
-          <nav className="hidden md:flex items-center gap-1 h-full">
-            {navItems
-              .filter((item) => item.visible)
-              .map((item) => {
-                const isActive = activeTab === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => onSelectTab(item.id)}
-                    className={`relative h-full px-3.5 inline-flex items-center gap-2 text-sm font-medium transition-colors cursor-pointer ${
-                      isActive
-                        ? "text-[#171717]"
-                        : "text-neutral-500 hover:text-[#171717]"
-                    }`}
-                  >
-                    <span className={isActive ? "text-[#E91D27]" : "text-neutral-400"}>
-                      {item.icon}
-                    </span>
-                    {item.label}
-                    {isActive && (
-                      <span className="absolute bottom-0 left-3 right-3 h-[2px] rounded-full bg-[#E91D27]" />
-                    )}
-                  </button>
-                );
-              })}
+          <nav aria-label="Main" className="hidden lg:flex items-center xl:gap-1 h-full">
+            {navItems.slice(0, BAR_TABS).map((item) => {
+              const isActive = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-current={isActive ? "page" : undefined}
+                  onClick={() => onSelectTab(item.id)}
+                  className={`relative h-full px-2.5 xl:px-3 inline-flex items-center gap-2 text-sm whitespace-nowrap font-medium transition-colors cursor-pointer ${
+                    isActive
+                      ? "text-[#171717]"
+                      : "text-neutral-500 hover:text-[#171717]"
+                  }`}
+                >
+                  <span className={`hidden xl:inline ${isActive ? "text-[#E91D27]" : "text-neutral-400"}`}>
+                    {item.icon}
+                  </span>
+                  {item.label}
+                  {isActive && (
+                    <span className="absolute bottom-0 left-3 right-3 h-[2px] rounded-full bg-[#E91D27]" />
+                  )}
+                </button>
+              );
+            })}
+            <MoreMenu items={navItems.slice(BAR_TABS)} activeTab={activeTab} onSelectTab={onSelectTab} />
           </nav>
 
           {/* Right: User Identity + Pill Logout CTA */}
           <div className="flex items-center gap-3">
             <NotificationBell
               onOpenLink={(link) => {
-                const target = navItems.find((item) => item.visible && item.id === link);
+                const target = navItems.find((item) => item.id === link);
                 if (target) onSelectTab(target.id);
               }}
             />
-            <div className="hidden sm:block text-right leading-tight">
+            <div className="hidden sm:block lg:hidden xl:block text-right leading-tight">
               <div className="text-sm font-semibold text-[#171717]">{user.full_name}</div>
               <div className="text-[11px] text-neutral-500 font-medium">{roleDisplay}</div>
             </div>
@@ -168,32 +187,110 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
         </div>
 
         {/* Mobile Nav Strip */}
-        <div className="md:hidden bg-white border-b border-neutral-200 px-4 py-2 flex items-center gap-1 overflow-x-auto">
-          {navItems
-            .filter((item) => item.visible)
-            .map((item) => {
-              const isActive = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => onSelectTab(item.id)}
-                  className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
-                    isActive
-                      ? "bg-[#171717] text-white"
-                      : "bg-neutral-100 text-neutral-600"
-                  }`}
-                >
-                  {item.label}
-                </button>
-              );
-            })}
+        <div className="lg:hidden bg-white border-b border-neutral-200 px-4 py-2 flex items-center gap-1 overflow-x-auto">
+          {navItems.map((item) => {
+            const isActive = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => onSelectTab(item.id)}
+                className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
+                  isActive
+                    ? "bg-[#171717] text-white"
+                    : "bg-neutral-100 text-neutral-600"
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
         </div>
       </header>
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8">
         {children}
       </main>
+    </div>
+  );
+};
+
+const MoreMenu: React.FC<{
+  items: NavItem[];
+  activeTab: NavTab;
+  onSelectTab: (tab: NavTab) => void;
+}> = ({ items, activeTab, onSelectTab }) => {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const button = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const closeOutside = (e: Event) => {
+      if (!root.current?.contains(e.target as Node)) setOpen(false);
+    };
+    // On the document: Safari does not focus a clicked button, so the menu itself may get no key events.
+    const closeOnEscape = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      setOpen(false);
+      button.current?.focus();
+    };
+    document.addEventListener("keydown", closeOnEscape);
+    document.addEventListener("pointerdown", closeOutside);
+    document.addEventListener("focusin", closeOutside); // Tab past the last item
+    return () => {
+      document.removeEventListener("keydown", closeOnEscape);
+      document.removeEventListener("pointerdown", closeOutside);
+      document.removeEventListener("focusin", closeOutside);
+    };
+  }, [open]);
+
+  if (items.length === 0) return null;
+  const isActive = items.some((item) => item.id === activeTab);
+
+  return (
+    <div ref={root} className="relative h-full">
+      <button
+        ref={button}
+        type="button"
+        aria-expanded={open}
+        aria-controls="more-menu"
+        aria-label={isActive ? "More, contains the current page" : undefined}
+        onClick={() => setOpen(!open)}
+        className={`relative h-full px-2.5 xl:px-3 inline-flex items-center gap-1 text-sm font-medium transition-colors cursor-pointer ${
+          isActive ? "text-[#171717]" : "text-neutral-500 hover:text-[#171717]"
+        }`}
+      >
+        More
+        <ChevronDown className={`w-4 h-4 ${isActive ? "text-[#E91D27]" : "text-neutral-400"}`} />
+        {isActive && <span className="absolute bottom-0 left-3 right-3 h-[2px] rounded-full bg-[#E91D27]" />}
+      </button>
+      {open && (
+        <ul
+          id="more-menu"
+          className="absolute right-0 top-full mt-1 w-56 p-1.5 bg-white rounded-2xl border border-neutral-200 shadow-xl z-40"
+        >
+          {items.map((item) => (
+            <li key={item.id}>
+              <button
+                type="button"
+                aria-current={activeTab === item.id ? "page" : undefined}
+                onClick={() => {
+                  setOpen(false);
+                  button.current?.focus();
+                  onSelectTab(item.id);
+                }}
+                className={`w-full text-left px-3 py-2 rounded-xl inline-flex items-center gap-2 text-sm font-medium hover:bg-neutral-50 cursor-pointer ${
+                  activeTab === item.id ? "text-[#171717]" : "text-neutral-600"
+                }`}
+              >
+                <span className={activeTab === item.id ? "text-[#E91D27]" : "text-neutral-400"}>{item.icon}</span>
+                {item.label}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 };

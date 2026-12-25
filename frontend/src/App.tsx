@@ -4,9 +4,11 @@ import { ApprovalsPage } from "./features/approvals/ApprovalsPage";
 import { AuthProvider, useAuth } from "./features/auth/AuthContext";
 import { LoginPage } from "./features/auth/LoginPage";
 import { OverviewPage } from "./features/overview/OverviewPage";
+import { PlanningPage } from "./features/planning/PlanningPage";
 import { ProjectsPage } from "./features/projects/ProjectsPage";
 import { MyTimesheetPage } from "./features/timesheets/MyTimesheetPage";
 import { AuditLogPage } from "./features/security/AuditLogPage";
+import { SettingsPage } from "./features/settings/SettingsPage";
 import { AccountSecurityPage } from "./features/users/AccountSecurityPage";
 import { UserManagementPage } from "./features/users/UserManagementPage";
 import { Layout, type NavTab } from "./shared/components/Layout";
@@ -46,8 +48,10 @@ const AuthenticatedShell: React.FC = () => {
       {activeTab === "projects" && <ProjectsPage />}
       {activeTab === "timesheet" && <MyTimesheetPage />}
       {activeTab === "approvals" && <ApprovalsPage />}
+      {activeTab === "planning" && <PlanningPage />}
       {activeTab === "access_requests" && <AccessRequestsPage />}
       {activeTab === "audit_logs" && <AuditLogPage />}
+      {activeTab === "settings" && <SettingsPage />}
       {activeTab === "account" && <AccountSecurityPage />}
     </Layout>
   );

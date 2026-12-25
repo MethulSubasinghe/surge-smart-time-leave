@@ -4,7 +4,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from enum import Enum
 
-from sqlalchemy import Date, DateTime, ForeignKey, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Date, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base, JSONDocument
@@ -107,3 +107,31 @@ class GroupApproval(Base):
     decision: Mapped[str] = mapped_column(String(16), default=ApprovalDecision.PENDING.value, nullable=False)
     note: Mapped[str] = mapped_column(Text, default="", nullable=False)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class VarianceReason(Base):
+    """
+    One allocated project of a submitted sheet (US33). The allocation is copied at submission, so a later
+    change by the PM never alters what the approvers compare. reason "" = the difference needed none.
+    """
+
+    __tablename__ = "timesheets_variance_reasons"
+    __table_args__ = (UniqueConstraint("timesheet_id", "project_id", name="uq_variance_sheet_project"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    timesheet_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("timesheets_timesheets.id"), index=True, nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    allocated_hours: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
+
+
+class VarianceSetting(Base):
+    """One row (id 1), written when HR first changes the limits; until then the service's defaults apply."""
+
+    __tablename__ = "timesheets_variance_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    hours: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+    percent: Mapped[int] = mapped_column(Integer, nullable=False)

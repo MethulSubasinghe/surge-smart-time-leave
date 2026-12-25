@@ -19,6 +19,8 @@ from app.modules.timesheets.models import (
     Timesheet,
     TimesheetLine,
     TimesheetStatus,
+    VarianceReason,
+    VarianceSetting,
 )
 from app.modules.timesheets.repository import timesheet_repo
 from app.modules.timesheets.schemas import (
@@ -31,13 +33,16 @@ from app.modules.timesheets.schemas import (
     LineOut,
     LineUpdateRequest,
     ManualLineRequest,
+    ProjectHoursOut,
     ReturnRequest,
     SubmitRequest,
     TimesheetOut,
+    VarianceSettings,
 )
 from app.modules.timesheets.suggestions import DaySuggestion, EvidenceItem, build_suggestions
 
 QUARTER = Decimal("0.25")
+DEFAULT_VARIANCE_HOURS, DEFAULT_VARIANCE_PERCENT = Decimal(4), 20  # until HR changes them (US33)
 EDITABLE = {TimesheetStatus.DRAFT.value, TimesheetStatus.RETURNED.value}
 
 
@@ -118,6 +123,43 @@ def _grouped(db: Session, lines: list[TimesheetLine]) -> list[tuple[str | None, 
     groups.sort(key=lambda g: g[1])
     groups.append((None, "Internal", by_project.get(None, [])))
     return groups
+
+
+def _variance_setting(db: Session, *, for_update: bool = False) -> VarianceSetting:
+    return timesheet_repo.get_variance_setting(db, for_update=for_update) or VarianceSetting(
+        id=1, hours=DEFAULT_VARIANCE_HOURS, percent=DEFAULT_VARIANCE_PERCENT)
+
+
+def _needs_reason(allocated: Decimal, actual: Decimal, limits: VarianceSetting) -> bool:
+    """Strictly more than either limit; an allocation of 0 has no percentage, so only the hours limit applies."""
+    diff = abs(actual - allocated)
+    return diff > limits.hours or (allocated > 0 and diff * 100 > allocated * limits.percent)
+
+
+def _project_hours(db: Session, sheet: Timesheet, lines: list[TimesheetLine]) -> list[ProjectHoursOut]:
+    """Live allocations while the sheet is editable, the ones copied at submission afterwards."""
+    saved = {r.project_id: r for r in timesheet_repo.list_variance_reasons(db, timesheet_id=sheet.id)}
+    if sheet.status in EDITABLE:
+        allocated = {a.project_id: a.hours for a in projects_contract.list_allocations(
+            db, week_start=sheet.week_start, user_id=sheet.user_id)}
+    else:
+        allocated = {project_id: r.allocated_hours for project_id, r in saved.items()}
+    actual: dict[str, Decimal] = {}
+    for ln in lines:
+        if ln.project_id and _counts(ln):
+            actual[ln.project_id] = actual.get(ln.project_id, Decimal(0)) + ln.hours
+    result = []
+    for project_id in allocated.keys() | actual.keys():
+        project = projects_contract.get_project_summary(db, project_id)
+        result.append(ProjectHoursOut(
+            project_id=project_id,
+            project_code=project.code if project else "",
+            name=project.name if project else "Unknown project",
+            allocated_hours=allocated.get(project_id),
+            actual_hours=actual.get(project_id, 0),
+            variance_reason=(saved[project_id].reason or None) if project_id in saved else None,
+        ))
+    return sorted(result, key=lambda p: (p.name, p.project_id))
 
 
 def _source_label(ln: TimesheetLine) -> str:
@@ -350,6 +392,7 @@ class TimesheetService:
             return_reason=sheet.return_reason,
             days=days,
             groups=groups,
+            allocations=_project_hours(db, sheet, lines),
             evidence_notes=self._evidence_notes(db, actor, sheet, lines, synced=synced),
         )
 
@@ -449,12 +492,24 @@ class TimesheetService:
                 problems.setdefault(day, set()).add("over_cap")
             elif total < cap and not payload.acknowledge_under_cap:
                 problems.setdefault(day, set()).add("unassigned")
-        if problems:
+
+        limits = _variance_setting(db)
+        planned = [p for p in _project_hours(db, sheet, lines) if p.allocated_hours is not None]
+        over = [p for p in planned if _needs_reason(Decimal(p.allocated_hours), Decimal(p.actual_hours), limits)]
+        missing = [p for p in over if not payload.variance_reasons.get(p.project_id)]
+        if problems or missing:
+            messages = []
+            if problems:
+                messages.append("Fix the flagged days before submitting: answer every 'did you attend?' line, "
+                                "keep each day within its cap, and place Unassigned hours "
+                                "(or acknowledge a short day).")
+            if missing:
+                messages.append("Give a reason for each project whose hours differ from its allocation.")
             raise _unprocessable({
-                "message": "Fix the flagged days before submitting: answer every 'did you attend?' line, "
-                           "keep each day within its cap, and place Unassigned hours "
-                           "(or acknowledge a short day).",
+                "message": " ".join(messages),
                 "days": [{"day": d.isoformat(), "flags": sorted(f)} for d, f in sorted(problems.items())],
+                "projects": [{"project_id": p.project_id, "name": p.name, "allocated": p.allocated_hours,
+                              "actual": p.actual_hours} for p in missing],
             })
 
         final_approver_id = self._final_approver_id(db, actor)
@@ -464,6 +519,8 @@ class TimesheetService:
         steps = []
         project_ids = {ln.project_id for ln in lines
                        if ln.project_id and ln.status != LineStatus.REMOVED.value and ln.hours > 0}
+        reasons = {p.project_id: payload.variance_reasons[p.project_id] for p in over}
+        project_ids |= reasons.keys()  # with no hours logged, its PM still has to see why
         for project_id in sorted(project_ids):
             project = projects_contract.get_project_summary(db, project_id)
             if project and project.project_manager_id != actor.id:  # a PM's own group goes to the final step
@@ -472,6 +529,11 @@ class TimesheetService:
         final = GroupApproval(timesheet_id=sheet.id, project_id=None, approver_user_id=final_approver_id)
         for step in (*steps, final):
             timesheet_repo.add(db, step)
+        timesheet_repo.delete_variance_reasons(db, timesheet_id=sheet.id)
+        for p in planned:
+            timesheet_repo.add(db, VarianceReason(
+                timesheet_id=sheet.id, project_id=p.project_id, allocated_hours=Decimal(p.allocated_hours),
+                reason=reasons.get(p.project_id, "")))
 
         sheet.status, sheet.submitted_at, sheet.return_reason = TimesheetStatus.SUBMITTED.value, _utcnow(), ""
         self._audit(db, actor, ctx, "timesheet.submitted", sheet,
@@ -492,6 +554,49 @@ class TimesheetService:
             return employee.manager_id
         leaders = identity_contract.list_department_employees(db, "leadership")
         return next((u.id for u in leaders if u.id != employee.id), None)
+
+    # ---------- Variance limits (US33) ----------
+
+    def _require_hr(self, db: Session, actor_user_id: str, ctx: RequestContext) -> UserSummaryDTO:
+        actor = self._get_actor_summary(db, actor_user_id)
+        if not actor.is_hr:
+            self._deny(db, actor, ctx, "Only HR may view or change the variance limits.")
+        return actor
+
+    def get_variance_settings(self, db: Session, actor_user_id: str, ctx: RequestContext) -> VarianceSettings:
+        self._require_hr(db, actor_user_id, ctx)
+        setting = _variance_setting(db)
+        return VarianceSettings(hours=setting.hours, percent=setting.percent)
+
+    def update_variance_settings(
+        self, db: Session, actor_user_id: str, payload: VarianceSettings, ctx: RequestContext
+    ) -> VarianceSettings:
+        actor = self._require_hr(db, actor_user_id, ctx)
+        setting = _variance_setting(db, for_update=True)
+        old = VarianceSettings(hours=setting.hours, percent=setting.percent)
+        if payload != old:
+            setting.hours, setting.percent = Decimal(payload.hours), payload.percent
+            try:
+                timesheet_repo.add(db, setting)
+                db.flush()
+            except IntegrityError:  # two first saves at once: there was no row to lock yet
+                db.rollback()
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                    detail="Someone else just changed the limits. Reload and try again.")
+            identity_contract.record_audit_log(
+                db,
+                event_type="settings.variance_changed",
+                status="success",
+                detail=f"Variance limits changed from {old.hours:g}h or {old.percent}% "
+                       f"to {payload.hours:g}h or {payload.percent}%",
+                actor_user_id=actor.id,
+                actor_email=actor.email,
+                ip_address=ctx.ip_address,
+                user_agent=ctx.user_agent,
+                metadata_json={"old": old.model_dump(), "new": payload.model_dump()},
+            )
+            db.commit()
+        return payload
 
     # ---------- Approvals (US10) ----------
 
@@ -531,6 +636,8 @@ class TimesheetService:
             status=TimesheetStatus(sheet.status),
             submitted_at=sheet.submitted_at,
             groups=groups,
+            allocations=[p for p in _project_hours(db, sheet, lines)
+                         if step.project_id is None or p.project_id == step.project_id],
         )
 
     def _actionable_step(
