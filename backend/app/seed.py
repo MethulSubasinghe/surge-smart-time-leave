@@ -1,9 +1,11 @@
 import logging
 from datetime import date, datetime, timezone
+from decimal import Decimal
 
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
+from app.core.dates import business_today
 from app.core.security import hash_password
 from app.modules.identity.models import (
     AccountRequest,
@@ -19,6 +21,8 @@ from app.modules.identity.models import (
     UserRole,
 )
 from app.modules.identity.repository import identity_repo
+from app.modules.leave.models import LeaveAdjustment, LeaveHoliday, LeavePolicy, LeaveType
+from app.modules.leave.repository import leave_repo
 from app.modules.projects.models import (
     ExternalIdentity,
     Project,
@@ -83,6 +87,31 @@ SURGE_DEPARTMENTS = [
         "Executive leadership team (no department manager or standard employees).",
     ),
 ]
+
+
+# Proposed starting values for a 40h week, not legal advice: HR must confirm them.
+# (code, name, paid, hours a year, hours per request)
+_LEAVE_DEFAULTS = [
+    ("annual", "Annual leave", True, Decimal(112), None),  # 14 days
+    ("sick", "Sick leave", True, Decimal(56), None),  # 7 days
+    ("bereavement", "Bereavement leave", True, None, Decimal(24)),  # 3 days per event
+    ("unpaid", "Unpaid leave", False, None, None),
+]
+
+
+def seed_leave_defaults(db: Session, today: date) -> None:
+    """Runs at every startup, production included. Adds only what is missing, so HR's changes stay."""
+    for code, name, is_paid, yearly, per_request in _LEAVE_DEFAULTS:
+        leave_type = leave_repo.get_type_by_code(db, code)
+        if leave_type is None:
+            leave_type = LeaveType(
+                code=code, name=name, is_paid=is_paid, balance_limited=yearly is not None, request_limit_hours=per_request
+            )
+            db.add(leave_type)
+            db.flush()
+        if yearly is not None and not leave_repo.list_policies(db, type_id=leave_type.id):
+            db.add(LeavePolicy(type_id=leave_type.id, hours_per_year=yearly, effective_from=date(today.year, 1, 1)))
+    db.commit()
 
 
 def seed_surge_organization(db: Session) -> None:
@@ -440,6 +469,16 @@ _DEMO_RESOURCES = {
     "ROB-ROVER": [("jira_project", "ROV"), ("github_repo", "Surge-Global-PPPM/rover-firmware")],
 }
 
+# Only holidays on the same calendar date every year. Poya days, Tamil Thai Pongal, Sinhala and Tamil
+# New Year, Vesak, Eid and Deepavali move, so HR enters them from the official gazette.
+_DEMO_HOLIDAYS = [(2, 4, "Independence Day"), (5, 1, "May Day"), (12, 25, "Christmas Day")]
+
+# (email, type code, year, hours, reason)
+_DEMO_LEAVE_ADJUSTMENTS = [
+    ("daniel.okafor@surge.global", "annual", 2027, Decimal(-16), "Opening balance: 2 days agreed before the app."),
+    ("maya.fernando@surge.global", "annual", 2027, Decimal(6), "One day carried over from 2026."),
+]
+
 
 def seed_demo_world(db: Session) -> None:
     """
@@ -512,5 +551,21 @@ def seed_demo_world(db: Session) -> None:
                     project_repo.find_identity_by_handle(db, provider=provider, handle=handle) is None:
                 db.add(ExternalIdentity(user_id=person.id, provider=provider, handle=normalize_handle(provider, handle)))
         db.flush()  # the next person's handle check must see this one
+
+    seed_leave_defaults(db, business_today())
+    for year in (2026, 2027):
+        for month, day, name in _DEMO_HOLIDAYS:
+            if leave_repo.get_holiday_on(db, date(year, month, day)) is None:
+                db.add(LeaveHoliday(day=date(year, month, day), name=name))
+    for email, code, year, hours, reason in _DEMO_LEAVE_ADJUSTMENTS:
+        if not leave_repo.list_adjustments(db, user_id=user(email).id, year=year):
+            db.add(LeaveAdjustment(
+                user_id=user(email).id,
+                type_id=leave_repo.get_type_by_code(db, code).id,
+                year=year,
+                hours=hours,
+                reason=reason,
+                created_by_user_id=user("hr.manager@surge.global").id,
+            ))
 
     db.commit()
