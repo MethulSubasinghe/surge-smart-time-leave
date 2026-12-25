@@ -1,4 +1,5 @@
 from collections import defaultdict
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -22,6 +23,7 @@ from app.modules.leave.calculation import (
 )
 from app.modules.leave.models import (
     LeaveAdjustment,
+    LeaveCancellation,
     LeaveHoliday,
     LeavePaidException,
     LeavePart,
@@ -31,6 +33,7 @@ from app.modules.leave.models import (
     LeaveRequestStatus,
     LeaveType,
 )
+from app.modules.leave.phrases import read_phrase
 from app.modules.leave.repository import leave_repo
 from app.modules.leave.schemas import (
     AdjustmentCreateRequest,
@@ -39,9 +42,13 @@ from app.modules.leave.schemas import (
     BalanceChangeOut,
     BalanceOut,
     BalancesOut,
+    CancellationDecisionRequest,
+    CancellationOut,
+    CancelRequest,
     HolidayCreateRequest,
     HolidayOut,
     HrLeaveRequestOut,
+    InterpretOut,
     LeaveApprovalOut,
     LeaveCreateRequest,
     LeaveDayOut,
@@ -65,9 +72,22 @@ from app.modules.projects.contracts import projects_contract
 
 APPROVED = (LeaveRequestStatus.APPROVED.value, LeaveRequestStatus.CANCELLATION_REQUESTED.value)
 PENDING = (LeaveRequestStatus.PENDING.value, LeaveRequestStatus.AWAITING_SIGNOFF.value)
+FOR_APPROVER = (LeaveRequestStatus.PENDING.value, LeaveRequestStatus.CANCELLATION_REQUESTED.value)
+WeekGuard = Callable[[Session, str, Collection[date]], bool]  # see LeaveContract.register_week_guard
 # Proposed limits, to be confirmed by HR.
 MAX_SICK_DAYS_BACK = 14  # other types cannot start in the past
 MAX_REQUEST_DAYS = 60  # calendar days
+
+
+@dataclass(frozen=True)
+class LeavePeriod:
+    """When one request is, for other modules: never its type or a reason."""
+
+    request_id: str
+    user_id: str
+    start: date
+    end: date
+    days: frozenset[date]  # the days that count hours
 
 
 @dataclass(frozen=True)
@@ -109,6 +129,12 @@ def _saved_day(row: LeaveRequestDay) -> LeaveDay:
     return LeaveDay(row.day, row.paid_hours + row.unpaid_hours, row.start_time, row.end_time)
 
 
+def _saved_days_out(rows: list[LeaveRequestDay], exception: LeavePaidException | None) -> list[LeaveDayOut]:
+    """As decided: with an approved exception every hour is paid."""
+    all_paid = exception is not None and exception.approved is True
+    return [_day_out(d, d.hours if all_paid else row.paid_hours) for d, row in ((_saved_day(r), r) for r in rows)]
+
+
 def _same_form(request: LeaveRequest, rows: list[LeaveRequestDay], payload: LeaveCreateRequest) -> bool:
     """The saved request has this type, dates, part and times (only times inside the working day are saved)."""
     first = rows[0]
@@ -124,6 +150,10 @@ def _same_form(request: LeaveRequest, rows: list[LeaveRequestDay], payload: Leav
 def _require_status(request: LeaveRequest, *allowed: str) -> None:
     if request.status not in allowed:
         raise _conflict(f"This leave request is already {request.status.replace('_', ' ')}.")
+
+
+def _may_use(person: UserSummaryDTO, leave_type: LeaveType) -> bool:
+    return person.paid_leave_eligible or not leave_type.is_paid
 
 
 def _type_out(t: LeaveType) -> LeaveTypeOut:
@@ -143,7 +173,9 @@ def _holiday_out(h: LeaveHoliday) -> HolidayOut:
 
 
 class LeaveService:
-    """Leave types, policies, holidays, adjustments and balances (US03, US04); requests (US05, US06, US11)."""
+    """Leave types, policies, holidays, adjustments and balances (US03, US04); requests (US05, US06, US11, US12, US14)."""
+
+    week_guard: WeekGuard | None = None  # set by timesheets through the contract (D5)
 
     def _get_actor_summary(self, db: Session, user_id: str) -> UserSummaryDTO:
         summary = identity_contract.get_user_summary(db, user_id)
@@ -475,7 +507,7 @@ class LeaveService:
         """Every rule that refuses a request (US05), and the person's other leave in those weeks."""
         if not leave_type.is_active:
             raise _unprocessable("This leave type can no longer be requested.")
-        if leave_type.is_paid and not person.paid_leave_eligible:
+        if not _may_use(person, leave_type):
             raise _unprocessable("You can only request unpaid leave.")
         start, end = payload.start_date, payload.end_date
         if leave_type.code == "sick":
@@ -605,13 +637,19 @@ class LeaveService:
         approver = identity_contract.get_user_summary(db, approver_id) if approver_id else None
         return approver if approver and approver.is_active and approver.id != person.id else None
 
+    def _waiting_row(self, db: Session, request: LeaveRequest) -> LeaveRequest | LeaveCancellation:
+        """Its approver_id says who has the open decision. A cancellation never changes who approved the leave."""
+        if request.status == LeaveRequestStatus.CANCELLATION_REQUESTED.value:
+            return leave_repo.latest_cancellation(db, request_id=request.id)
+        return request
+
     def _current_approver(self, db: Session, request: LeaveRequest) -> UserSummaryDTO | None:
         """
-        Who may decide a pending request now, whatever is saved on it; None when nobody can. For a person
-        without a manager, any active Leadership member who already has the request keeps it.
+        Who may decide a pending request or a cancellation now, whatever is saved on it; None when nobody can.
+        For a person without a manager, any active Leadership member who already has the request keeps it.
         """
         person = identity_contract.get_user_summary(db, request.user_id)
-        saved = identity_contract.get_user_summary(db, request.approver_id)
+        saved = identity_contract.get_user_summary(db, self._waiting_row(db, request).approver_id)
         if not person.manager_id and saved.is_active and saved.is_leadership and saved.id != person.id:
             return saved
         return self._approver(db, person)
@@ -619,6 +657,15 @@ class LeaveService:
     def _approver_name(self, db: Session, request: LeaveRequest) -> str:
         current = self._current_approver(db, request) if request.status == LeaveRequestStatus.PENDING.value else None
         return current.full_name if current else self._name(db, request.approver_id)
+
+    def _cancellation_out(self, db: Session, request: LeaveRequest) -> CancellationOut | None:
+        c = leave_repo.latest_cancellation(db, request_id=request.id)
+        if c is None:
+            return None
+        current = self._current_approver(db, request) if c.approved is None else None
+        return CancellationOut(
+            reason=c.reason, approved=c.approved, decision_reason=c.decision_reason, requested_at=c.created_at,
+            approver_name=current.full_name if current else self._name(db, c.decided_by_user_id or c.approver_id))
 
     def _require_approver(self, db: Session, person: UserSummaryDTO) -> UserSummaryDTO:
         approver = self._approver(db, person)
@@ -629,8 +676,7 @@ class LeaveService:
     def _request_out(self, db: Session, request: LeaveRequest) -> LeaveRequestOut:
         rows = leave_repo.list_days(db, request_id=request.id)
         exception = leave_repo.get_exception(db, request_id=request.id)
-        all_paid = exception is not None and exception.approved is True
-        days = [_day_out(d, d.hours if all_paid else row.paid_hours) for d, row in ((_saved_day(r), r) for r in rows)]
+        days = _saved_days_out(rows, exception)
         leave_type = leave_repo.get_type(db, request.type_id)
         return LeaveRequestOut(
             id=request.id, type_id=leave_type.id, type_name=leave_type.name, status=request.status,
@@ -643,6 +689,7 @@ class LeaveService:
             paid_exception=PaidExceptionOut(
                 hours=exception.hours, approved=exception.approved, signoff_reason=exception.signoff_reason,
             ) if exception else None,
+            cancellation=self._cancellation_out(db, request),
             can_withdraw=request.status in PENDING, submitted_at=request.created_at,
         )
 
@@ -740,6 +787,182 @@ class LeaveService:
         db.commit()
         return self._request_out(db, request)
 
+    def interpret(self, db: Session, actor_user_id: str, text: str, *, today: date) -> InterpretOut:
+        """Form values from one sentence (US14). The text must never reach the audit log, a log line or a table."""
+        person = self._get_actor_summary(db, actor_user_id)
+        read = read_phrase(text, today)
+        leave_type = leave_repo.get_type_by_code(db, read.type) if read.type else None
+        question = read.question
+        if leave_type and not (leave_type.is_active and _may_use(person, leave_type)):
+            leave_type, question = None, question or "You cannot use that type of leave. Which type would you like?"
+        return InterpretOut(
+            type_id=leave_type.id if leave_type else None, start_date=read.start, end_date=read.end, part=read.part,
+            start_time=read.start_time, end_time=read.end_time, question=question,
+        )
+
+    # ---------- Cancelling approved leave (US12) ----------
+
+    def _require_open_future(
+        self, db: Session, request: LeaveRequest, rows: list[LeaveRequestDay], *, today: date
+    ) -> None:
+        """
+        Only while holding the person's account lock until commit. A timesheet submission takes that lock before
+        it reads the leave, so it has either committed, and the guard sees its week, or it will read the leave as
+        decided here.
+        """
+        if self.week_guard is None:
+            raise RuntimeError("No week guard is registered, so it is unknown which weeks are locked.")
+        days = [r.day for r in rows if r.start_time]
+        if min(days) <= today:
+            raise _conflict("This leave has started or is over. HR must correct it.")
+        if self.week_guard(db, request.user_id, days):
+            raise _conflict("A timesheet that covers this leave is already submitted. HR must correct it.")
+
+    def request_cancellation(
+        self, db: Session, actor_user_id: str, request_id: str, payload: CancelRequest, ctx: RequestContext,
+        *, today: date,
+    ) -> LeaveRequestOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        request = self._locked_request(db, request_id)
+        if request.user_id != actor.id:
+            self._deny(db, actor, ctx, "You can only cancel your own leave.", target_user_id=request.user_id)
+        if request.status in PENDING:
+            raise _conflict("This leave is not approved yet. Withdraw the request instead.")
+        _require_status(request, LeaveRequestStatus.APPROVED.value)
+        rows = leave_repo.list_days(db, request_id=request.id)
+        self._require_open_future(db, request, rows, today=today)
+        approver = self._current_approver(db, request) or self._require_approver(db, actor)
+        request.status = LeaveRequestStatus.CANCELLATION_REQUESTED.value
+        cancellation = LeaveCancellation(request_id=request.id, approver_id=approver.id, reason=payload.reason)
+        db.add(cancellation)
+        self._audit_request(
+            db, actor, ctx, "leave.cancellation_requested", "Cancellation of approved leave requested", request, rows)
+        db.commit()
+        # The round's own id, so asking again after a refusal notifies again.
+        self._publish(db, "leave.cancellation_requested", request, actor, rows,
+                      recipient_ids=[approver.id], ref_id=cancellation.id)
+        return self._request_out(db, request)
+
+    def _close_cancellation(
+        self, db: Session, actor: UserSummaryDTO, request: LeaveRequest, *, approved: bool, reason: str
+    ) -> LeaveCancellation:
+        cancellation = leave_repo.latest_cancellation(db, request_id=request.id)
+        cancellation.approved, cancellation.decision_reason = approved, reason
+        cancellation.decided_by_user_id, cancellation.decided_at = actor.id, datetime.now(timezone.utc)
+        return cancellation
+
+    def decide_cancellation(
+        self, db: Session, actor_user_id: str, request_id: str, payload: CancellationDecisionRequest,
+        ctx: RequestContext, *, today: date,
+    ) -> LeaveDecisionOut:
+        actor = self._get_actor_summary(db, actor_user_id)
+        request = self._request_to_decide(
+            db, actor, request_id, ctx, LeaveRequestStatus.CANCELLATION_REQUESTED.value)
+        rows = leave_repo.list_days(db, request_id=request.id)
+        if payload.approve:
+            self._require_open_future(db, request, rows, today=today)  # time has passed since it was asked
+        # Cancelled is what gives the hours back (D2); refused leave was valid all along.
+        request.status = (LeaveRequestStatus.CANCELLED if payload.approve else LeaveRequestStatus.APPROVED).value
+        cancellation = self._close_cancellation(
+            db, actor, request, approved=payload.approve, reason=payload.reason or "")
+        event, what = (
+            ("leave.cancelled", "Approved leave cancelled") if payload.approve
+            else ("leave.cancellation_refused", "Cancellation of approved leave refused"))
+        self._audit_request(db, actor, ctx, event, what, request, rows)
+        person = identity_contract.get_user_summary(db, request.user_id)
+        weeks_by_manager = self._freed_weeks_by_manager(db, person, rows) if payload.approve else {}
+        db.commit()
+        self._publish(db, event, request, person, rows, ref_id=cancellation.id)
+        if weeks_by_manager:
+            self._publish(db, "leave.hours_freed", request, person, rows, weeks_by_manager=weeks_by_manager)
+        return LeaveDecisionOut(id=request.id, status=request.status)
+
+    def _freed_weeks_by_manager(
+        self, db: Session, person: UserSummaryDTO, rows: list[LeaveRequestDay]
+    ) -> dict[str, list[dict]]:
+        """For each project manager who planned hours in a week of this leave: the hours that are free again."""
+        holidays, freed = _holiday_dates(db, rows[0].day, rows[-1].day), defaultdict(Decimal)
+        for r in rows:
+            if r.start_time and r.day not in holidays:
+                freed[week_start(r.day)] += r.paid_hours + r.unpaid_hours
+        result: dict[str, list[dict]] = defaultdict(list)
+        for start, hours in freed.items():
+            for manager_id in projects_contract.list_planning_manager_ids(db, week_start=start, user_id=person.id):
+                result[manager_id].append({"week_start": start.isoformat(), "hours": float(hours)})
+        return dict(result)
+
+    def _cancellation_figures(self, db: Session, request: LeaveRequest, rows: list[LeaveRequestDay]) -> LeaveFigures:
+        """The approved hours as they are, and the balances before and after they are given back."""
+        days = _saved_days_out(rows, leave_repo.get_exception(db, request_id=request.id))
+        person, balances = identity_contract.get_user_summary(db, request.user_id), []
+        for year, group in groupby(rows, key=lambda r: r.day.year):
+            given_back = sum(r.paid_hours for r in group)
+            for b in self.calculate_balances(db, person, year):
+                if b.type_id == request.type_id and given_back:
+                    balances.append(BalanceChangeOut(
+                        year=year, before_hours=b.available_hours, after_hours=b.available_hours + given_back))
+        return LeaveFigures(
+            start_date=rows[0].day, end_date=rows[-1].day, part=rows[0].part, days=days,
+            total_hours=sum(d.hours for d in days), paid_hours=sum(d.paid_hours for d in days),
+            unpaid_hours=sum(d.unpaid_hours for d in days), balances=balances, weeks=[], warnings=[],
+        )
+
+    # ---------- HR corrections, called by timesheets inside its transaction (US12) ----------
+
+    def list_periods(self, db: Session, **filters) -> list[LeavePeriod]:
+        rows: dict[str, list] = defaultdict(list)
+        for row in leave_repo.list_periods(db, **filters):
+            rows[row[0]].append(row)
+        return [
+            LeavePeriod(request_id, days[0][1], days[0][2], days[-1][2], frozenset(d for _, _, d, start in days if start))
+            for request_id, days in rows.items()
+        ]
+
+    def lock_approved(self, db: Session, request_id: str) -> LeavePeriod:
+        request = self._locked_request(db, request_id)
+        if request.status not in APPROVED:
+            raise _conflict(f"Only approved leave can be corrected. This request is {request.status.replace('_', ' ')}.")
+        return self.list_periods(db, request_id=request_id)[0]
+
+    def correct(
+        self, db: Session, actor: UserSummaryDTO, request_id: str, ctx: RequestContext, *,
+        remove_days: set[date] | None, reason: str,
+    ) -> LeavePeriod:
+        request, rows = leave_repo.get_request(db, request_id), leave_repo.list_days(db, request_id=request_id)
+        if remove_days is None:
+            what = "Leave cancelled by HR"
+            if request.status == LeaveRequestStatus.CANCELLATION_REQUESTED.value:
+                self._close_cancellation(db, actor, request, approved=True, reason=reason)
+            request.status = LeaveRequestStatus.CANCELLED.value
+        else:
+            if remove_days - {r.day for r in rows}:
+                raise _unprocessable("Choose only days of this leave.")
+            with_hours = {r.day for r in rows if r.start_time}
+            if empty := sorted(remove_days - with_hours):
+                raise _conflict(f"There is no leave to remove on {', '.join(d.isoformat() for d in empty)}.")
+            if remove_days == with_hours:
+                raise _unprocessable("These are all the days of this leave. Cancel the whole leave instead.")
+            what = f"Leave days removed by HR ({', '.join(d.isoformat() for d in sorted(remove_days))})"
+            # Paid hours of the removed days first pay the unpaid days that stay, inside the year whose balance gave
+            # them. Never more than this request had, so it keeps to its limit and takes nothing from other requests.
+            by_year = leave_repo.get_type(db, request.type_id).balance_limited
+            for _, group in groupby(rows, key=lambda r: r.day.year if by_year else None):
+                group = list(group)
+                freed = sum((r.paid_hours for r in group if r.day in remove_days), Decimal(0))
+                for row in group:
+                    if row.day in remove_days:  # like a weekend: the row stays, so the period stays readable
+                        row.start_time = row.end_time = None
+                        row.paid_hours = row.unpaid_hours = Decimal(0)
+                for row, extra in zip(group, pay_earliest([r.unpaid_hours for r in group], freed)):
+                    row.paid_hours, row.unpaid_hours = row.paid_hours + extra, row.unpaid_hours - extra
+            if exception := leave_repo.get_exception(db, request_id=request_id):
+                exception.hours = sum(r.unpaid_hours for r in rows)
+        request.decision_reason = reason
+        self._audit_request(db, actor, ctx, "leave.corrected", what, request, rows)
+        db.flush()  # the caller reads the leave again before it commits
+        left = frozenset(r.day for r in rows if r.start_time) if remove_days is not None else frozenset()
+        return LeavePeriod(request.id, request.user_id, rows[0].day, rows[-1].day, left)
+
     # ---------- Requests: decisions (US06) ----------
 
     def _signers(self, db: Session, request: LeaveRequest) -> list[UserSummaryDTO]:
@@ -792,9 +1015,8 @@ class LeaveService:
         for w in figures.weeks:
             if not w.short_hours:
                 continue
-            allocations = projects_contract.list_allocations(db, week_start=w.week_start, user_id=person.id)
-            projects = [projects_contract.get_project_summary(db, a.project_id) for a in allocations if a.hours > 0]
-            for manager_id in {p.project_manager_id for p in projects} - {person.id}:
+            for manager_id in projects_contract.list_planning_manager_ids(
+                    db, week_start=w.week_start, user_id=person.id):
                 weeks_by_manager[manager_id].append(
                     {"week_start": w.week_start.isoformat(), "available": w.available_hours, "short": w.short_hours})
         db.commit()
@@ -805,19 +1027,23 @@ class LeaveService:
         return LeaveDecisionOut(id=request.id, status=request.status)
 
     def _request_to_decide(
-        self, db: Session, actor: UserSummaryDTO, request_id: str, ctx: RequestContext
+        self, db: Session, actor: UserSummaryDTO, request_id: str, ctx: RequestContext,
+        waiting_as: str = LeaveRequestStatus.PENDING.value,
     ) -> LeaveRequest:
         request = self._locked_request(db, request_id)
-        approver_id = request.approver_id
-        if request.status == LeaveRequestStatus.PENDING.value:
+        row = self._waiting_row(db, request)
+        if waiting_as == LeaveRequestStatus.CANCELLATION_REQUESTED.value:  # also when it is already decided
+            row = leave_repo.latest_cancellation(db, request_id=request.id) or request
+        approver_id = row.approver_id
+        if request.status in FOR_APPROVER:
             approver = self._current_approver(db, request)
             approver_id = approver.id if approver else None
         if actor.id != approver_id or actor.id == request.user_id:
             self._deny(
                 db, actor, ctx, "Only the assigned approver may decide this leave request.",
                 target_user_id=request.user_id)
-        _require_status(request, LeaveRequestStatus.PENDING.value)
-        request.approver_id = actor.id  # it may not have moved to them yet
+        _require_status(request, waiting_as)
+        row.approver_id = actor.id  # it may not have moved to them yet
         return request
 
     def approve(
@@ -889,8 +1115,9 @@ class LeaveService:
         actor = self._get_actor_summary(db, actor_user_id)
         self.move_waiting_requests(db)  # again here, because an event can be lost (D8)
         waiting = [
-            (r, "approval")
-            for r in leave_repo.list_requests(db, approver_id=actor.id, status=LeaveRequestStatus.PENDING.value)
+            (r, stage)
+            for s, stage in zip(FOR_APPROVER, ("approval", "cancellation"))
+            for r in leave_repo.list_requests(db, status=s)
             if (approver := self._current_approver(db, r)) and approver.id == actor.id
         ]
         if actor.is_hr_manager or actor.is_leadership:
@@ -901,17 +1128,21 @@ class LeaveService:
             ]
         result = []
         for request, stage in sorted(waiting, key=lambda w: w[0].created_at):
-            figures = self._current_figures(
-                db, request, leave_repo.list_days(db, request_id=request.id), today=today)
-            leave_type = leave_repo.get_type(db, request.type_id)
-            approval = stage == "approval"
-            if not approval:
+            rows, leave_type = leave_repo.list_days(db, request_id=request.id), leave_repo.get_type(db, request.type_id)
+            approval, cancellation = stage == "approval", None
+            if stage == "cancellation":
+                figures = self._cancellation_figures(db, request, rows)
+                cancellation = leave_repo.latest_cancellation(db, request_id=request.id)
+            else:
+                figures = self._current_figures(db, request, rows, today=today)
+            if stage == "signoff":
                 figures = figures.model_copy(update={"weeks": [], "warnings": []})
             result.append(LeaveApprovalOut(
                 **figures.model_dump(), id=request.id, stage=stage, user_id=request.user_id,
                 user_name=self._name(db, request.user_id), type_name=leave_type.name, submitted_at=request.created_at,
-                reason=request.reason if approval else None,
-                paid_reason=None if approval else leave_repo.get_exception(db, request_id=request.id).reason,
+                reason=None if stage == "signoff" else request.reason,
+                paid_reason=leave_repo.get_exception(db, request_id=request.id).reason if stage == "signoff" else None,
+                cancellation_reason=cancellation.reason if cancellation else None,
                 can_keep_paid=approval and leave_type.is_paid and figures.unpaid_hours > 0
                 and bool(self._signers(db, request)),
             ))
@@ -931,18 +1162,18 @@ class LeaveService:
                     "id", "status", "start_date", "end_date", "total_hours", "paid_hours", "unpaid_hours",
                     "approver_name", "submitted_at"}),
                 user_id=request.user_id, user_name=self._name(db, request.user_id),
-                approver_active=request.status != LeaveRequestStatus.PENDING.value
+                approver_active=request.status not in FOR_APPROVER
                 or self._current_approver(db, request) is not None,
             ))
         return result
 
     def move_waiting_requests(self, db: Session) -> None:
         """
-        Pending requests go to the person's current approver. A request nobody can sign off any more goes back
-        to the approver, who can still approve it with unpaid hours. With no approver left a request stays as
-        it is, visible to HR, until someone can take it. Running this twice does no harm.
+        Pending requests and cancellations go to the person's current approver. A request nobody can sign off
+        any more goes back to the approver, who can still approve it with unpaid hours. With no approver left a
+        request stays as it is, visible to HR, until someone can take it. Running this twice does no harm.
         """
-        waiting = [r for s in PENDING for r in leave_repo.list_requests(db, status=s)]
+        waiting = [r for s in {*PENDING, *FOR_APPROVER} for r in leave_repo.list_requests(db, status=s)]
         for request_id in [r.id for r in waiting if self._must_move(db, r)]:
             request = self._locked_request(db, request_id)  # one at a time, in the order the decisions lock
             if not self._must_move(db, request):  # decided meanwhile
@@ -950,6 +1181,9 @@ class LeaveService:
                 continue
             rows = leave_repo.list_days(db, request_id=request.id)
             event, ref_id = "leave.requested", request.id
+            if request.status == LeaveRequestStatus.CANCELLATION_REQUESTED.value:
+                event = "leave.cancellation_requested"
+                ref_id = leave_repo.latest_cancellation(db, request_id=request.id).id
             if request.status == LeaveRequestStatus.AWAITING_SIGNOFF.value:
                 exception = leave_repo.get_exception(db, request_id=request.id)
                 event, ref_id = "leave.signoff_cancelled", exception.id
@@ -960,7 +1194,7 @@ class LeaveService:
                     "Nobody can sign off this leave any more, back to the approver", request, rows)
             approver = self._current_approver(db, request)
             if approver is not None:
-                request.approver_id = approver.id
+                self._waiting_row(db, request).approver_id = approver.id
             db.commit()
             if approver is not None:
                 self._publish(
@@ -970,10 +1204,10 @@ class LeaveService:
     def _must_move(self, db: Session, request: LeaveRequest) -> bool:
         if request.status == LeaveRequestStatus.AWAITING_SIGNOFF.value:
             return not self._signers(db, request)
-        if request.status != LeaveRequestStatus.PENDING.value:
+        if request.status not in FOR_APPROVER:
             return False
         approver = self._current_approver(db, request)
-        return approver is not None and approver.id != request.approver_id
+        return approver is not None and approver.id != self._waiting_row(db, request).approver_id
 
 
 leave_service = LeaveService()

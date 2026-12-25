@@ -12,13 +12,17 @@ from decimal import Decimal
 from sqlalchemy.orm import Session
 
 from app.core.working_time import WORK_END, WORK_START, day_limit
-from app.modules.identity.contracts import identity_contract
-from app.modules.leave.calculation import LeaveDay, calculate_leave
+from app.modules.identity.contracts import UserSummaryDTO, identity_contract
+from app.modules.identity.service import RequestContext
+from app.modules.leave.calculation import LeaveDay, calculate_leave, week_start
 from app.modules.leave.models import LeavePart
 from app.modules.leave.repository import leave_repo
-from app.modules.leave.service import APPROVED, LeaveBalance, leave_service
+from app.modules.leave.service import APPROVED, LeaveBalance, LeavePeriod, WeekGuard, leave_service
 
-__all__ = ["LeaveBalance", "LeaveContract", "LeaveDay", "LeavePart", "TimeOff", "calculate_leave", "leave_contract"]
+__all__ = [
+    "LeaveBalance", "LeaveContract", "LeaveDay", "LeavePart", "LeavePeriod", "TimeOff", "calculate_leave",
+    "leave_contract", "week_start",
+]
 
 
 @dataclass(frozen=True)
@@ -70,6 +74,35 @@ class LeaveContract:
             if hours:
                 result.append(TimeOff(row.day, "leave", hours, row.start_time, row.end_time, row.request_id))
         return sorted(result, key=lambda o: (o.day, o.start))
+
+    def register_week_guard(self, guard: WeekGuard) -> None:
+        """
+        guard(db, user_id, days) says whether one of these days is in a submitted or approved week (D5). leave
+        calls it holding the person's account lock, so it must only read: locking a sheet here can deadlock.
+        """
+        leave_service.week_guard = guard
+
+    def list_approved(self, db: Session) -> list[LeavePeriod]:
+        """All approved leave, also while a cancellation waits for the approver."""
+        return leave_service.list_periods(db, statuses=APPROVED)
+
+    def get_period(self, db: Session, request_id: str) -> LeavePeriod | None:
+        """Whatever its status. Only a first look: decide on what lock_approved returns."""
+        return next(iter(leave_service.list_periods(db, request_id=request_id)), None)
+
+    def lock_approved(self, db: Session, request_id: str) -> LeavePeriod:
+        """Locks the account, then the request, as lock_time_off says; 409 unless the leave is approved."""
+        return leave_service.lock_approved(db, request_id)
+
+    def correct(
+        self, db: Session, actor: UserSummaryDTO, request_id: str, ctx: RequestContext, *,
+        remove_days: set[date] | None, reason: str,
+    ) -> LeavePeriod:
+        """
+        An HR correction: cancels the leave (remove_days None) or takes days out of it, and audits it. After
+        lock_approved only, and the caller checks the actor and commits. Returns the days that are left.
+        """
+        return leave_service.correct(db, actor, request_id, ctx, remove_days=remove_days, reason=reason)
 
 
 leave_contract = LeaveContract()

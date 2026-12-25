@@ -1,5 +1,8 @@
+from collections import defaultdict
+from collections.abc import Collection
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from uuid import uuid4
 
 from fastapi import HTTPException, status
 from sqlalchemy.exc import IntegrityError
@@ -10,7 +13,7 @@ from app.core.events import DomainEvent, event_bus
 from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
 from app.modules.integrations.contracts import EvidenceDTO, integrations_contract
-from app.modules.leave.contracts import TimeOff, leave_contract
+from app.modules.leave.contracts import LeavePeriod, TimeOff, leave_contract, week_start as week_of
 from app.modules.projects.contracts import projects_contract
 from app.modules.timesheets.models import (
     ApprovalDecision,
@@ -32,6 +35,10 @@ from app.modules.timesheets.schemas import (
     ApprovalOut,
     DayOut,
     GroupOut,
+    LeaveCorrectionNeededOut,
+    LeaveCorrectionOut,
+    LeaveCorrectionRequest,
+    LeaveWeekHoursOut,
     LineOut,
     LineUpdateRequest,
     ManualLineRequest,
@@ -172,6 +179,37 @@ def _saved_time_off(db: Session, sheet: Timesheet) -> list[TimeOff]:
 def _time_off(db: Session, employee: UserSummaryDTO, sheet: Timesheet) -> list[TimeOff]:
     """Leave and holidays of the week: live while the sheet is editable, as saved at submission afterwards (US07)."""
     return _live_time_off(db, employee, sheet.week_start) if sheet.status in EDITABLE else _saved_time_off(db, sheet)
+
+
+def _missing_leave(db: Session, employee: UserSummaryDTO, sheet: Timesheet, request_id: str) -> Decimal:
+    """
+    Hours of this approved leave on days where the submitted sheet has neither it nor a holiday. Compared by
+    day: the hours of a day also change with the person's weekly hours, and that needs no correction.
+    """
+    # A saved holiday that HR deleted later still counts as covered: that is a holiday change, not missing leave.
+    saved = {o.day for o in _saved_time_off(db, sheet) if o.leave_request_id in (request_id, None)}
+    return sum((o.hours for o in _live_time_off(db, employee, sheet.week_start)
+                if o.leave_request_id == request_id and o.day not in saved), Decimal(0))
+
+
+def _removed_leave(db: Session, sheet: Timesheet, leave: LeavePeriod) -> Decimal:
+    """Hours the submitted sheet still shows on days that are no longer part of this leave."""
+    return sum((o.hours for o in _saved_time_off(db, sheet)
+                if o.leave_request_id == leave.request_id and o.day not in leave.days), Decimal(0))
+
+
+def _in_locked_week(db: Session, user_id: str, days: Collection[date]) -> bool:
+    """The week guard of leave (D5). It only reads: see register_week_guard."""
+    locked = timesheet_repo.list_locked(db, user_id=user_id, start=week_of(min(days)), end=max(days))
+    return not {s.week_start for s in locked}.isdisjoint(week_of(d) for d in days)
+
+
+def _send_back(sheet: Timesheet, steps: list[GroupApproval], reason: str) -> None:
+    """The sheet is the employee's again and its chain is history: resubmission starts a fresh one."""
+    for step in steps:
+        if step.decision in (ApprovalDecision.PENDING.value, ApprovalDecision.APPROVED.value):
+            step.decision = ApprovalDecision.SUPERSEDED.value
+    sheet.status, sheet.return_reason = TimesheetStatus.RETURNED.value, reason
 
 
 def _time_off_out(time_off: list[TimeOff]) -> list[TimeOffOut]:
@@ -603,10 +641,13 @@ class TimesheetService:
 
     # ---------- Variance limits (US33) ----------
 
-    def _require_hr(self, db: Session, actor_user_id: str, ctx: RequestContext) -> UserSummaryDTO:
+    def _require_hr(
+        self, db: Session, actor_user_id: str, ctx: RequestContext,
+        detail: str = "Only HR may view or change the variance limits.",
+    ) -> UserSummaryDTO:
         actor = self._get_actor_summary(db, actor_user_id)
         if not actor.is_hr:
-            self._deny(db, actor, ctx, "Only HR may view or change the variance limits.")
+            self._deny(db, actor, ctx, detail)
         return actor
 
     def get_variance_settings(self, db: Session, actor_user_id: str, ctx: RequestContext) -> VarianceSettings:
@@ -746,12 +787,8 @@ class TimesheetService:
         if not reason:
             raise _unprocessable("A reason is required to return a timesheet.")
 
-        now = _utcnow()
-        for other in steps:  # resubmission starts a fresh chain
-            if other.decision in (ApprovalDecision.PENDING.value, ApprovalDecision.APPROVED.value):
-                other.decision = ApprovalDecision.SUPERSEDED.value
-        step.decision, step.note, step.decided_at = ApprovalDecision.RETURNED.value, reason, now
-        sheet.status, sheet.return_reason = TimesheetStatus.RETURNED.value, reason
+        _send_back(sheet, steps, reason)
+        step.decision, step.note, step.decided_at = ApprovalDecision.RETURNED.value, reason, _utcnow()
         self._audit(db, actor, ctx, "timesheet.returned", sheet,
                     f"Returned the timesheet for the week of {sheet.week_start.isoformat()}"
                     f"{'' if step.project_id is None else ' from the ' + _group_label(db, step.project_id) + ' step'}: {reason}", {
@@ -783,10 +820,7 @@ class TimesheetService:
         if not reason:
             raise _unprocessable("A reason is required to reopen a timesheet.")
 
-        for other in steps:  # the approved chain no longer counts; the rows stay as history
-            if other.decision == ApprovalDecision.APPROVED.value:
-                other.decision = ApprovalDecision.SUPERSEDED.value
-        sheet.status, sheet.return_reason = TimesheetStatus.RETURNED.value, reason
+        _send_back(sheet, steps, reason)
         self._audit(db, actor, ctx, "timesheet.reopened", sheet,
                     f"Reopened the approved timesheet for the week of {sheet.week_start.isoformat()}: {reason}",
                     {"timesheet_id": sheet.id, "approval_id": final.id, "reason": reason})
@@ -796,6 +830,112 @@ class TimesheetService:
         # not the sheet: an approver never gets evidence ids
         return ApprovalDecisionOut(id=final.id, decision="reopened", timesheet_id=sheet.id,
                                    timesheet_status=TimesheetStatus(sheet.status))
+
+    # ---------- HR corrections of leave (US12) ----------
+
+    def list_leave_corrections(
+        self, db: Session, actor_user_id: str, ctx: RequestContext
+    ) -> list[LeaveCorrectionNeededOut]:
+        """Calculated from the records every time, so it also shows what a lost notification did not (D8)."""
+        actor = self._require_hr(db, actor_user_id, ctx, "Only HR may view leave corrections.")
+        # shortcut: reads all approved leave and locked sheets; limit it to recent weeks once that gets slow.
+        sheets = {(s.user_id, s.week_start): s for s in timesheet_repo.list_all_locked(db)}
+        saved = set(timesheet_repo.list_leave_entry_days(db))
+        result = []
+        for leave in leave_contract.list_approved(db):
+            if leave.user_id == actor.id:
+                continue  # another HR team member has to correct it
+            suspect = {
+                sheet.week_start: sheet for d in leave.days
+                if (sheet := sheets.get((leave.user_id, week_of(d))))
+                and saved.isdisjoint({(sheet.id, d, leave.request_id), (sheet.id, d, None)})
+            }
+            if not suspect:
+                continue
+            employee = identity_contract.get_user_summary(db, leave.user_id)
+            weeks = [LeaveWeekHoursOut(week_start=start, hours=hours) for start, sheet in sorted(suspect.items())
+                     if (hours := _missing_leave(db, employee, sheet, leave.request_id))]
+            if weeks:
+                result.append(LeaveCorrectionNeededOut(
+                    leave_request_id=leave.request_id, user_id=employee.id, user_name=employee.full_name, weeks=weeks))
+        return sorted(result, key=lambda r: (r.weeks[0].week_start, r.user_name))
+
+    def correct_leave(
+        self, db: Session, actor_user_id: str, payload: LeaveCorrectionRequest, ctx: RequestContext, *, today: date
+    ) -> LeaveCorrectionOut:
+        """One transaction: the leave changes and every sheet that no longer matches it goes back, or nothing does."""
+        actor = self._require_hr(db, actor_user_id, ctx, "Only HR may correct leave.")
+        leave = leave_contract.get_period(db, payload.leave_request_id)
+        if leave is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Leave request not found.")
+        if leave.user_id == actor.id:
+            self._deny(db, actor, ctx, "Another HR team member must correct your leave.",
+                       metadata={"leave_request_id": leave.request_id})
+
+        # Sheets first, then the account and the request: the order submission uses. Open sheets too, or one could
+        # be submitted with the old leave after we looked.
+        held = timesheet_repo.lock_weeks(db, user_id=leave.user_id, start=week_of(leave.start), end=leave.end)
+        leave = leave_contract.lock_approved(db, leave.request_id)
+        locked = timesheet_repo.list_locked(db, user_id=leave.user_id, start=week_of(leave.start), end=leave.end)
+        if {s.id for s in locked} - {s.id for s in held}:  # opened and submitted while we waited for the account
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail="A timesheet was submitted at the same moment. Please try again.")
+
+        if payload.action != "return_sheets":
+            if min(leave.days) > today and not _in_locked_week(db, leave.user_id, leave.days):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="This leave has not started and is in no submitted week. Once the employee has asked to "
+                           "cancel it on the Leave page, the approver has to decide. If the employee has no active "
+                           "manager, one must be assigned first.")
+
+        employee = identity_contract.get_user_summary(db, leave.user_id)
+        returned, by_manager = [], defaultdict(list)
+        if payload.action != "return_sheets":
+            open_weeks = sorted({week_of(d) for d in leave.days} - {s.week_start for s in locked})
+            leave_hours = lambda week: sum(
+                (o.hours for o in _live_time_off(db, employee, week) if o.leave_request_id == leave.request_id), Decimal(0))
+            before = {week: leave_hours(week) for week in open_weeks}
+            leave = leave_contract.correct(
+                db, actor, leave.request_id, ctx, reason=payload.reason,
+                remove_days=set(payload.days) if payload.action == "remove_days" else None)
+            for week in open_weeks:
+                if not (change := before[week] - leave_hours(week)):
+                    continue
+                for manager_id in projects_contract.list_planning_manager_ids(
+                        db, week_start=week, user_id=employee.id):
+                    by_manager[manager_id].append(
+                        {"week_start": week.isoformat(), "work_hours_change": float(change), "returned": False})
+        for sheet in locked:
+            missing = _missing_leave(db, employee, sheet, leave.request_id)
+            removed = _removed_leave(db, sheet, leave)
+            if not (missing or removed):
+                continue
+            steps = timesheet_repo.list_approvals(db, timesheet_id=sheet.id)
+            managers = {s.approver_user_id for s in steps if s.project_id is not None and s.decision in (
+                ApprovalDecision.PENDING.value, ApprovalDecision.APPROVED.value)}
+            _send_back(sheet, steps, payload.reason)
+            # HR's reason may be personal, so it stays on the sheet and the leave and out of the audit log.
+            self._audit(db, actor, ctx, "timesheet.returned", sheet,
+                        f"HR returned the timesheet for the week of {sheet.week_start.isoformat()} to correct leave",
+                        {"timesheet_id": sheet.id, "leave_request_id": leave.request_id})
+            returned.append(sheet.week_start)
+            for manager_id in managers:
+                by_manager[manager_id].append(
+                    {"week_start": sheet.week_start.isoformat(), "work_hours_change": float(removed - missing),
+                     "returned": True})
+        if payload.action == "return_sheets" and not returned:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail="No submitted timesheet lacks this leave, so there is nothing to return.")
+        db.commit()
+        event_bus.publish(DomainEvent("timesheets.leave_corrected", db=db, payload={
+            "correction_id": str(uuid4()),  # one request can be corrected more than once
+            "action": payload.action, "user_id": employee.id, "user_name": employee.full_name,
+            "start_date": leave.start.isoformat(), "end_date": leave.end.isoformat(),
+            "removed_days": sorted({d.isoformat() for d in payload.days}),
+            "returned_weeks": [w.isoformat() for w in returned], "weeks_by_manager": dict(by_manager)}))
+        return LeaveCorrectionOut(
+            leave_request_id=leave.request_id, action=payload.action, returned_weeks=returned)
 
 
 timesheet_service = TimesheetService()
@@ -844,17 +984,15 @@ def _on_leave_approved(e: DomainEvent) -> None:
     start, end = date.fromisoformat(e.payload["start_date"]), date.fromisoformat(e.payload["end_date"])
     employee, weeks = identity_contract.get_user_summary(e.db, user_id), []
     for sheet in timesheet_repo.list_locked(e.db, user_id=user_id, start=start - timedelta(days=6), end=end):
-        if any(o.leave_request_id == request_id for o in _saved_time_off(e.db, sheet)):
-            continue  # submitted just after the approval, with this leave in it
-        hours = sum(o.hours for o in _live_time_off(e.db, employee, sheet.week_start)
-                    if o.leave_request_id == request_id)
-        if hours:
+        # 0 when it was submitted just after the approval, with this leave in it
+        if hours := _missing_leave(e.db, employee, sheet, request_id):
             weeks.append({"week_start": sheet.week_start.isoformat(), "hours": float(hours)})
     if weeks:
         event_bus.publish(DomainEvent("timesheets.leave_correction_needed", db=e.db, payload={
             "request_id": request_id, "user_id": user_id, "user_name": e.payload["user_name"], "weeks": weeks}))
 
 
+leave_contract.register_week_guard(_in_locked_week)
 # Module import runs once per process, so this never doubles up (never subscribe in create_app()).
 event_bus.subscribe("projects.pm_reassigned", _on_pm_reassigned)
 event_bus.subscribe("identity.user_deactivated", _on_user_deactivated)

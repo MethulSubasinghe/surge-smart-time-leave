@@ -173,3 +173,21 @@ class LeavePaidException(Base):
     )
     signed_off_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class LeaveCancellation(Base):
+    """One round of asking to cancel approved leave (US12). A refused round stays as history; a new one gets its own row."""
+
+    __tablename__ = "leave_cancellations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    request_id: Mapped[str] = mapped_column(String(36), ForeignKey("leave_requests.id"), index=True, nullable=False)
+    # Who decides it: may be someone else than the approver of the leave, which stays on the request.
+    approver_id: Mapped[str] = mapped_column(String(36), ForeignKey("identity_users.id"), nullable=False)
+    # Private, like the reason of the request.
+    reason: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    approved: Mapped[bool | None] = mapped_column(Boolean, nullable=True)  # None until decided
+    decision_reason: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    decided_by_user_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("identity_users.id"), nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)

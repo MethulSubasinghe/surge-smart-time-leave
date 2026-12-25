@@ -166,18 +166,20 @@ def _leave_dates(e: DomainEvent) -> str:
 # Leave messages never carry a reason or the type of leave (US11).
 def _on_leave_awaiting(e: DomainEvent) -> None:
     """
-    leave.requested / signoff_requested / signoff_cancelled: tell the people who can act now. ref_id is the
-    paid exception for the last two, so a second sign-off round of the same request notifies again.
+    leave.requested / signoff_requested / signoff_cancelled / cancellation_requested: tell the people who can act
+    now. ref_id is the paid exception or the cancellation for the last three, so a second round notifies again.
     """
     who = f"{e.payload['user_name']}'s leave request {_leave_dates(e)}"
     message = {
         "leave.requested": f"{who} is waiting for your decision.",
         "leave.signoff_requested": f"{who} needs your sign-off to keep {e.payload.get('hours', 0):g}h paid.",
+        "leave.cancellation_requested": f"{e.payload['user_name']} asks to cancel approved leave {_leave_dates(e)}.",
         "leave.signoff_cancelled": f"Nobody can sign off {who} any more. Please decide it again.",
     }[e.name]
     notification_service.notify(
         e.db, event=e.name, recipient_user_ids=e.payload["recipient_ids"],
-        ref_type="leave_request" if e.name == "leave.requested" else "leave_paid_exception",
+        ref_type={"leave.requested": "leave_request", "leave.cancellation_requested": "leave_cancellation"}.get(
+            e.name, "leave_paid_exception"),
         ref_id=e.payload["ref_id"], message=message, link="approvals",
     )
 
@@ -190,6 +192,63 @@ def _on_leave_decided(e: DomainEvent) -> None:
         ref_type="leave_request", ref_id=e.payload["request_id"],
         message=f"Your leave request {_leave_dates(e)} was {decision}. Open Leave for the details.", link="leave",
     )
+
+
+def _on_leave_cancellation_decided(e: DomainEvent) -> None:
+    """leave.cancelled / cancellation_refused: tell the employee, once per round."""
+    result = ("was cancelled" if e.name == "leave.cancelled"
+              else "was not cancelled and is still approved. Open Leave for the details")
+    notification_service.notify(
+        e.db, event=e.name, recipient_user_ids=[e.payload["user_id"]],
+        ref_type="leave_cancellation", ref_id=e.payload["ref_id"],
+        message=f"Your leave {_leave_dates(e)} {result}.", link="leave",
+    )
+
+
+def _on_leave_hours_freed(e: DomainEvent) -> None:
+    """leave.hours_freed: an agreed cancellation, one message per project manager who planned hours."""
+    for manager_id, weeks in e.payload["weeks_by_manager"].items():
+        hours = "; ".join(f"week of {w['week_start']}, {w['hours']:g}h more for work" for w in weeks)
+        notification_service.notify(
+            e.db, event=e.name, recipient_user_ids=[manager_id],
+            ref_type="leave_request", ref_id=e.payload["request_id"],
+            message=f"{e.payload['user_name']}'s hours changed: {hours}.", link="planning",
+        )
+
+
+def _on_leave_corrected(e: DomainEvent) -> None:
+    """
+    timesheets.leave_corrected: the employee, and with hours only the project managers of returned sheets and
+    those who planned hours in an open week. One message per person.
+    """
+    p = e.payload
+    message = {
+        "cancel": f"HR cancelled your leave {_leave_dates(e)}.",
+        "remove_days": f"HR removed {', '.join(p['removed_days'])} from your leave {_leave_dates(e)}.",
+        "return_sheets": f"Your leave {_leave_dates(e)} is missing from a timesheet you submitted.",
+    }[p["action"]]
+    if p["returned_weeks"]:  # first, because a long list of removed days can be cut off
+        message = f"Check and submit again your timesheet for the week of {', '.join(p['returned_weeks'])}. {message}"
+    notification_service.notify(
+        e.db, event=e.name, recipient_user_ids=[p["user_id"]], ref_type="leave_correction",
+        ref_id=p["correction_id"], message=message, link="timesheet" if p["returned_weeks"] else "leave",
+    )
+    for manager_id, weeks in p["weeks_by_manager"].items():
+        def hours(returned: bool) -> str:
+            return "; ".join(
+                f"week of {w['week_start']}, {abs(w['work_hours_change']):g}h "
+                f"{'more' if w['work_hours_change'] > 0 else 'less'} for work" for w in weeks if w["returned"] is returned)
+
+        parts = []
+        if hours(True):
+            parts.append(f"HR returned {p['user_name']}'s timesheet for a correction: {hours(True)}. "
+                         "It needs your approval again once it is resubmitted.")
+        if hours(False):
+            parts.append(f"{p['user_name']}'s hours changed: {hours(False)}.")
+        notification_service.notify(
+            e.db, event=e.name, recipient_user_ids=[manager_id], ref_type="leave_correction",
+            ref_id=p["correction_id"], message=" ".join(parts), link="approvals" if hours(True) else "planning",
+        )
 
 
 def _on_leave_shortfall(e: DomainEvent) -> None:
@@ -230,12 +289,17 @@ _SUBSCRIBERS = {
     "timesheets.returned": _on_timesheet_decided,
     "timesheets.reopened": _on_timesheet_decided,
     "timesheets.leave_correction_needed": _on_leave_correction_needed,
+    "timesheets.leave_corrected": _on_leave_corrected,
     "leave.requested": _on_leave_awaiting,
     "leave.signoff_requested": _on_leave_awaiting,
     "leave.signoff_cancelled": _on_leave_awaiting,
+    "leave.cancellation_requested": _on_leave_awaiting,
+    "leave.cancelled": _on_leave_cancellation_decided,
+    "leave.cancellation_refused": _on_leave_cancellation_decided,
     "leave.approved": _on_leave_decided,
     "leave.rejected": _on_leave_decided,
     "leave.allocation_shortfall": _on_leave_shortfall,
+    "leave.hours_freed": _on_leave_hours_freed,
 }
 # Module import runs once per process, so these never double up (never subscribe in create_app()).
 for _name, _handler in _SUBSCRIBERS.items():

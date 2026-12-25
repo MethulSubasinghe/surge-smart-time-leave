@@ -107,6 +107,12 @@ class ProjectsContract:
             for a in rows
         ]
 
+    def list_planning_manager_ids(self, db: Session, *, week_start: date, user_id: str) -> set[str]:
+        """Managers of the projects with hours planned for this person in the week, but never the person."""
+        allocations = self.list_allocations(db, week_start=week_start, user_id=user_id)
+        projects = [self.get_project_summary(db, a.project_id) for a in allocations if a.hours > 0]
+        return {p.project_manager_id for p in projects} - {user_id}
+
     def find_projects_for_resource(
         self, db: Session, *, kind: str, ref: str
     ) -> list[ProjectSummaryDTO]:

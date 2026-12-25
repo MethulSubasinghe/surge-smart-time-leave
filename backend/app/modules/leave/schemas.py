@@ -166,6 +166,37 @@ class SignOffRequest(BaseModel):
     unpaid_hours: QuarterHours  # as in ApproveRequest
 
 
+class CancelRequest(BaseModel):
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ""
+
+
+class CancellationDecisionRequest(BaseModel):
+    approve: bool
+    reason: Reason | None = None
+
+    @model_validator(mode="after")
+    def _reason_to_refuse(self):
+        if not self.approve and self.reason is None:
+            raise ValueError("Give a reason to refuse the cancellation.")
+        return self
+
+
+class InterpretRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=300)
+
+
+class InterpretOut(BaseModel):
+    """Values for the request form, or one question. Nothing is saved; the person still previews and sends the form."""
+
+    type_id: str | None
+    start_date: date | None
+    end_date: date | None
+    part: LeavePart | None
+    start_time: time | None
+    end_time: time | None
+    question: str | None
+
+
 class LeaveDayOut(BaseModel):
     day: date
     start_time: time | None  # None on a day that counts no hours
@@ -211,10 +242,13 @@ class LeavePreviewOut(LeaveFigures):
 
 
 class LeaveApprovalOut(LeaveFigures):
-    """What the approver or the sign-off person needs; the private reason is for the approver only."""
+    """
+    What the approver or the sign-off person needs; the private reasons are for the approver only. At stage
+    "cancellation" the hours are the approved ones and balances show what agreeing gives back.
+    """
 
     id: str
-    stage: Literal["approval", "signoff"]
+    stage: Literal["approval", "signoff", "cancellation"]
     user_id: str
     user_name: str
     type_name: str
@@ -222,6 +256,15 @@ class LeaveApprovalOut(LeaveFigures):
     reason: str | None  # None at sign-off
     paid_reason: str | None  # the approver's justification, at sign-off
     can_keep_paid: bool
+    cancellation_reason: str | None = None  # the employee's, "" when none was given; only at stage "cancellation"
+
+
+class CancellationOut(BaseModel):
+    reason: str
+    approved: bool | None  # None = waiting for the approver
+    decision_reason: str
+    approver_name: str  # who has to decide it, or who did
+    requested_at: UtcDatetime
 
 
 class PaidExceptionOut(BaseModel):
@@ -245,9 +288,10 @@ class LeaveRequestOut(BaseModel):
     paid_hours: float
     unpaid_hours: float
     reason: str
-    approver_name: str
+    approver_name: str  # of the leave itself; a cancellation has its own
     decision_reason: str
     paid_exception: PaidExceptionOut | None
+    cancellation: CancellationOut | None  # the latest one; approved=False means refused, so the leave is still valid
     can_withdraw: bool
     submitted_at: UtcDatetime
 
@@ -270,5 +314,5 @@ class HrLeaveRequestOut(BaseModel):
     paid_hours: float
     unpaid_hours: float
     approver_name: str
-    approver_active: bool  # False = pending and nobody can decide it now
+    approver_active: bool  # False = waiting for a decision that nobody can take now
     submitted_at: UtcDatetime

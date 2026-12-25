@@ -1,5 +1,5 @@
 from collections.abc import Collection
-from datetime import date
+from datetime import date, time
 from decimal import Decimal
 
 from sqlalchemy import and_, func, or_, select
@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.modules.leave.models import (
     LeaveAccount,
     LeaveAdjustment,
+    LeaveCancellation,
     LeaveHoliday,
     LeavePaidException,
     LeavePolicy,
@@ -142,6 +143,32 @@ class LeaveRepository:
 
     def get_exception(self, db: Session, *, request_id: str) -> LeavePaidException | None:
         return db.scalar(select(LeavePaidException).where(LeavePaidException.request_id == request_id))
+
+    def latest_cancellation(self, db: Session, *, request_id: str) -> LeaveCancellation | None:
+        return db.scalar(
+            select(LeaveCancellation)
+            .where(LeaveCancellation.request_id == request_id)
+            .order_by(LeaveCancellation.created_at.desc())
+            .limit(1)
+        )
+
+    def list_periods(
+        self, db: Session, *, statuses: Collection[str] | None = None, request_id: str | None = None
+    ) -> list[tuple[str, str, date, time | None]]:
+        """
+        (request, person, day, start time) of whole requests, in day order. Columns, not entities: a caller
+        may read this before taking the lock without keeping old values in its session.
+        """
+        stmt = (
+            select(LeaveRequest.id, LeaveRequest.user_id, LeaveRequestDay.day, LeaveRequestDay.start_time)
+            .join(LeaveRequestDay, LeaveRequestDay.request_id == LeaveRequest.id)
+            .order_by(LeaveRequestDay.day)
+        )
+        if statuses is not None:
+            stmt = stmt.where(LeaveRequest.status.in_(statuses))
+        if request_id is not None:
+            stmt = stmt.where(LeaveRequest.id == request_id)
+        return [tuple(row) for row in db.execute(stmt)]
 
     def list_leave_days(
         self, db: Session, *, user_id: str, start: date, end: date, statuses: Collection[str],

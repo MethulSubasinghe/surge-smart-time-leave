@@ -12,9 +12,13 @@ from app.modules.leave.schemas import (
     AdjustmentOut,
     ApproveRequest,
     BalancesOut,
+    CancellationDecisionRequest,
+    CancelRequest,
     HolidayCreateRequest,
     HolidayOut,
     HrLeaveRequestOut,
+    InterpretOut,
+    InterpretRequest,
     LeaveApprovalOut,
     LeaveCreateRequest,
     LeaveDecisionOut,
@@ -172,6 +176,16 @@ def preview_leave(
     return leave_service.preview(db, actor.id, payload, today=business_today())
 
 
+@router.post("/api/leave/interpret", response_model=InterpretOut)
+def interpret_leave(
+    payload: InterpretRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Reads one sentence into form values, or asks one question. The text is neither saved nor logged."""
+    return leave_service.interpret(db, actor.id, payload.text, today=business_today())
+
+
 @router.post("/api/leave/requests", response_model=LeaveRequestOut, status_code=status.HTTP_201_CREATED)
 def create_leave_request(
     payload: LeaveCreateRequest,
@@ -247,3 +261,27 @@ def sign_off_leave_request(
     ctx: RequestContext = Depends(get_request_context),
 ):
     return leave_service.sign_off(db, actor.id, request_id, payload, ctx, today=business_today())
+
+
+@router.post("/api/leave/requests/{request_id}/cancel", response_model=LeaveRequestOut)
+def cancel_leave_request(
+    request_id: str,
+    payload: CancelRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    """Asks the approver to cancel approved leave; it stays valid until they agree. 409 when HR has to correct it."""
+    return leave_service.request_cancellation(db, actor.id, request_id, payload, ctx, today=business_today())
+
+
+@router.post("/api/leave/requests/{request_id}/cancellation", response_model=LeaveDecisionOut)
+def decide_leave_cancellation(
+    request_id: str,
+    payload: CancellationDecisionRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    """The current approver agrees, or refuses with a reason and the leave stays approved."""
+    return leave_service.decide_cancellation(db, actor.id, request_id, payload, ctx, today=business_today())

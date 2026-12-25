@@ -2,7 +2,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 from app.modules.timesheets.models import LineSource, LineStatus, TimesheetStatus
 
@@ -30,6 +30,41 @@ class SubmitRequest(BaseModel):
 
 class ReturnRequest(BaseModel):
     reason: str = Field(..., min_length=1, max_length=400)
+
+
+class LeaveCorrectionRequest(BaseModel):
+    """HR changes approved leave that has started or is in a submitted week, or only returns the sheets that lack it."""
+
+    leave_request_id: str = Field(..., min_length=1, max_length=36)
+    action: Literal["cancel", "remove_days", "return_sheets"]
+    days: list[date] = Field(default=[], max_length=60)  # only for remove_days
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=500)]
+
+    @model_validator(mode="after")
+    def _days_only_to_remove(self):
+        if bool(self.days) != (self.action == "remove_days"):
+            raise ValueError("Give the days to remove with remove_days, and with no other action.")
+        return self
+
+
+class LeaveCorrectionOut(BaseModel):
+    leave_request_id: str
+    action: str
+    returned_weeks: list[date]  # the weeks whose timesheet went back to the employee
+
+
+class LeaveWeekHoursOut(BaseModel):
+    week_start: date
+    hours: float
+
+
+class LeaveCorrectionNeededOut(BaseModel):
+    """Approved leave that a submitted or approved timesheet does not show. Never the type or a reason."""
+
+    leave_request_id: str
+    user_id: str
+    user_name: str
+    weeks: list[LeaveWeekHoursOut]
 
 
 # Hours go out as float: every value is a whole quarter, exact in binary.

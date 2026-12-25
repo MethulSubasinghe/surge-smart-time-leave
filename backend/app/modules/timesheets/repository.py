@@ -42,6 +42,21 @@ class TimesheetRepository:
             .order_by(Timesheet.week_start)
         ).all())
 
+    def lock_weeks(self, db: Session, *, user_id: str, start: date, end: date) -> list[Timesheet]:
+        """Every existing sheet of the weeks that start in this period, whatever its status, in week order."""
+        stmt = (
+            select(Timesheet)
+            .where(Timesheet.user_id == user_id, Timesheet.week_start.between(start, end))
+            .order_by(Timesheet.week_start)
+            .with_for_update()
+        )
+        return list(db.scalars(stmt.execution_options(populate_existing=True)).all())
+
+    def list_all_locked(self, db: Session) -> list[Timesheet]:
+        """Submitted or approved sheets of everyone."""
+        return list(db.scalars(select(Timesheet).where(
+            Timesheet.status.not_in((TimesheetStatus.DRAFT.value, TimesheetStatus.RETURNED.value)))).all())
+
     def list_lines(self, db: Session, *, timesheet_id: str) -> list[TimesheetLine]:
         stmt = (
             select(TimesheetLine)
@@ -94,6 +109,11 @@ class TimesheetRepository:
             .where(LeaveEntry.timesheet_id == timesheet_id)
             .order_by(LeaveEntry.day, LeaveEntry.start_time)
         ).all())
+
+    def list_leave_entry_days(self, db: Session) -> list[tuple[str, date, str | None]]:
+        """(timesheet, day, leave request) of every saved entry; the request is None for a holiday."""
+        return [tuple(row) for row in db.execute(
+            select(LeaveEntry.timesheet_id, LeaveEntry.day, LeaveEntry.leave_request_id))]
 
     def delete_leave_entries(self, db: Session, *, timesheet_id: str) -> None:
         db.execute(delete(LeaveEntry).where(LeaveEntry.timesheet_id == timesheet_id))

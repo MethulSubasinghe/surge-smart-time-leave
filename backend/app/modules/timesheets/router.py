@@ -5,12 +5,16 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.dates import business_today
 from app.modules.identity.models import User
 from app.modules.identity.router import get_current_user, get_request_context
 from app.modules.identity.service import RequestContext
 from app.modules.timesheets.schemas import (
     ApprovalDecisionOut,
     ApprovalOut,
+    LeaveCorrectionNeededOut,
+    LeaveCorrectionOut,
+    LeaveCorrectionRequest,
     LineUpdateRequest,
     ManualLineRequest,
     ReturnRequest,
@@ -104,6 +108,27 @@ def reopen_timesheet(
     ctx: RequestContext = Depends(get_request_context),
 ):
     return timesheet_service.reopen(db, actor.id, timesheet_id, payload, ctx)
+
+
+@router.get("/api/timesheets/leave-corrections", response_model=list[LeaveCorrectionNeededOut])
+def list_leave_corrections(
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    """HR only: other people's approved leave that a submitted or approved timesheet does not show."""
+    return timesheet_service.list_leave_corrections(db, actor.id, ctx)
+
+
+@router.post("/api/timesheets/leave-corrections", response_model=LeaveCorrectionOut)
+def correct_leave(
+    payload: LeaveCorrectionRequest,
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    """HR only, never their own leave. Every timesheet that no longer matches goes back to the employee."""
+    return timesheet_service.correct_leave(db, actor.id, payload, ctx, today=business_today())
 
 
 @router.get("/api/settings/variance", response_model=VarianceSettings)
