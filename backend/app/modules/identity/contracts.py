@@ -10,6 +10,7 @@ from datetime import date
 
 from sqlalchemy.orm import Session
 
+from app.core.dates import business_date
 from app.modules.identity.models import DepartmentCode, DepartmentKind, EmploymentType, UserRole
 from app.modules.identity.repository import identity_repo
 
@@ -60,6 +61,20 @@ class UserSummaryDTO:
 
 
 @dataclass(frozen=True)
+class EmployeeDTO:
+    """A person for reports, also after they left, with the first and last day they work here."""
+
+    id: str
+    email: str
+    full_name: str
+    department_code: str
+    department_name: str
+    weekly_capacity_hours: float
+    first_day: date
+    last_day: date | None  # None = open
+
+
+@dataclass(frozen=True)
 class PrivacyFlagsDTO:
     timesheet_suggestions_enabled: bool
     calendar_enabled: bool
@@ -105,6 +120,24 @@ class IdentityContract:
             return employee.manager_id
         leaders = self.list_department_employees(db, "leadership")
         return next((u.id for u in leaders if u.id != employee.id), None)
+
+    def list_employees(self, db: Session, *, department_code: str | None = None) -> list[EmployeeDTO]:
+        """Everyone, deactivated people included, in two queries."""
+        deactivated = identity_repo.last_deactivations(db)
+        result = []
+        for user in identity_repo.list_users(db, department_code=department_code):
+            last_day = user.contract_end_date
+            # shortcut: someone deactivated and reactivated counts as here in between; store periods if that matters.
+            if not user.is_active:
+                # Only an approved deactivation request switches an account off, in the same commit, so its date is
+                # always there; updated_at is only for a row changed by hand in the database.
+                left = business_date(deactivated.get(user.id) or user.updated_at)
+                last_day = min(last_day or left, left)
+            result.append(EmployeeDTO(
+                id=user.id, email=user.email, full_name=user.full_name, department_code=user.department.code,
+                department_name=user.department.name, weekly_capacity_hours=user.weekly_capacity_hours,
+                first_day=user.contract_start_date or business_date(user.created_at), last_day=last_day))
+        return result
 
     def list_department_employees(self, db: Session, department_code: str) -> list[UserSummaryDTO]:
         users = identity_repo.list_users(db, department_code=department_code, is_active=True)

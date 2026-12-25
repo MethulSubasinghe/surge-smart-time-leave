@@ -5,6 +5,7 @@ Other modules (timesheets, reports) MUST import only from this module. leave its
 imports timesheets.
 """
 
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import date, time
 from decimal import Decimal
@@ -17,11 +18,11 @@ from app.modules.identity.service import RequestContext
 from app.modules.leave.calculation import LeaveDay, calculate_leave, week_start
 from app.modules.leave.models import LeavePart
 from app.modules.leave.repository import leave_repo
-from app.modules.leave.service import APPROVED, LeaveBalance, LeavePeriod, WeekGuard, leave_service
+from app.modules.leave.service import APPROVED, PENDING, LeaveBalance, LeavePeriod, WeekGuard, leave_service
 
 __all__ = [
-    "LeaveBalance", "LeaveContract", "LeaveDay", "LeavePart", "LeavePeriod", "TimeOff", "calculate_leave",
-    "leave_contract", "week_start",
+    "ApprovedLeaveDTO", "LeaveBalance", "LeaveContract", "LeaveDay", "LeavePart", "LeavePeriod", "TimeOff",
+    "calculate_leave", "leave_contract", "week_start",
 ]
 
 
@@ -30,11 +31,23 @@ class TimeOff:
     """Working hours of one day that are not for work. Never says which type of leave, or why."""
 
     day: date
-    kind: str  # leave | holiday
+    kind: str  # leave | holiday, or pending when asked for
     hours: Decimal
     start: time  # blocked period in business time
     end: time
     leave_request_id: str | None = None  # None for a holiday
+
+
+@dataclass(frozen=True)
+class ApprovedLeaveDTO:
+    """One approved leave day as charged when it was decided. The three hours add up to the leave of the day."""
+
+    user_id: str
+    day: date
+    category: str
+    paid_hours: Decimal  # from the balance
+    unpaid_hours: Decimal
+    paid_exception_hours: Decimal  # above the balance, kept paid after sign-off
 
 
 class LeaveContract:
@@ -62,18 +75,41 @@ class LeaveContract:
         holiday replaces leave on the same day; days without working hours have none. Hours are for the weekly
         hours given, so after a change they can differ from the ones the request took from the balance.
         """
+        people = self.time_off_by_person(db, weekly_hours={user_id: weekly_capacity_hours}, start=start, end=end)
+        return people[user_id]
+
+    def time_off_by_person(
+        self, db: Session, *, weekly_hours: Mapping[str, float], start: date, end: date, include_pending: bool = False
+    ) -> dict[str, list[TimeOff]]:
+        """time_off for many people at once; include_pending adds leave that waits for a decision, as kind "pending"."""
         holidays = self.list_holidays(db, start=start, end=end)
-        result = [
-            TimeOff(day, "holiday", limit, WORK_START, WORK_END)
-            for day in holidays if (limit := day_limit(weekly_capacity_hours, day))
-        ]
-        for row, _ in leave_repo.list_leave_days(db, user_id=user_id, start=start, end=end, statuses=APPROVED):
+        result = {
+            user_id: [TimeOff(day, "holiday", limit, WORK_START, WORK_END)
+                      for day in holidays if (limit := day_limit(weekly, day))]
+            for user_id, weekly in weekly_hours.items()
+        }
+        for row, user_id, status, _, _ in leave_repo.list_people_leave_days(
+                db, user_ids=weekly_hours, start=start, end=end, statuses=APPROVED + PENDING * include_pending):
             hours = calculate_leave(
-                weekly_capacity_hours, row.day, row.day, holidays, LeavePart.CUSTOM, row.start_time, row.end_time
+                weekly_hours[user_id], row.day, row.day, holidays, LeavePart.CUSTOM, row.start_time, row.end_time
             )[0].hours
             if hours:
-                result.append(TimeOff(row.day, "leave", hours, row.start_time, row.end_time, row.request_id))
-        return sorted(result, key=lambda o: (o.day, o.start))
+                kind = "leave" if status in APPROVED else "pending"
+                result[user_id].append(TimeOff(row.day, kind, hours, row.start_time, row.end_time, row.request_id))
+        return {user_id: sorted(off, key=lambda o: (o.day, o.start)) for user_id, off in result.items()}
+
+    def list_approved_hours(
+        self, db: Session, *, user_ids: Collection[str], start: date, end: date
+    ) -> list[ApprovedLeaveDTO]:
+        """For the HR export only: it names the leave type. The caller must check who may see it."""
+        return [
+            ApprovedLeaveDTO(
+                user_id=user_id, day=row.day, category=type_name, paid_hours=row.paid_hours,
+                unpaid_hours=Decimal(0) if kept_paid else row.unpaid_hours,
+                paid_exception_hours=row.unpaid_hours if kept_paid else Decimal(0))
+            for row, user_id, _, type_name, kept_paid in leave_repo.list_people_leave_days(
+                db, user_ids=user_ids, start=start, end=end, statuses=APPROVED)
+        ]
 
     def register_week_guard(self, guard: WeekGuard) -> None:
         """

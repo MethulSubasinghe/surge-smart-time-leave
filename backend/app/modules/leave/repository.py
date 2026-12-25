@@ -189,6 +189,26 @@ class LeaveRepository:
             stmt = stmt.where(LeaveRequest.id != exclude_request_id)
         return [(day, status) for day, status in db.execute(stmt)]
 
+    def list_people_leave_days(
+        self, db: Session, *, user_ids: Collection[str], start: date, end: date, statuses: Collection[str]
+    ) -> list[tuple[LeaveRequestDay, str, str, str, bool | None]]:
+        """Days that count hours, each with (person, request status, type name, whether a paid exception was approved)."""
+        rows = db.execute(
+            select(
+                LeaveRequestDay, LeaveRequest.user_id, LeaveRequest.status, LeaveType.name, LeavePaidException.approved
+            )
+            .join(LeaveRequest, LeaveRequest.id == LeaveRequestDay.request_id)
+            .join(LeaveType, LeaveType.id == LeaveRequest.type_id)
+            .outerjoin(LeavePaidException, LeavePaidException.request_id == LeaveRequest.id)
+            .where(
+                LeaveRequest.user_id.in_(user_ids),
+                LeaveRequest.status.in_(statuses),
+                LeaveRequestDay.day.between(start, end),
+                LeaveRequestDay.start_time.is_not(None),
+            )
+        )
+        return [tuple(row) for row in rows]
+
     def count_people_on_leave(
         self, db: Session, *, user_ids: Collection[str], days: Collection[date], statuses: Collection[str]
     ) -> int:

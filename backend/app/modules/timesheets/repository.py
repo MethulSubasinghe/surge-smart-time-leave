@@ -1,4 +1,6 @@
+from collections.abc import Collection
 from datetime import date
+from decimal import Decimal
 
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
@@ -64,6 +66,40 @@ class TimesheetRepository:
             .order_by(TimesheetLine.day.asc())
         )
         return list(db.scalars(stmt).all())
+
+    def list_submitted_lines(
+        self, db: Session, *, start: date, end: date, user_ids: Collection[str] | None = None,
+        project_id: str | None = None,
+    ) -> list[tuple[str, str, TimesheetLine]]:
+        """(person, sheet status, line) of submitted and approved sheets, by the day of the line."""
+        stmt = (
+            select(Timesheet.user_id, Timesheet.status, TimesheetLine)
+            .join(TimesheetLine, TimesheetLine.timesheet_id == Timesheet.id)
+            .where(
+                TimesheetLine.day.between(start, end),
+                Timesheet.status.not_in((TimesheetStatus.DRAFT.value, TimesheetStatus.RETURNED.value)),
+            )
+        )
+        if user_ids is not None:
+            stmt = stmt.where(Timesheet.user_id.in_(user_ids))
+        if project_id is not None:
+            stmt = stmt.where(TimesheetLine.project_id == project_id)
+        return [tuple(row) for row in db.execute(stmt)]
+
+    def list_submitted_plans(
+        self, db: Session, *, project_id: str, start: date, end: date
+    ) -> list[tuple[str, date, Decimal, str]]:
+        """(person, week, allocation, variance reason) of submitted and approved sheets with a plan."""
+        rows = db.execute(
+            select(Timesheet.user_id, Timesheet.week_start, VarianceReason.allocated_hours, VarianceReason.reason)
+            .join(VarianceReason, VarianceReason.timesheet_id == Timesheet.id)
+            .where(
+                VarianceReason.project_id == project_id,
+                Timesheet.week_start.between(start, end),
+                Timesheet.status.not_in((TimesheetStatus.DRAFT.value, TimesheetStatus.RETURNED.value)),
+            )
+        )
+        return [tuple(row) for row in rows]
 
     def get_approval(self, db: Session, approval_id: str) -> GroupApproval | None:
         return db.get(GroupApproval, approval_id)

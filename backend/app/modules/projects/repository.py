@@ -1,3 +1,4 @@
+from collections.abc import Collection
 from datetime import date, timedelta
 
 from sqlalchemy import func, or_, select
@@ -110,6 +111,17 @@ class ProjectRepository:
             stmt = stmt.where(ProjectMembership.project_id == project_id)
         return list(db.scalars(stmt).all())
 
+    def list_memberships_between(
+        self, db: Session, *, project_ids: Collection[str], start: date, end: date
+    ) -> list[ProjectMembership]:
+        """Memberships that cover at least one day from start to end."""
+        stmt = select(ProjectMembership).where(
+            ProjectMembership.project_id.in_(project_ids),
+            ProjectMembership.start_date <= end,
+            or_(ProjectMembership.end_date.is_(None), ProjectMembership.end_date >= start),
+        )
+        return list(db.scalars(stmt).all())
+
     def list_teammate_ids(self, db: Session, *, user_id: str, start: date, end: date) -> list[str]:
         mine, other = aliased(ProjectMembership), aliased(ProjectMembership)
         in_period = lambda m: (m.start_date <= end) & or_(m.end_date.is_(None), m.end_date >= start)
@@ -154,6 +166,15 @@ class ProjectRepository:
             stmt = stmt.where(ProjectAllocation.user_id == user_id)
         if project_id:
             stmt = stmt.where(ProjectAllocation.project_id == project_id)
+        return list(db.scalars(stmt).all())
+
+    def list_allocations_between(
+        self, db: Session, *, project_id: str, start: date, end: date
+    ) -> list[ProjectAllocation]:
+        """Of the weeks that start in this period, also for people who are no longer members."""
+        stmt = select(ProjectAllocation).where(
+            ProjectAllocation.project_id == project_id, ProjectAllocation.week_start.between(start, end)
+        )
         return list(db.scalars(stmt).all())
 
     # ---------- Resources ----------

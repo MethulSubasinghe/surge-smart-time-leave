@@ -17,6 +17,7 @@ from app.modules.notifications import models as _notifications_models  # noqa: F
 from app.modules.notifications.router import router as notifications_router
 from app.modules.projects import models as _projects_models  # noqa: F401
 from app.modules.projects.router import router as projects_router
+from app.modules.reports.router import router as reports_router
 from app.modules.timesheets import models as _timesheets_models  # noqa: F401
 from app.modules.timesheets.router import router as timesheets_router
 from app.seed import seed_demo_world, seed_leave_defaults, seed_surge_organization
@@ -74,7 +75,7 @@ def create_app() -> FastAPI:
         return {
             "status": "ok",
             "architecture": "modular_monolith",
-            "modules_loaded": ["identity", "projects", "integrations", "timesheets", "leave", "notifications"],
+            "modules_loaded": ["identity", "projects", "integrations", "timesheets", "leave", "notifications", "reports"],
             "environment": settings.environment,
         }
 
@@ -85,6 +86,7 @@ def create_app() -> FastAPI:
     app.include_router(timesheets_router)
     app.include_router(leave_router)
     app.include_router(notifications_router)
+    app.include_router(reports_router)
 
     install_web(app, settings)  # last: the SPA catch-all must follow the API routes
     return app

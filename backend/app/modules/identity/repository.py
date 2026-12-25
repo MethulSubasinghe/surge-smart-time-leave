@@ -8,6 +8,7 @@ from app.core.events import DomainEvent, event_bus
 from app.modules.identity.models import (
     AccountRequest,
     AccountRequestStatus,
+    AccountRequestType,
     Department,
     RefreshToken,
     SecurityAuditLog,
@@ -110,6 +111,18 @@ class IdentityRepository:
                 | func.lower(User.job_title).like(like)
             )
         return list(db.execute(stmt).unique().scalars().all())
+
+    def last_deactivations(self, db: Session) -> dict[str, datetime]:
+        """When IT last deactivated each person, also if the account is active again."""
+        rows = db.execute(
+            select(AccountRequest.target_user_id, func.max(AccountRequest.reviewed_at))
+            .where(
+                AccountRequest.request_type == AccountRequestType.DEACTIVATION.value,
+                AccountRequest.status == AccountRequestStatus.APPROVED.value,
+            )
+            .group_by(AccountRequest.target_user_id)
+        )
+        return {user_id: reviewed_at for user_id, reviewed_at in rows}
 
     def get_or_create_privacy(self, db: Session, user_id: str) -> UserPrivacySetting:
         setting = db.scalar(select(UserPrivacySetting).where(UserPrivacySetting.user_id == user_id))

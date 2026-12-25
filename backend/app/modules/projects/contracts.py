@@ -5,8 +5,9 @@ Downstream modules (timesheets, integrations, analytics) MUST import only from t
 module instead of touching projects repositories/tables directly.
 """
 
+from collections.abc import Collection
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 from sqlalchemy.orm import Session
@@ -40,6 +41,11 @@ class MembershipDTO:
     start_date: date
     end_date: date | None
     status: str
+
+    def covers_week(self, week_start: date) -> bool:
+        """At least one day of the Saturday-Friday week."""
+        return self.start_date <= week_start + timedelta(days=6) and (
+            self.end_date is None or self.end_date >= week_start)
 
 
 @dataclass(frozen=True)
@@ -79,6 +85,17 @@ class ProjectsContract:
             return None
         return _summary(project)
 
+    def list_projects(self, db: Session, *, project_manager_id: str | None = None) -> list[ProjectSummaryDTO]:
+        """Whatever their status, closed ones included."""
+        return [_summary(p) for p in project_repo.list_projects(db, project_manager_id=project_manager_id)]
+
+    def list_memberships(
+        self, db: Session, *, project_ids: Collection[str], start: date, end: date
+    ) -> list[MembershipDTO]:
+        """Memberships of these projects on at least one day from start to end, ended ones included."""
+        rows = project_repo.list_memberships_between(db, project_ids=project_ids, start=start, end=end)
+        return [_membership(m) for m in rows]
+
     def list_active_memberships(
         self, db: Session, *, user_id: str, on_date: date
     ) -> list[MembershipDTO]:
@@ -105,6 +122,15 @@ class ProjectsContract:
         return [
             AllocationDTO(project_id=a.project_id, user_id=a.user_id, week_start=a.week_start, hours=a.hours)
             for a in rows
+        ]
+
+    def list_project_allocations(self, db: Session, *, project_id: str, start: date, end: date) -> list[AllocationDTO]:
+        """list_allocations for one project and whole weeks, from a Saturday to a Friday: same rule, two queries."""
+        members = self.list_memberships(db, project_ids=[project_id], start=start, end=end)
+        return [
+            AllocationDTO(project_id=a.project_id, user_id=a.user_id, week_start=a.week_start, hours=a.hours)
+            for a in project_repo.list_allocations_between(db, project_id=project_id, start=start, end=end)
+            if any(m.user_id == a.user_id and m.covers_week(a.week_start) for m in members)
         ]
 
     def list_planning_manager_ids(self, db: Session, *, week_start: date, user_id: str) -> set[str]:
