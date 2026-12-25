@@ -12,6 +12,7 @@ from app.modules.projects.models import (
     ProjectStatus,
     ResourceKind,
     ResourceStatus,
+    RevokeReason,
 )
 
 
@@ -161,16 +162,20 @@ class AccessRequestOut(BaseModel):
     resource_ref: str
     target_user_id: str
     target_user_name: str
-    requested_by_user_id: str
+    requested_by_user_id: str | None  # None on a revoke: the app raised it, requested_by_name is "System"
     requested_by_name: str
     reviewed_by_user_id: str | None = None
-    reason: str
+    reason: str  # on a revoke: revoke_reason as a sentence
+    revoke_reason: RevokeReason | None = None
+    # On a pending revoke in IT's queue: what IT does by hand, because this app changes nothing in the tool.
+    manual_step: str | None = None
     review_note: str
     expires_at: date | None = None
     created_at: datetime
     reviewed_at: datetime | None = None
     # Live: does the person have a linked tool account for this resource's tool? Always true for kinds
     # that need none (e.g. test_environment). False on an approved grant = "waiting for them to connect".
+    # Also true on a revoke and on a grant that was revoked since: there is nothing to wait for.
     account_linked: bool = True
 
 

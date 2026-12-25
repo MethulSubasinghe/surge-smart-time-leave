@@ -14,7 +14,7 @@ from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
 from app.modules.integrations.contracts import EvidenceDTO, integrations_contract
 from app.modules.leave.contracts import LeavePeriod, TimeOff, leave_contract, week_start as week_of
-from app.modules.projects.contracts import projects_contract
+from app.modules.projects.contracts import AccessRevocationDTO, projects_contract
 from app.modules.timesheets.models import (
     ApprovalDecision,
     GroupApproval,
@@ -66,7 +66,7 @@ def _week_days(week_start: date) -> list[date]:
     return [week_start + timedelta(days=n) for n in range(7)]
 
 
-def _item(e: EvidenceDTO) -> EvidenceItem:
+def _item(e: EvidenceDTO, revocations: list[AccessRevocationDTO]) -> EvidenceItem:
     return EvidenceItem(
         id=e.id,
         kind=e.event_type,
@@ -78,6 +78,11 @@ def _item(e: EvidenceDTO) -> EvidenceItem:
         status_from=e.status_from,
         status_to=e.status_to,
         role=e.role,
+        access_until=min(
+            (r.revoked_at for r in revocations if r.kind == "jira_project" and r.project_id == e.project_id
+             and r.ref == e.resource_ref and r.revoked_at >= e.occurred_at),
+            default=None,
+        ) if e.event_type == "issue_transition" else None,
     )
 
 
@@ -399,7 +404,8 @@ class TimesheetService:
             db, user_id=actor.id, start_utc=start - timedelta(days=7), end_utc=end
         )
         now = _utcnow()
-        items = [_item(e) for e in evidence if e.match_status in ("matched", "internal") and e.occurred_at < now]
+        revocations = projects_contract.list_access_revocations(db, user_id=actor.id)
+        items = [_item(e, revocations) for e in evidence if e.match_status in ("matched", "internal") and e.occurred_at < now]
         week = build_suggestions(
             items,
             week_start=sheet.week_start,
@@ -465,15 +471,25 @@ class TimesheetService:
 
         # A kept session (estimate) covers only sessions: its commit later landing in a Jira block must not hide the block.
         covered: dict[tuple[str, bool], set] = {}
+        # A Jira block has one line per day, all naming the move that opened it, so an answer counts for its own day
+        # only. Everything else is on one day, and stays answered even if that day changes.
+        block_days: set[tuple[date, str]] = set()
         for ln in kept:
-            covered.setdefault((bucket(ln.source), "estimate" in (ln.flags or [])), set()).update(ln.evidence_ids or [])
+            b, estimate = bucket(ln.source), "estimate" in (ln.flags or [])
+            covered.setdefault((b, estimate), set()).update(ln.evidence_ids or [])
+            if (b, estimate) == ("work", False):
+                block_days.update((ln.day, i) for i in ln.evidence_ids or [])
 
         for day in week.values():
             for s in day.lines:
                 b = bucket(s.source)
-                if covered.get((b, False), set()).intersection(s.evidence_ids) or (
-                    "estimate" in s.flags and covered.get((b, True), set()).intersection(s.evidence_ids)
-                ):
+                if (b, "estimate" in s.flags) == ("work", False):
+                    answered = any((s.day, i) in block_days for i in s.evidence_ids)
+                else:
+                    answered = covered.get((b, False), set()).intersection(s.evidence_ids) or (
+                        "estimate" in s.flags and covered.get((b, True), set()).intersection(s.evidence_ids)
+                    )
+                if answered:
                     continue  # the employee already answered for this evidence
                 same = stale.get(_suggestion_key(s))
                 if same:
@@ -599,13 +615,14 @@ class TimesheetService:
                 self._deny_intern_overtime(db, actor, ctx)
             self._check_cap(db, actor, sheet, time_off, line.day, hours, overtime=overtime, exclude=line.id)
 
+        before = {"old_status": line.status, "old_hours": str(line.hours)}
         line.hours, line.status = hours, new_status
         if payload.note is not None:
             line.note = payload.note
         self._audit(db, actor, ctx, "timesheet.line_edited", sheet,
                     f"Line on {line.day.isoformat()} ({_group_label(db, line.project_id)}) set to {hours:g}h, {new_status}", {
             "timesheet_id": sheet.id, "line_id": line.id, "status": new_status, "hours": str(hours),
-            "was_hours": str(line.was_hours) if line.was_hours is not None else None,
+            "was_hours": str(line.was_hours) if line.was_hours is not None else None, **before,
         })
         db.commit()
         return self._serialize(db, actor, sheet, time_off)

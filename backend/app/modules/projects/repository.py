@@ -4,10 +4,8 @@ from datetime import date, timedelta
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, aliased
 
-from app.core.dates import business_today
 from app.modules.projects.models import (
     AccessRequest,
-    AccessRequestStatus,
     ExternalIdentity,
     ExternalIdentityStatus,
     ExternalProvider,
@@ -201,13 +199,20 @@ class ProjectRepository:
         )
         return list(db.scalars(stmt).all())
 
-    def list_active_resources_by_ref(
-        self, db: Session, *, kind: str, ref: str
+    def list_resources_by_ref(
+        self, db: Session, *, kind: str, ref: str, include_retired: bool = False
     ) -> list[ProjectResource]:
         stmt = select(ProjectResource).where(
-            ProjectResource.kind == kind,
-            ProjectResource.ref == normalize_ref(kind, ref),
-            ProjectResource.status == ResourceStatus.ACTIVE.value,
+            ProjectResource.kind == kind, ProjectResource.ref == normalize_ref(kind, ref)
+        )
+        if not include_retired:
+            stmt = stmt.where(ProjectResource.status == ResourceStatus.ACTIVE.value)
+        return list(db.scalars(stmt).all())
+
+    def list_active_resources_with_refs(self, db: Session, refs: Collection[str]) -> list[ProjectResource]:
+        """Of any kind and project; refs are given as stored."""
+        stmt = select(ProjectResource).where(
+            ProjectResource.ref.in_(refs), ProjectResource.status == ResourceStatus.ACTIVE.value
         )
         return list(db.scalars(stmt).all())
 
@@ -217,34 +222,24 @@ class ProjectRepository:
         return db.scalar(select(AccessRequest).where(AccessRequest.id == request_id))
 
     def list_access_requests(
-        self, db: Session, *, project_id: str | None = None, status: str | None = None
+        self,
+        db: Session,
+        *,
+        project_id: str | None = None,
+        status: str | None = None,
+        resource_id: str | None = None,
+        target_user_id: str | None = None,
     ) -> list[AccessRequest]:
         stmt = select(AccessRequest).order_by(AccessRequest.created_at.asc())
         if project_id:
             stmt = stmt.where(AccessRequest.project_id == project_id)
         if status:
             stmt = stmt.where(AccessRequest.status == status)
+        if resource_id:
+            stmt = stmt.where(AccessRequest.resource_id == resource_id)
+        if target_user_id:
+            stmt = stmt.where(AccessRequest.target_user_id == target_user_id)
         return list(db.scalars(stmt).all())
-
-    def find_open_access_request(
-        self, db: Session, *, resource_id: str, target_user_id: str, type: str
-    ) -> AccessRequest | None:
-        """A pending request, or an approved one that has not expired, of this type for (resource, person)."""
-        return db.scalar(
-            select(AccessRequest).where(
-                AccessRequest.resource_id == resource_id,
-                AccessRequest.target_user_id == target_user_id,
-                AccessRequest.type == type,
-                AccessRequest.status.in_(
-                    [AccessRequestStatus.PENDING.value, AccessRequestStatus.APPROVED.value]
-                ),
-                or_(
-                    AccessRequest.status == AccessRequestStatus.PENDING.value,
-                    AccessRequest.expires_at.is_(None),
-                    AccessRequest.expires_at >= business_today(),
-                ),
-            )
-        )
 
     # ---------- External identities ----------
 

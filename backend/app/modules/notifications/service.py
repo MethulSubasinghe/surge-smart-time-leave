@@ -107,6 +107,19 @@ def _on_access_requested(e: DomainEvent) -> None:
     )
 
 
+def _on_revokes_raised(e: DomainEvent) -> None:
+    """projects.revokes_raised: one message for everything one change made due."""
+    it_staff = identity_contract.list_department_employees(e.db, "it")
+    count = e.payload["count"]
+    notification_service.notify(
+        e.db, event=e.name, recipient_user_ids=[u.id for u in it_staff],
+        ref_type="access_request", ref_id=e.payload["access_request_id"],
+        message=f"{'1 access' if count == 1 else f'{count} accesses'} on {_project_code(e.db, e.payload['project_id'])} "
+                "must be reviewed. Each request says what to do in the tool before you approve it.",
+        link="access_requests",
+    )
+
+
 def _on_access_decided(e: DomainEvent) -> None:
     code = _project_code(e.db, e.payload["project_id"])
     message = (
@@ -280,6 +293,7 @@ _SUBSCRIBERS = {
     "projects.project_approved": _on_project_reviewed,
     "projects.project_rejected": _on_project_reviewed,
     "projects.access_requested": _on_access_requested,
+    "projects.revokes_raised": _on_revokes_raised,
     "projects.access_granted": _on_access_decided,
     "projects.access_rejected": _on_access_decided,
     "projects.account_connect_needed": _on_account_connect_needed,

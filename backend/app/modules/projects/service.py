@@ -24,6 +24,7 @@ from app.modules.projects.models import (
     ProjectStatus,
     ResourceKind,
     ResourceStatus,
+    RevokeReason,
 )
 from app.modules.projects.repository import normalize_handle, normalize_ref, project_repo
 from app.modules.projects.schemas import (
@@ -57,6 +58,20 @@ _PROVIDER_FOR_KIND = {
     ResourceKind.JIRA_PROJECT.value: ExternalProvider.JIRA.value,
 }
 
+_REVOKE_TEXT = {
+    RevokeReason.MEMBER_REMOVED: "The person was removed from the project",
+    RevokeReason.PROJECT_CLOSED: "The project was closed",
+    RevokeReason.CONTRACT_ENDED: "The person's contract ended",
+    RevokeReason.ACCESS_EXPIRED: "The access expired",
+    RevokeReason.ACCOUNT_DEACTIVATED: "The person's account was deactivated",
+}
+_NEEDED_AGAIN = "The access is needed again. If it was already removed in the tool, give it back there"
+_TOOL_NAMES = {
+    ResourceKind.GITHUB_REPO.value: "in GitHub",
+    ResourceKind.JIRA_PROJECT.value: "in Jira",
+    ResourceKind.SLACK_CHANNEL.value: "in Slack",
+}
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -68,6 +83,21 @@ def _as_utc(dt: datetime | None) -> datetime | None:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def last_access_decision(rows: list[AccessRequest], *, before: datetime | None = None) -> AccessRequest | None:
+    """IT's latest approved grant or revoke in one person's requests for one resource, optionally before a moment."""
+    decided = [
+        r for r in rows
+        if r.status == AccessRequestStatus.APPROVED.value and (before is None or _as_utc(r.reviewed_at) < before)
+    ]
+    return max(decided, key=lambda r: _as_utc(r.reviewed_at), default=None)
+
+
+def _live_grant(rows: list[AccessRequest]) -> AccessRequest | None:
+    """The approved grant that no later approved revoke ended. It may have expired."""
+    last = last_access_decision(rows)
+    return last if last is not None and last.type == AccessRequestType.GRANT.value else None
 
 
 class ProjectService:
@@ -654,7 +684,7 @@ class ProjectService:
         ctx: RequestContext,
     ) -> ProjectOut:
         actor = self._get_actor_summary(db, actor_user_id)
-        project = self._load_project(db, project_id)
+        project = self._load_project(db, project_id, for_update=True)
         self._require_sector_manager_of(db, actor, project, ctx)  # US21: the sector manager closes, not Leadership
         if project.status != ProjectStatus.ACTIVE.value:
             raise HTTPException(
@@ -665,7 +695,7 @@ class ProjectService:
         if len(reason) < 3:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="A reason (min 3 characters) is required.")
 
-        today, now = business_today(), _utcnow()
+        today = business_today()
         project.status = ProjectStatus.CLOSED.value
         # Memberships end today (end_date is inclusive), so time can still be logged for today but not after.
         ended = [m for m in project_repo.list_memberships(db, project_id=project.id) if m.status == MembershipStatus.ACTIVE.value]
@@ -688,10 +718,7 @@ class ProjectService:
                     "end_date": today.isoformat(),
                 },
             )
-        cancelled = project_repo.list_access_requests(db, project_id=project.id, status=AccessRequestStatus.PENDING.value)
-        for r in cancelled:
-            r.status, r.reviewed_by_user_id, r.reviewed_at = AccessRequestStatus.CANCELLED.value, actor.id, now
-            r.review_note = "Project closed"
+        raised, cancelled = self._sync_access(db, project, actor, ctx)
         identity_contract.record_audit_log(
             db,
             event_type="project.closed",
@@ -707,9 +734,11 @@ class ProjectService:
                 "reason": reason,
                 "ended_membership_ids": [m.id for m in ended],
                 "cancelled_access_request_ids": [r.id for r in cancelled],
+                "revoke_request_ids": [r.id for r in raised],
             },
         )
         db.commit()
+        self._publish_revokes(db, raised)
         db.refresh(project)
         return self._serialize(db, project)
 
@@ -823,7 +852,7 @@ class ProjectService:
         ctx: RequestContext,
     ) -> MembershipOut:
         actor = self._get_actor_summary(db, actor_user_id)
-        project = self._load_project(db, project_id)
+        project = self._load_project(db, project_id, for_update=True)
         self._require_sector_manager_of(db, actor, project, ctx)
         self._require_active(project, "add members")
 
@@ -874,7 +903,10 @@ class ProjectService:
                 "start_date": membership.start_date.isoformat(),
             },
         )
+        # Back before IT acted: the waiting revoke is cancelled. Back with an access that expired: one is raised.
+        raised, _ = self._sync_access(db, project, actor, ctx, user_id=member.id)
         db.commit()
+        self._publish_revokes(db, raised)
         db.refresh(membership)
         return self._serialize_membership(db, membership)
 
@@ -887,7 +919,7 @@ class ProjectService:
         ctx: RequestContext,
     ) -> MembershipOut:
         actor = self._get_actor_summary(db, actor_user_id)
-        project = self._load_project(db, project_id)
+        project = self._load_project(db, project_id, for_update=True)
         self._require_sector_manager_of(db, actor, project, ctx)
         self._require_active(project, "remove members")
 
@@ -918,7 +950,9 @@ class ProjectService:
                 "end_date": membership.end_date.isoformat(),
             },
         )
+        raised, _ = self._sync_access(db, project, actor, ctx, user_id=membership.user_id)
         db.commit()
+        self._publish_revokes(db, raised)
         db.refresh(membership)
         return self._serialize_membership(db, membership)
 
@@ -1174,13 +1208,16 @@ class ProjectService:
 
     # ---------- Access requests (US30) ----------
 
-    def _serialize_access_request(self, db: Session, r: AccessRequest) -> AccessRequestOut:
+    def _serialize_access_request(
+        self, db: Session, r: AccessRequest, manual_step: str | None = None
+    ) -> AccessRequestOut:
         # shortcut: N+1 lookups per row, batch when the queue grows past a few hundred
         project = project_repo.get_by_id(db, r.project_id)
         resource = project_repo.get_resource(db, r.resource_id)
         target = identity_contract.get_user_summary(db, r.target_user_id)
         requester = identity_contract.get_user_summary(db, r.requested_by_user_id)
         provider = _PROVIDER_FOR_KIND.get(resource.kind)
+        revoke = RevokeReason(r.reason) if r.type == AccessRequestType.REVOKE.value else None
         return AccessRequestOut(
             id=r.id,
             type=AccessRequestType(r.type),
@@ -1192,17 +1229,208 @@ class ProjectService:
             resource_ref=resource.ref,
             target_user_id=r.target_user_id,
             target_user_name=target.full_name if target else "Unknown User",
-            requested_by_user_id=r.requested_by_user_id,
-            requested_by_name=requester.full_name if requester else "Unknown User",
+            requested_by_user_id=None if revoke else r.requested_by_user_id,
+            requested_by_name="System" if revoke else requester.full_name if requester else "Unknown User",
             reviewed_by_user_id=r.reviewed_by_user_id,
-            reason=r.reason,
+            reason=_REVOKE_TEXT[revoke] if revoke else r.reason,
+            revoke_reason=revoke,
+            manual_step=manual_step,
             review_note=r.review_note,
             expires_at=r.expires_at,
             created_at=_as_utc(r.created_at) or _utcnow(),
             reviewed_at=_as_utc(r.reviewed_at),
             account_linked=provider is None
-            or project_repo.get_linked_identity(db, user_id=r.target_user_id, provider=provider) is not None,
+            or revoke is not None
+            or project_repo.get_linked_identity(db, user_id=r.target_user_id, provider=provider) is not None
+            or (r.status == AccessRequestStatus.APPROVED.value and _live_grant(self._access_history(db, r)) is not r),
         )
+
+    # ---------- Revokes (US31) ----------
+
+    def _manual_steps(self, db: Session, rows: list[AccessRequest]) -> dict[str, str]:
+        """What IT does in the tool for each pending revoke, by request id."""
+        revokes = [
+            (r, project_repo.get_resource(db, r.resource_id)) for r in rows
+            if r.type == AccessRequestType.REVOKE.value and r.status == AccessRequestStatus.PENDING.value
+        ]
+        same_ref = project_repo.list_active_resources_with_refs(db, {res.ref for _, res in revokes}) if revokes else []
+        steps = {}
+        for r, resource in revokes:
+            code = project_repo.get_by_id(db, r.project_id).code
+            where = _TOOL_NAMES.get(resource.kind, "where it was given")
+            needed_by = sorted(
+                project_repo.get_by_id(db, other.project_id).code for other in same_ref
+                if (other.kind, other.ref) == (resource.kind, resource.ref) and other.project_id != r.project_id
+                and self._still_needs(db, other, r.target_user_id)
+            )
+            steps[r.id] = (
+                f"Do not remove this access {where}: the person still needs it for {', '.join(needed_by)}. "
+                f"Approving only records the end for {code} and stops matching new activity to {code}."
+            ) if needed_by else (
+                f"Remove this access yourself {where}, then approve. "
+                "This app records it and stops matching new activity to the project, but changes nothing in the tool."
+            )
+        return steps
+
+    def _still_needs(self, db: Session, resource: ProjectResource, user_id: str) -> bool:
+        """
+        Also true for a member who never had a request here: many got their access before requests existed,
+        and wrongly removing it is worse than asking IT to check.
+        """
+        last = last_access_decision(
+            project_repo.list_access_requests(db, resource_id=resource.id, target_user_id=user_id)
+        )
+        if last is not None and last.type == AccessRequestType.REVOKE.value:
+            return False
+        project = project_repo.get_by_id(db, resource.project_id)
+        return self._end_reason(db, project, user_id, last.expires_at if last else None) is None
+
+    def _access_history(self, db: Session, request: AccessRequest) -> list[AccessRequest]:
+        return project_repo.list_access_requests(
+            db, resource_id=request.resource_id, target_user_id=request.target_user_id
+        )
+
+    def _end_reason(
+        self, db: Session, project: Project, user_id: str, expires_at: date | None
+    ) -> RevokeReason | None:
+        """Why this person should not have access to the project's resources now, or None when they should."""
+        today = business_today()
+        person = identity_contract.get_user_summary(db, user_id)
+        if person is None or not person.is_active:
+            return RevokeReason.ACCOUNT_DEACTIVATED
+        if project.status == ProjectStatus.CLOSED.value:
+            return RevokeReason.PROJECT_CLOSED
+        # By status too: someone removed today is still a member today for their timesheet, but not for access.
+        if not any(
+            m.status == MembershipStatus.ACTIVE.value
+            for m in project_repo.list_memberships_on(db, user_id=user_id, on_date=today, project_id=project.id)
+        ):
+            return RevokeReason.MEMBER_REMOVED
+        if person.contract_end_date and person.contract_end_date < today:
+            return RevokeReason.CONTRACT_ENDED
+        if expires_at and expires_at < today:
+            return RevokeReason.ACCESS_EXPIRED
+        return None
+
+    def _access_changes(
+        self, db: Session, *, project_id: str | None = None, user_id: str | None = None
+    ) -> tuple[list[tuple[AccessRequest, RevokeReason]], list[tuple[AccessRequest, str]]]:
+        """(live grants that need a revoke, with the reason; pending requests to cancel, with the reason)."""
+        # shortcut: reads every request with a few lookups per person and resource, batch past a few hundred
+        pairs: dict[tuple[str, str], list[AccessRequest]] = {}
+        for r in project_repo.list_access_requests(db, project_id=project_id, target_user_id=user_id):
+            pairs.setdefault((r.resource_id, r.target_user_id), []).append(r)
+        to_revoke, to_cancel = [], []
+        for rows in pairs.values():
+            project = project_repo.get_by_id(db, rows[0].project_id)
+            pending = [r for r in rows if r.status == AccessRequestStatus.PENDING.value]
+            revoke = next((r for r in pending if r.type == AccessRequestType.REVOKE.value), None)
+            grant = _live_grant(rows)
+            reason = self._end_reason(db, project, grant.target_user_id, grant.expires_at) if grant else None
+            if reason and revoke is None:
+                to_revoke.append((grant, reason))
+            if revoke is not None and reason is None:
+                to_cancel.append((revoke, _NEEDED_AGAIN))
+            for r in pending:
+                if r is not revoke and (ended := self._end_reason(db, project, r.target_user_id, r.expires_at)):
+                    to_cancel.append((r, _REVOKE_TEXT[ended]))
+        return to_revoke, to_cancel
+
+    def _sync_access(
+        self,
+        db: Session,
+        project: Project,
+        actor: UserSummaryDTO | None,  # None = the system
+        ctx: RequestContext,
+        *,
+        user_id: str | None = None,
+    ) -> tuple[list[AccessRequest], list[AccessRequest]]:
+        """
+        Make the project's requests follow who still needs access: (revokes raised, requests cancelled).
+        The caller holds the lock on the project row and commits. Running it twice changes nothing.
+        """
+        db.flush()  # sessions do not autoflush
+        to_revoke, to_cancel = self._access_changes(db, project_id=project.id, user_id=user_id)
+        raised = []
+        for grant, reason in to_revoke:
+            revoke = AccessRequest(
+                type=AccessRequestType.REVOKE.value,
+                status=AccessRequestStatus.PENDING.value,
+                project_id=project.id,
+                resource_id=grant.resource_id,
+                target_user_id=grant.target_user_id,
+                requested_by_user_id=project.project_manager_id,
+                reason=reason.value,
+                expires_at=grant.expires_at,
+            )
+            db.add(revoke)
+            db.flush()
+            raised.append(revoke)
+            self._audit_access(
+                db, actor, ctx, "access_request.revoke_raised", revoke,
+                f"Revoke needed on {project.code}: {_REVOKE_TEXT[reason]}",
+                {"revoke_reason": reason.value, "grant_request_id": grant.id},
+            )
+        for request, why in to_cancel:
+            request.status, request.reviewed_at = AccessRequestStatus.CANCELLED.value, _utcnow()
+            request.reviewed_by_user_id, request.review_note = actor.id if actor else None, why
+            self._audit_access(
+                db, actor, ctx, "access_request.cancelled", request,
+                f"Cancelled pending {request.type} on {project.code}: {why}", {"reason": why},
+            )
+        db.flush()
+        return raised, [r for r, _ in to_cancel]
+
+    def _audit_access(
+        self, db: Session, actor: UserSummaryDTO | None, ctx: RequestContext, event_type: str, request: AccessRequest,
+        detail: str, metadata: dict,
+    ) -> None:
+        identity_contract.record_audit_log(
+            db,
+            event_type=event_type,
+            status="success",
+            detail=detail,
+            actor_user_id=actor.id if actor else None,
+            actor_email=actor.email if actor else None,
+            target_user_id=request.target_user_id,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={
+                "access_request_id": request.id,
+                "project_id": request.project_id,
+                "resource_id": request.resource_id,
+                "type": request.type,
+                **metadata,
+            },
+        )
+
+    def _publish_revokes(self, db: Session, raised: list[AccessRequest]) -> None:
+        """One event for all revokes of one project raised together, so closing it is one message for IT."""
+        if raised:
+            event_bus.publish(
+                DomainEvent(
+                    name="projects.revokes_raised",
+                    payload={
+                        "access_request_id": raised[0].id,
+                        "project_id": raised[0].project_id,
+                        "count": len(raised),
+                    },
+                    db=db,
+                )
+            )
+
+    def do_due_access_work(self, db: Session, *, user_id: str | None = None) -> None:
+        """
+        Raise and cancel what the calendar, HR or a lost event made due (D8). Two people may do this at once:
+        each project is locked and checked again before anything is added.
+        """
+        due = {r.project_id for changes in self._access_changes(db, user_id=user_id) for r, _ in changes}
+        for project_id in sorted(due):
+            db.commit()  # forget what was read before the lock
+            project = self._load_project(db, project_id, for_update=True)
+            raised, _ = self._sync_access(db, project, None, RequestContext(), user_id=user_id)
+            db.commit()
+            self._publish_revokes(db, raised)
 
     def create_access_request(
         self,
@@ -1213,7 +1441,7 @@ class ProjectService:
         ctx: RequestContext,
     ) -> AccessRequestOut:
         actor = self._get_actor_summary(db, actor_user_id)
-        project = self._load_project(db, project_id)
+        project = self._load_project(db, project_id, for_update=True)  # two same requests at once: one waits
         if project.project_manager_id != actor.id:
             self._deny(
                 db,
@@ -1237,16 +1465,17 @@ class ProjectService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Selected employee was not found or is inactive.",
             )
-        if not project_repo.list_memberships_on(
-            db, user_id=target.id, on_date=business_today(), project_id=project.id
-        ):
+        if ended := self._end_reason(db, project, target.id, target.contract_end_date):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"{target.full_name} is not an active member of {project.code}.",
+                detail=f"{target.full_name}'s contract has ended."
+                if ended is RevokeReason.CONTRACT_ENDED
+                else f"{target.full_name} is not an active member of {project.code}.",
             )
-        # shortcut: checked in the service, not by a DB constraint; two concurrent identical requests could both pass.
-        if project_repo.find_open_access_request(
-            db, resource_id=resource.id, target_user_id=target.id, type=AccessRequestType.GRANT.value
+        history = project_repo.list_access_requests(db, resource_id=resource.id, target_user_id=target.id)
+        grant = _live_grant(history)
+        if (grant and (grant.expires_at is None or grant.expires_at >= business_today())) or any(
+            r.type == AccessRequestType.GRANT.value and r.status == AccessRequestStatus.PENDING.value for r in history
         ):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -1335,10 +1564,12 @@ class ProjectService:
         actor = self._get_actor_summary(db, actor_user_id)
         if not actor.is_it:
             self._deny(db, actor, ctx, "Only IT may view the access request queue.")
+        self.do_due_access_work(db)
         rows = project_repo.list_access_requests(
             db, status=status_filter.value if status_filter else None
         )
-        return [self._serialize_access_request(db, r) for r in rows]
+        steps = self._manual_steps(db, rows)
+        return [self._serialize_access_request(db, r, steps.get(r.id)) for r in rows]
 
     def review_access_request(
         self,
@@ -1360,12 +1591,34 @@ class ProjectService:
         request = project_repo.get_access_request(db, request_id)
         if request is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Access request not found.")
+        revoking = request.type == AccessRequestType.REVOKE.value
+        # A revoke has no requester: the project manager is only stored on it because the column needs a person.
+        if actor.id == request.target_user_id or (not revoking and actor.id == request.requested_by_user_id):
+            self._deny(
+                db,
+                actor,
+                ctx,
+                "You cannot decide an access request that you made or that is about you. Another IT member must do it.",
+                target_user_id=request.target_user_id,
+                metadata={"access_request_id": request_id},
+            )
+        # Everything that changes access locks the project row first, then looks again.
+        project = self._load_project(db, request.project_id, for_update=True)
+        db.refresh(request)
         if request.status != AccessRequestStatus.PENDING.value:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"This access request is already {request.status}.",
+                detail=f"Request is stale. {request.review_note}."
+                if request.status == AccessRequestStatus.CANCELLED.value
+                else f"This access request is already {request.status}.",
             )
         approve = payload.decision == "approve"
+        if revoking and not approve:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A revoke cannot be rejected, because the person no longer needs this access. It is cancelled "
+                "by itself when they need it again, for example when they are added back to the project.",
+            )
         note = payload.review_note.strip()
         if not approve and not note:
             raise HTTPException(
@@ -1375,23 +1628,17 @@ class ProjectService:
 
         resource = project_repo.get_resource(db, request.resource_id)
         if approve:
-            # Same rules as create_access_request: things may have changed while it was pending.
-            target = identity_contract.get_user_summary(db, request.target_user_id)
-            if resource.status != ResourceStatus.ACTIVE.value:
-                stale = "the resource is retired"
-            elif target is None or not target.is_active:
-                stale = "the person is inactive"
-            elif not project_repo.list_memberships_on(
-                db, user_id=request.target_user_id, on_date=business_today(), project_id=request.project_id
-            ):
-                stale = "the person is no longer a project member"
+            # Things may have changed while it was pending, and opening the queue again has not cancelled it yet.
+            ended = self._end_reason(db, project, request.target_user_id, request.expires_at)
+            if revoking:
+                stale = None if ended else _NEEDED_AGAIN
+            elif resource.status != ResourceStatus.ACTIVE.value:
+                stale = "The resource is retired"
             else:
-                stale = None
+                stale = _REVOKE_TEXT[ended] if ended else None
             if stale:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT, detail=f"Request is stale: {stale}."
-                )
-        granting = approve and request.type == AccessRequestType.GRANT.value
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Request is stale. {stale}.")
+        granting = approve and not revoking
         provider = _PROVIDER_FOR_KIND.get(resource.kind) if granting else None
         # No account yet and IT typed none: approve anyway; the person connects it themselves.
         connect_needed = bool(provider) and not self._link_identity(db, actor, request, provider, payload, ctx)
@@ -1416,11 +1663,18 @@ class ProjectService:
                 "access_request_id": request.id,
                 "project_id": request.project_id,
                 "resource_id": request.resource_id,
+                "type": request.type,
                 "review_note": note,
             },
         )
+        raised = []
+        if granting:  # a revoke still pending for an older grant must not end this one
+            raised, _ = self._sync_access(db, project, actor, ctx, user_id=request.target_user_id)
         db.commit()
+        self._publish_revokes(db, raised)
         db.refresh(request)
+        if revoking:
+            return self._serialize_access_request(db, request)
 
         event_bus.publish(
             DomainEvent(
@@ -1660,3 +1914,12 @@ class ProjectService:
 
 
 project_service = ProjectService()
+
+
+def _on_user_deactivated(e: DomainEvent) -> None:
+    """identity.user_deactivated: memberships stay as they are, but every access needs a revoke (US31)."""
+    project_service.do_due_access_work(e.db, user_id=e.payload["user_id"])
+
+
+# Module import runs once per process, so this never doubles up (never subscribe in create_app()).
+event_bus.subscribe("identity.user_deactivated", _on_user_deactivated)

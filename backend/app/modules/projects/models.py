@@ -49,6 +49,16 @@ class AccessRequestType(str, Enum):
     REVOKE = "revoke"
 
 
+class RevokeReason(str, Enum):
+    """Why an access ends. Stored in AccessRequest.reason of a revoke, which the app raises itself (US31)."""
+
+    MEMBER_REMOVED = "member_removed"
+    PROJECT_CLOSED = "project_closed"
+    CONTRACT_ENDED = "contract_ended"
+    ACCESS_EXPIRED = "access_expired"
+    ACCOUNT_DEACTIVATED = "account_deactivated"
+
+
 class AccessRequestStatus(str, Enum):
     PENDING = "pending"
     APPROVED = "approved"
@@ -201,9 +211,11 @@ class ProjectResource(Base):
 
 class AccessRequest(Base):
     """
-    PM request for IT to grant (or revoke) a member's access to one project resource (US30).
+    PM request for IT to grant a member's access to one project resource (US30), or a revoke raised by the app
+    when that access is no longer needed (US31).
 
-    expires_at is the last day of access, defaulting to the member's contract end date.
+    expires_at is the last day of access, defaulting to the member's contract end date. A revoke has a
+    RevokeReason in reason, and the project's PM in requested_by_user_id because the column needs a person.
     """
 
     __tablename__ = "projects_access_requests"

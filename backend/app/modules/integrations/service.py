@@ -440,7 +440,9 @@ class IntegrationsService:
                         continue  # people who left keep their link, but nothing new is stored about them
                     if not getattr(identity_contract.get_privacy_flags(db, person_id), flag):
                         continue  # access is not consent: discard without counting
-                    project_id, match_status = self._match(db, user_id=person_id, kind=kind, ref=ev.resource_ref, day=day)
+                    project_id, match_status = self._match(
+                        db, user_id=person_id, kind=kind, ref=ev.resource_ref, at=ev.occurred_at
+                    )
                     stored += self._add_row(
                         db,
                         ActivityLog(
@@ -483,14 +485,19 @@ class IntegrationsService:
             return 0
         return 1
 
-    def _match(self, db: Session, *, user_id: str, kind: str, ref: str, day: date) -> tuple[str | None, str]:
-        """Resource projects the person belonged to on that day: one = matched, none / several = employee picks."""
+    def _match(self, db: Session, *, user_id: str, kind: str, ref: str, at: datetime) -> tuple[str | None, str]:
+        """
+        Resource projects the person belonged to on that day and whose access was not revoked at that moment
+        (US31): one = matched, none / several = employee picks.
+        """
         resource_projects = {p.id for p in projects_contract.find_projects_for_resource(db, kind=kind, ref=ref)}
         # A person can hold several membership rows for one project: compare project ids.
         member_projects = {
-            m.project_id for m in projects_contract.list_active_memberships(db, user_id=user_id, on_date=day)
+            m.project_id for m in projects_contract.list_active_memberships(db, user_id=user_id, on_date=business_date(at))
         }
         candidates = resource_projects & member_projects
+        if candidates:
+            candidates -= projects_contract.list_revoked_project_ids(db, user_id=user_id, kind=kind, ref=ref, at=at)
         if len(candidates) == 1:
             return next(iter(candidates)), MatchStatus.MATCHED.value
         return None, (MatchStatus.AMBIGUOUS if candidates else MatchStatus.NEEDS_PROJECT).value
@@ -692,6 +699,7 @@ class IntegrationsService:
         if row is None or row.user_id != actor.id:
             # Someone else's evidence looks exactly like missing evidence.
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Evidence not found.")
+        old = {"old_project_id": row.project_id, "old_status": row.match_status}
         if payload.dismiss:
             row.project_id, row.match_status = None, MatchStatus.DISMISSED.value
         elif payload.internal:
@@ -706,7 +714,31 @@ class IntegrationsService:
                     f"You can only assign evidence to a project you were a member of on {day.isoformat()}.",
                     metadata={"activity_id": row.id, "project_id": payload.project_id},
                 )
+            if row.source in _SOURCE_RULES and payload.project_id in projects_contract.list_revoked_project_ids(
+                db, user_id=actor.id, kind=_SOURCE_RULES[row.source][0], ref=row.resource_ref, at=_as_utc(row.occurred_at)
+            ):
+                self._deny(
+                    db,
+                    actor,
+                    ctx,
+                    f"Your access to {row.resource_ref} for this project had ended before this activity, so it cannot "
+                    "be placed there. Choose another project or Internal, or ask the project manager.",
+                    metadata={"activity_id": row.id, "project_id": payload.project_id},
+                )
             row.project_id, row.match_status = payload.project_id, MatchStatus.MATCHED.value
+        identity_contract.record_audit_log(  # never the title or the resource: they are private to the employee
+            db,
+            event_type="evidence.assigned",
+            status="success",
+            detail=f"Own {row.source} activity set to {row.match_status}",
+            actor_user_id=actor.id,
+            actor_email=actor.email,
+            target_user_id=actor.id,
+            ip_address=ctx.ip_address,
+            user_agent=ctx.user_agent,
+            metadata_json={"activity_id": row.id, "source": row.source, "project_id": row.project_id,
+                           "status": row.match_status, **old},
+        )
         db.commit()
         db.refresh(row)
         return _evidence_out(row)

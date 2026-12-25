@@ -64,6 +64,7 @@ class EvidenceItem:
     status_from: str | None = None
     status_to: str | None = None
     role: str | None = None  # Jira: actor | assignee | both (None behaves as both)
+    access_until: datetime | None = None  # Jira: when IT revoked the access after this move, which ends its window
 
 
 @dataclass(frozen=True)
@@ -200,6 +201,9 @@ def build_suggestions(
     for opening, close, close_id in _jira_windows([i for i in items if i.kind == "issue_transition"]):
         project_id, start = opening.project_id, _local(opening.start)
         end = close or now  # closed and unclosed windows follow the same per-day rule below
+        # shortcut: stays cut after a new grant until the issue is moved to In Progress again, reopen it if that matters.
+        if opening.access_until:  # later moves are not matched, so the window would never close (US31)
+            end = min(end, _local(opening.access_until))
         blocks.append((start, end, project_id))
         day = start.date()
         while day <= end.date():

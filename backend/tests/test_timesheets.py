@@ -462,3 +462,42 @@ def test_evidence_without_hours_is_explained(test_env, maya):
     assert locked["evidence_notes"][late.id] == "locked"
     assert [(ln["id"], ln["hours"]) for g in locked["groups"] for ln in g["lines"]] == before  # explained, not changed
     db.close()
+
+
+@pytest.mark.parametrize("answer,left", [
+    ({"status": "confirmed"}, ("confirmed", 6)), ({"hours": 3}, ("edited", 3)), ({"status": "removed"}, ("removed", 6)),
+])
+def test_answering_one_day_of_a_jira_block_keeps_the_other_days(test_env, maya, answer, left):
+    client, headers, ids = maya
+    db, maya_id = maya_db(test_env)
+    nova = ids["TECH-NOVA"]
+    db.add_all([
+        log(maya_id, nova, "issue_transition", WED, "09:00", key="NOVA-9", status_to="In Progress"),
+        log(maya_id, nova, "issue_transition", FRI, "17:00", key="NOVA-9", status_from="In Progress", status_to="Done"),
+    ])
+    db.commit()
+    db.close()
+    sheet = open_week(client, headers)
+    (wednesday,), thursday, friday = (lines_on(sheet, d) for d in (WED, THU, FRI))
+    assert len(thursday) == len(friday) == 1 and wednesday["hours"] == 6
+    resp = client.patch(f"/api/timesheets/lines/{wednesday['id']}", headers=headers, json=answer)
+    assert resp.status_code == 200, resp.text
+    for _ in range(2):
+        sheet = open_week(client, headers)
+        assert [(ln["id"], ln["status"], ln["hours"]) for ln in lines_on(sheet, WED)] == [(wednesday["id"], *left)]
+        assert (lines_on(sheet, THU), lines_on(sheet, FRI)) == (thursday, friday)
+
+
+def test_confirmed_meeting_whose_day_changes_is_not_suggested_twice(test_env, maya):
+    client, headers, ids = maya
+    db, maya_id = maya_db(test_env)
+    meeting = log(maya_id, ids["TECH-NOVA"], "meeting", WED, "10:00", end="11:00", response="accepted")
+    db.add(meeting)
+    db.commit()
+    (line,) = lines_on(open_week(client, headers), WED)
+    assert client.patch(f"/api/timesheets/lines/{line['id']}", headers=headers, json={"status": "confirmed"}).status_code == 200
+    meeting.occurred_at, meeting.ends_at = at(THU, "10:00"), at(THU, "11:00")
+    db.commit()
+    db.close()
+    sheet = open_week(client, headers)
+    assert [ln["id"] for ln in lines_on(sheet, WED)] == [line["id"]] and lines_on(sheet, THU) == []

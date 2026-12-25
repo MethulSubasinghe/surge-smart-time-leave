@@ -73,6 +73,22 @@ class RequestContext:
     user_agent: str = ""
 
 
+def _audited_profile(user: User, department_code: str) -> dict:
+    """The fields HR can edit, as the audit log keeps them."""
+    start, end = user.contract_start_date, user.contract_end_date
+    return {
+        "full_name": user.full_name,
+        "job_title": user.job_title,
+        "department": department_code,
+        "role": user.role,
+        "employment_type": user.employment_type,
+        "weekly_capacity_hours": user.weekly_capacity_hours,
+        "paid_leave_eligible": user.paid_leave_eligible,
+        "contract_start_date": start.isoformat() if start else None,
+        "contract_end_date": end.isoformat() if end else None,
+    }
+
+
 class IdentityService:
     """
     Core business logic for Surge's Identity, Hierarchy, Security, RBAC, and PM Elevation module.
@@ -820,6 +836,7 @@ class IdentityService:
         old_department_id = user.department_id
         old_role = user.role
         target_dept = user.department
+        before = _audited_profile(user, target_dept.code)
         if payload.department_code is not None:
             found_dept = identity_repo.get_department_by_code(db, payload.department_code.value)
             if found_dept is None:
@@ -873,6 +890,8 @@ class IdentityService:
             if target_dept.id != old_department_id:
                 self._sync_department_employee_managers(db, target_dept.id)
 
+        after = _audited_profile(user, target_dept.code)
+        changed = [k for k in after if after[k] != before[k]]
         identity_repo.add_audit_log(
             db,
             event_type="user.updated",
@@ -888,6 +907,8 @@ class IdentityService:
                 "role": user.role,
                 "employment_type": user.employment_type,
                 "weekly_capacity_hours": user.weekly_capacity_hours,
+                "old": {k: before[k] for k in changed},
+                "new": {k: after[k] for k in changed},
             },
         )
         db.commit()

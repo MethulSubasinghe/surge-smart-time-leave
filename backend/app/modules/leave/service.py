@@ -172,6 +172,15 @@ def _holiday_out(h: LeaveHoliday) -> HolidayOut:
     return HolidayOut(id=h.id, day=h.day, name=h.name)
 
 
+def _request_state(request: LeaveRequest, rows: list[LeaveRequestDay]) -> dict:
+    """What the audit log keeps of a request."""
+    return {
+        "status": request.status,
+        "hours": float(sum(r.paid_hours + r.unpaid_hours for r in rows)),
+        "unpaid_hours": float(sum(r.unpaid_hours for r in rows)),
+    }
+
+
 class LeaveService:
     """Leave types, policies, holidays, adjustments and balances (US03, US04); requests (US05, US06, US11, US12, US14)."""
 
@@ -407,6 +416,9 @@ class LeaveService:
         if not leave_type.balance_limited:
             raise _unprocessable("Only a type with a yearly balance can be adjusted.")
         leave_repo.lock_account(db, payload.user_id)
+        old_total = float(sum(
+            a.hours for a in leave_repo.list_adjustments(db, user_id=payload.user_id, year=payload.year)
+            if a.type_id == leave_type.id))
         adjustment = LeaveAdjustment(**payload.model_dump(), created_by_user_id=actor.id)
         db.add(adjustment)
         # The reason may be personal, so it stays on the adjustment and out of the audit log.
@@ -414,7 +426,8 @@ class LeaveService:
             db, actor, ctx, "leave.balance_adjusted",
             f"{leave_type.name} {payload.year} adjusted by {payload.hours:+}h.",
             target_user_id=payload.user_id,
-            metadata={"type_code": leave_type.code, "year": payload.year, "hours": float(payload.hours)},
+            metadata={"type_code": leave_type.code, "year": payload.year, "hours": float(payload.hours),
+                      "old_adjustment_total": old_total, "new_adjustment_total": old_total + float(payload.hours)},
         )
         db.commit()
         return self._adjustment_out(db, adjustment)
@@ -704,16 +717,15 @@ class LeaveService:
 
     def _audit_request(
         self, db: Session, actor: UserSummaryDTO | None, ctx: RequestContext, event_type: str, what: str,
-        request: LeaveRequest, rows: list[LeaveRequestDay],
+        request: LeaveRequest, rows: list[LeaveRequestDay], *, old: dict | None = None,
     ) -> None:
         """Dates and hours only: never the type or a reason."""
         start, end = rows[0].day.isoformat(), rows[-1].day.isoformat()
         self._audit(
             db, actor, ctx, event_type, f"{what}: {start} to {end}.", target_user_id=request.user_id,
             metadata={
-                "request_id": request.id, "start_date": start, "end_date": end, "status": request.status,
-                "hours": float(sum(r.paid_hours + r.unpaid_hours for r in rows)),
-                "unpaid_hours": float(sum(r.unpaid_hours for r in rows)),
+                "request_id": request.id, "start_date": start, "end_date": end, **_request_state(request, rows),
+                **({"old": old} if old else {}),
             },
         )
 
@@ -929,6 +941,7 @@ class LeaveService:
         remove_days: set[date] | None, reason: str,
     ) -> LeavePeriod:
         request, rows = leave_repo.get_request(db, request_id), leave_repo.list_days(db, request_id=request_id)
+        old = _request_state(request, rows)
         if remove_days is None:
             what = "Leave cancelled by HR"
             if request.status == LeaveRequestStatus.CANCELLATION_REQUESTED.value:
@@ -958,7 +971,7 @@ class LeaveService:
             if exception := leave_repo.get_exception(db, request_id=request_id):
                 exception.hours = sum(r.unpaid_hours for r in rows)
         request.decision_reason = reason
-        self._audit_request(db, actor, ctx, "leave.corrected", what, request, rows)
+        self._audit_request(db, actor, ctx, "leave.corrected", what, request, rows, old=old)
         db.flush()  # the caller reads the leave again before it commits
         left = frozenset(r.day for r in rows if r.start_time) if remove_days is not None else frozenset()
         return LeavePeriod(request.id, request.user_id, rows[0].day, rows[-1].day, left)

@@ -7,20 +7,22 @@ module instead of touching projects repositories/tables directly.
 
 from collections.abc import Collection
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 from sqlalchemy.orm import Session
 
 from app.modules.identity.service import RequestContext
 from app.modules.projects.models import (
+    AccessRequestStatus,
+    AccessRequestType,
     ExternalIdentityStatus,
     Project,
     ProjectMembership,
     ProjectStatus,
 )
 from app.modules.projects.repository import project_repo
-from app.modules.projects.service import project_service
+from app.modules.projects.service import last_access_decision, project_service
 
 
 @dataclass(frozen=True)
@@ -54,6 +56,14 @@ class AllocationDTO:
     user_id: str
     week_start: date
     hours: Decimal
+
+
+@dataclass(frozen=True)
+class AccessRevocationDTO:
+    project_id: str
+    kind: str
+    ref: str  # normalised
+    revoked_at: datetime  # UTC
 
 
 def _summary(project: Project) -> ProjectSummaryDTO:
@@ -144,10 +154,39 @@ class ProjectsContract:
     ) -> list[ProjectSummaryDTO]:
         """Projects that have an active resource matching (kind, ref); ref is normalised."""
         result: list[ProjectSummaryDTO] = []
-        for resource in project_repo.list_active_resources_by_ref(db, kind=kind, ref=ref):
+        for resource in project_repo.list_resources_by_ref(db, kind=kind, ref=ref):
             project = project_repo.get_by_id(db, resource.project_id)
             if project is not None:
                 result.append(_summary(project))
+        return result
+
+    def list_revoked_project_ids(
+        self, db: Session, *, user_id: str, kind: str, ref: str, at: datetime
+    ) -> set[str]:
+        """
+        Projects whose resource this person had no access to at that (aware) moment: IT's last approved decision
+        before it was a revoke. Nobody is listed without one, so people who never had a request are not affected.
+        """
+        result = set()
+        for resource in project_repo.list_resources_by_ref(db, kind=kind, ref=ref, include_retired=True):
+            rows = project_repo.list_access_requests(db, resource_id=resource.id, target_user_id=user_id)
+            last = last_access_decision(rows, before=at)
+            if last is not None and last.type == AccessRequestType.REVOKE.value:
+                result.add(resource.project_id)
+        return result
+
+    def list_access_revocations(self, db: Session, *, user_id: str) -> list[AccessRevocationDTO]:
+        """Every revoke IT approved for this person, also when access was granted again later."""
+        result = []
+        for r in project_repo.list_access_requests(
+            db, target_user_id=user_id, status=AccessRequestStatus.APPROVED.value
+        ):
+            if r.type == AccessRequestType.REVOKE.value:
+                resource, at = project_repo.get_resource(db, r.resource_id), r.reviewed_at
+                result.append(AccessRevocationDTO(
+                    project_id=r.project_id, kind=resource.kind, ref=resource.ref,
+                    revoked_at=at if at.tzinfo else at.replace(tzinfo=timezone.utc),  # naive on SQLite
+                ))
         return result
 
     def find_user_by_external_handle(
