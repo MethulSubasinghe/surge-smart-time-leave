@@ -13,13 +13,14 @@ class ManualLineRequest(BaseModel):
     type: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=64)]
     day: date
     hours: Decimal = Field(..., gt=0, le=24)
-    note: str = Field(default="", max_length=500)
+    note: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ""
+    overtime: bool = False  # outside the normal day limit; the note is then the required reason (US36)
 
 
 class LineUpdateRequest(BaseModel):
     hours: Decimal | None = Field(default=None, ge=0, le=24)
     status: Literal["confirmed", "removed"] | None = None
-    note: str | None = Field(default=None, max_length=500)
+    note: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] | None = None
 
 
 class SubmitRequest(BaseModel):
@@ -80,6 +81,7 @@ class LineOut(BaseModel):
     note: str
     evidence_ids: list[str]
     flags: list[str]
+    overtime: bool
 
 
 class TimeOffOut(BaseModel):
@@ -95,8 +97,9 @@ class TimeOffOut(BaseModel):
 class DayOut(BaseModel):
     day: date
     cap_hours: float  # what is left for work after leave and holidays
-    total_hours: float
+    total_hours: float  # normal hours only, so total_hours > cap_hours always means a day to fix
     unassigned_hours: float
+    overtime_hours: float
 
 
 class GroupOut(BaseModel):
@@ -106,7 +109,10 @@ class GroupOut(BaseModel):
 
 
 class ProjectHoursOut(BaseModel):
-    """Allocated versus actual on one project: every project with an allocation or with counted hours."""
+    """
+    Allocated versus actual on one project: every project with an allocation or with counted hours.
+    actual_hours includes overtime: it is work on that project too.
+    """
 
     project_id: str
     project_code: str
@@ -123,6 +129,8 @@ class TimesheetOut(BaseModel):
     status: TimesheetStatus
     submitted_at: datetime | None
     return_reason: str
+    normal_hours: float  # the week, without overtime
+    overtime_hours: float
     days: list[DayOut]
     groups: list[GroupOut]
     allocations: list[ProjectHoursOut]
@@ -141,11 +149,14 @@ class ApprovalLineOut(BaseModel):
     source_label: str  # from activity | from app activity | edited (was Xh) | manual
     note: str
     flags: list[str]
+    overtime: bool
 
 
 class ApprovalGroupOut(BaseModel):
     project_id: str | None  # None = Internal
     name: str
+    normal_hours: float
+    overtime_hours: float
     lines: list[ApprovalLineOut]
 
 

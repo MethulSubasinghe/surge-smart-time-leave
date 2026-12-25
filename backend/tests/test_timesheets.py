@@ -107,7 +107,7 @@ def test_golden_tuesday_and_idempotent_open(maya):
         ("github", "development", 1.25, ["estimate"]),
     ])
     assert day_of(sheet, TUE) == {"day": TUE.isoformat(), "cap_hours": 6.0, "total_hours": 5.25,
-                                  "unassigned_hours": 0.75}
+                                  "unassigned_hours": 0.75, "overtime_hours": 0.0}
     assert day_of(sheet, WEEK)["cap_hours"] == 0  # Saturday
     assert "detail" not in str(sheet) and "private title" not in str(sheet)
 

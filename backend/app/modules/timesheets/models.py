@@ -84,7 +84,7 @@ class TimesheetLine(Base):
     was_hours: Mapped[Decimal | None] = mapped_column(Numeric(5, 2), nullable=True)  # original suggestion
     note: Mapped[str] = mapped_column(String(500), default="", nullable=False)
     evidence_ids: Mapped[list] = mapped_column(JSONDocument, default=list, nullable=False)
-    flags: Mapped[list] = mapped_column(JSONDocument, default=list, nullable=False)
+    flags: Mapped[list] = mapped_column(JSONDocument, default=list, nullable=False)  # suggestion flags, or ["overtime"]
 
 
 class GroupApproval(Base):

@@ -19,6 +19,7 @@ from app.modules.leave.models import LeaveCancellation, LeavePaidException, Leav
 from app.modules.leave.repository import leave_repo
 from app.modules.leave.service import leave_service
 from app.modules.notifications.models import Notification
+from app.modules.projects.repository import project_repo
 from app.modules.timesheets import service as timesheets
 from app.modules.timesheets.models import GroupApproval, LeaveEntry, Timesheet
 from app.modules.timesheets.repository import timesheet_repo
@@ -173,6 +174,9 @@ def test_us12_a_cancellation_follows_the_current_approver(env):
     r = take(env, DANIEL, JAN)
     cancel(env, r)
     _replace_sarah(env)
+    env.waiting(ALEX)
+    env.db.expire_all()
+    assert env.db.query(LeaveCancellation).one().approver_id == env.uid(ALEX)
     (row,) = env.client.get("/api/leave/requests", headers=env.h(NADIA)).json()
     assert (row["approver_name"], row["approver_active"]) == ("Sarah Chen", True)  # she approved the leave
     assert env.mine(DANIEL)[0]["cancellation"]["approver_name"] == "Alex Rivera"
@@ -364,6 +368,16 @@ def test_us12_a_correction_in_an_open_week_tells_managers_who_planned_hours(env)
     assert len(env.notes(ALEX, "timesheets.leave_corrected")) == 2  # one for each correction
     assert "12h more" in env.notes(ALEX, "timesheets.leave_corrected")[0]["message"] + env.notes(
         ALEX, "timesheets.leave_corrected")[1]["message"]
+
+
+def test_us12_the_manager_of_a_closed_project_is_not_told(env):
+    env.join("TECH-NOVA", DANIEL, planned=20)
+    r = take(env, DANIEL, JAN)
+    project_repo.get_by_code(env.db, "TECH-NOVA").status = "closed"
+    env.db.commit()
+    cancel(env, r)
+    assert decide(env, r, True).status_code == 200
+    assert env.notes(ALEX, "leave.hours_freed") == []
 
 
 def test_us12_a_returned_and_an_open_week_make_one_message(env):

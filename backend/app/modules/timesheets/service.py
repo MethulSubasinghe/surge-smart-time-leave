@@ -53,6 +53,8 @@ from app.modules.timesheets.suggestions import DaySuggestion, EvidenceItem, Sugg
 
 QUARTER = Decimal("0.25")
 DEFAULT_VARIANCE_HOURS, DEFAULT_VARIANCE_PERCENT = Decimal(4), 20  # until HR changes them (US33)
+MAX_DAY_HOURS = Decimal(12)  # normal hours plus overtime on one day (US36)
+OVERTIME = "overtime"  # the flag of an overtime line
 EDITABLE = {TimesheetStatus.DRAFT.value, TimesheetStatus.RETURNED.value}
 
 
@@ -85,12 +87,36 @@ def _counts(ln: TimesheetLine) -> bool:
     return ln.status != LineStatus.REMOVED.value and not unanswered
 
 
-def _day_totals(lines: list[TimesheetLine]) -> dict[date, Decimal]:
+def _is_overtime(ln: TimesheetLine) -> bool:
+    return OVERTIME in (ln.flags or [])
+
+
+def _day_totals(lines: list[TimesheetLine], *, overtime: bool = False) -> dict[date, Decimal]:
+    """Normal hours per day, or the overtime hours: never both together."""
     totals: dict[date, Decimal] = {}
     for ln in lines:
-        if _counts(ln):
+        if _counts(ln) and _is_overtime(ln) == overtime:
             totals[ln.day] = totals.get(ln.day, Decimal(0)) + ln.hours
     return totals
+
+
+def _week_hours(lines: list[TimesheetLine]) -> dict[str, float]:
+    return {"normal_hours": float(sum(_day_totals(lines).values())),
+            "overtime_hours": float(sum(_day_totals(lines, overtime=True).values()))}
+
+
+def _overtime_day_limit(day: date, cap: Decimal, time_off: list[TimeOff]) -> Decimal:
+    """
+    Most normal hours plus overtime on a day with overtime: 12h less approved leave, and 0 when leave takes the
+    whole day. A holiday takes nothing off: someone who works on it records all of it as overtime.
+    """
+    leave = sum((o.hours for o in time_off if o.day == day and o.kind == "leave"), Decimal(0))
+    return Decimal(0) if leave and not cap else max(MAX_DAY_HOURS - leave, Decimal(0))
+
+
+def _check_overtime_reason(note: str) -> None:
+    if len(note) < 3:
+        raise _unprocessable("Overtime needs a reason in the note, at least 3 characters.")
 
 
 def _unprocessable(detail) -> HTTPException:
@@ -110,6 +136,7 @@ def _line_out(ln: TimesheetLine) -> LineOut:
         note=ln.note,
         evidence_ids=list(ln.evidence_ids or []),
         flags=list(ln.flags or []),
+        overtime=_is_overtime(ln),
     )
 
 
@@ -314,14 +341,33 @@ class TimesheetService:
 
     def _check_cap(
         self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, time_off: list[TimeOff], day: date, hours: Decimal,
-        *, exclude: str | None = None,
+        *, overtime: bool, exclude: str | None = None,
     ) -> None:
+        """Whether these hours still fit on the day, as normal hours or as overtime."""
         lines = [ln for ln in timesheet_repo.list_lines(db, timesheet_id=sheet.id) if ln.id != exclude]
-        total = _day_totals(lines).get(day, Decimal(0)) + hours
+        total = _day_totals(lines).get(day, Decimal(0))
+        extra = _day_totals(lines, overtime=True).get(day, Decimal(0))
         cap = week_limits(actor.weekly_capacity_hours, sheet.week_start, time_off)[day]
-        if total > cap:
-            why = " after leave or a holiday" if any(o.day == day for o in time_off) else ""
-            raise _unprocessable(f"{day.isoformat()} would total {total:g}h, over its {float(cap):g}h cap{why}.")
+        if overtime:
+            extra += hours
+        else:
+            total += hours
+            if total > cap:
+                why = " after leave or a holiday" if any(o.day == day for o in time_off) else ""
+                raise _unprocessable(f"{day.isoformat()} would total {total:g}h, over its {float(cap):g}h cap{why}.")
+        if not extra:
+            return  # without overtime only the normal limit applies
+        limit = _overtime_day_limit(day, cap, time_off)
+        if not limit:
+            raise _unprocessable(f"{day.isoformat()} is a full day of approved leave, so it cannot have overtime.")
+        if total + extra > limit:
+            why = " after leave" if limit < MAX_DAY_HOURS else ""
+            raise _unprocessable(f"{day.isoformat()} would total {float(total + extra):g}h with overtime, "
+                                 f"over the {float(limit):g}h limit for one day{why}.")
+
+    def _deny_intern_overtime(self, db: Session, actor: UserSummaryDTO, ctx: RequestContext) -> None:
+        if actor.is_intern:
+            self._deny(db, actor, ctx, "Interns cannot record overtime.")
 
     # ---------- Read ----------
 
@@ -447,12 +493,13 @@ class TimesheetService:
         self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, time_off: list[TimeOff], *, synced: bool = False
     ) -> TimesheetOut:
         lines = timesheet_repo.list_lines(db, timesheet_id=sheet.id)
-        totals = _day_totals(lines)
+        totals, overtime = _day_totals(lines), _day_totals(lines, overtime=True)
         days = []
         for day, cap in week_limits(actor.weekly_capacity_hours, sheet.week_start, time_off).items():
             total = totals.get(day, Decimal(0))
             days.append(DayOut(day=day, cap_hours=float(cap), total_hours=float(total),
-                               unassigned_hours=float(max(cap - total, Decimal(0)))))
+                               unassigned_hours=float(max(cap - total, Decimal(0))),
+                               overtime_hours=float(overtime.get(day, 0))))
 
         groups = [GroupOut(project_id=p, name=name, lines=[_line_out(ln) for ln in group_lines])
                   for p, name, group_lines in _grouped(db, lines)]
@@ -464,6 +511,7 @@ class TimesheetService:
             status=TimesheetStatus(sheet.status),
             submitted_at=sheet.submitted_at,
             return_reason=sheet.return_reason,
+            **_week_hours(lines),
             days=days,
             groups=groups,
             allocations=_project_hours(db, sheet, lines),
@@ -478,13 +526,16 @@ class TimesheetService:
     ) -> TimesheetOut:
         actor = self._get_actor_summary(db, actor_user_id)
         sheet = self._editable_sheet(db, actor, timesheet_id)
+        if payload.overtime:
+            self._deny_intern_overtime(db, actor, ctx)
+            _check_overtime_reason(payload.note)
         if payload.day not in _week_days(sheet.week_start):
             raise _unprocessable("The day is outside this timesheet's week.")
         if payload.day > business_today():
             raise _unprocessable("Future days cannot be logged yet.")
         self._check_hours(payload.hours)
         time_off = _time_off(db, actor, sheet)
-        self._check_cap(db, actor, sheet, time_off, payload.day, payload.hours)
+        self._check_cap(db, actor, sheet, time_off, payload.day, payload.hours, overtime=payload.overtime)
         if payload.project_id and not projects_contract.is_member(
             db, user_id=actor.id, project_id=payload.project_id, on_date=payload.day
         ):
@@ -498,13 +549,15 @@ class TimesheetService:
             source=LineSource.MANUAL.value,
             status=LineStatus.CONFIRMED.value,
             note=payload.note,
+            flags=[OVERTIME] if payload.overtime else [],
         )
         timesheet_repo.add(db, line)
         self._audit(db, actor, ctx, "timesheet.line_added", sheet,
-                    f"Added {payload.hours:g}h of {line.type} on {payload.day.isoformat()} "
+                    f"Added {payload.hours:g}h of {line.type}{' overtime' if payload.overtime else ''} on {payload.day.isoformat()} "
                     f"to {_group_label(db, payload.project_id)}", {
             "timesheet_id": sheet.id, "line_id": line.id, "day": payload.day.isoformat(),
             "project_id": payload.project_id, "hours": str(payload.hours),
+            **({"overtime": True} if payload.overtime else {}),
         })
         db.commit()
         return self._serialize(db, actor, sheet, time_off)
@@ -518,9 +571,15 @@ class TimesheetService:
         if line is None or sheet is None or sheet.user_id != actor.id:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Line not found.")
         self._editable_sheet(db, actor, sheet.id)
+        db.expire(line)  # another request may have changed or deleted it before the lock
+        if (line := timesheet_repo.get_line(db, line_id)) is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Line not found.")
 
         if line.status == LineStatus.REMOVED.value and payload.hours is not None and payload.status != "confirmed":
             raise _unprocessable("Restore the line first.")
+        overtime = _is_overtime(line)
+        if overtime and payload.note is not None:
+            _check_overtime_reason(payload.note)
         hours = line.hours if payload.hours is None else payload.hours
         self._check_hours(hours)
         old_counted = line.hours if _counts(line) else Decimal(0)
@@ -536,7 +595,9 @@ class TimesheetService:
             new_status = line.status
         time_off = _time_off(db, actor, sheet)
         if new_status != LineStatus.REMOVED.value and hours > old_counted:  # cutting hours never needs the cap check
-            self._check_cap(db, actor, sheet, time_off, line.day, hours, exclude=line.id)
+            if overtime:
+                self._deny_intern_overtime(db, actor, ctx)
+            self._check_cap(db, actor, sheet, time_off, line.day, hours, overtime=overtime, exclude=line.id)
 
         line.hours, line.status = hours, new_status
         if payload.note is not None:
@@ -557,7 +618,7 @@ class TimesheetService:
         if sheet.week_start > business_today():
             raise _unprocessable("This week has not started yet.")
         lines = timesheet_repo.list_lines(db, timesheet_id=sheet.id)
-        totals = _day_totals(lines)
+        totals, overtime = _day_totals(lines), _day_totals(lines, overtime=True)
 
         problems: dict[date, set[str]] = {}
         for ln in lines:
@@ -573,6 +634,12 @@ class TimesheetService:
                 problems.setdefault(day, set()).add("over_cap")
             elif total < cap and not payload.acknowledge_under_cap:
                 problems.setdefault(day, set()).add("unassigned")
+            if extra := overtime.get(day):  # checked again: leave or suggestions may have come after the line
+                limit = _overtime_day_limit(day, cap, time_off)
+                if not limit:
+                    problems.setdefault(day, set()).add("overtime_on_leave")
+                elif total + extra > limit:
+                    problems.setdefault(day, set()).add("over_total")
 
         limits = _variance_setting(db)
         planned = [p for p in _project_hours(db, sheet, lines) if p.allocated_hours is not None]
@@ -587,6 +654,11 @@ class TimesheetService:
                 messages.append("Fix the flagged days before submitting: answer every 'did you attend?' line, "
                                 "keep each day within its cap, and place Unassigned hours "
                                 "(or acknowledge a short day).")
+            flags = set().union(*problems.values())
+            if "overtime_on_leave" in flags:
+                messages.append("Remove the overtime on a full day of approved leave.")
+            if "over_total" in flags:
+                messages.append(f"Keep normal hours plus overtime within {MAX_DAY_HOURS}h a day, less any leave.")
             if missing:
                 messages.append("Give a reason for each project whose hours differ from its allocation.")
             for day in leave_changed:
@@ -706,9 +778,9 @@ class TimesheetService:
                  if ln.status != LineStatus.REMOVED.value
                  and (step.project_id is None or ln.project_id == step.project_id)]
         groups = [
-            ApprovalGroupOut(project_id=p, name=name, lines=[
+            ApprovalGroupOut(project_id=p, name=name, **_week_hours(group_lines), lines=[
                 ApprovalLineOut(day=ln.day, type=ln.type, hours=float(ln.hours), source_label=_source_label(ln),
-                                note=ln.note, flags=list(ln.flags or []))
+                                note=ln.note, flags=list(ln.flags or []), overtime=_is_overtime(ln))
                 for ln in group_lines
             ])
             for p, name, group_lines in _grouped(db, lines) if group_lines

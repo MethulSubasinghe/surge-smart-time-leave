@@ -10,7 +10,7 @@ from datetime import date
 
 from sqlalchemy.orm import Session
 
-from app.modules.identity.models import DepartmentCode, DepartmentKind, UserRole
+from app.modules.identity.models import DepartmentCode, DepartmentKind, EmploymentType, UserRole
 from app.modules.identity.repository import identity_repo
 
 
@@ -53,6 +53,10 @@ class UserSummaryDTO:
     @property
     def is_hr_manager(self) -> bool:
         return self.is_hr and self.role == UserRole.MANAGER.value
+
+    @property
+    def is_intern(self) -> bool:
+        return self.employment_type == EmploymentType.INTERN.value
 
 
 @dataclass(frozen=True)

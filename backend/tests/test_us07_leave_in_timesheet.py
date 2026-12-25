@@ -153,7 +153,8 @@ def test_us07_open_sheet_follows_approved_leave(env):
     sheet = sheet_of(env)
     assert sheet["time_off"] == [{"day": WED.isoformat(), "kind": "leave", "hours": 3.0, **MORNING}]
     assert day_of(sheet, WED) == {
-        "day": WED.isoformat(), "cap_hours": 3.0, "total_hours": 1.0, "unassigned_hours": 2.0}
+        "day": WED.isoformat(), "cap_hours": 3.0, "total_hours": 1.0, "unassigned_hours": 2.0,
+        "overtime_hours": 0.0}
     assert [ln["evidence_ids"] for ln in lines_on(sheet, WED)] == [[after]]
     assert sheet["evidence_notes"][in_leave] == "on_leave"
     assert env.db.query(LeaveEntry).count() == 0  # nothing is copied while the sheet is open (D3)
