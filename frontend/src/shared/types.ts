@@ -484,6 +484,67 @@ export interface EvidencePresence {
   projects: { project_id: string; project_code: string; days: { day: string; has_evidence: boolean }[] }[];
 }
 
+// ---------- Leave (leave/schemas.py) ----------
+
+export interface LeaveType {
+  id: string;
+  code: string;
+  name: string;
+  is_paid: boolean;
+  balance_limited: boolean;
+  request_limit_hours: number | null; // for a 40h week
+  is_active: boolean;
+}
+
+// HR only, in order of effective_from.
+export interface LeavePolicy {
+  id: string;
+  type_id: string;
+  hours_per_year: number; // for a 40h week
+  effective_from: string;
+  created_by_name: string | null; // null = system default
+  created_at: string;
+}
+
+export interface Holiday {
+  id: string;
+  day: string;
+  name: string;
+}
+
+// HR only.
+export interface LeaveAdjustment {
+  id: string;
+  user_id: string;
+  user_name: string;
+  type_id: string;
+  year: number;
+  hours: number; // this person's own hours, not for a 40h week
+  reason: string;
+  created_by_name: string;
+  created_at: string;
+}
+
+export interface LeaveBalance {
+  type_id: string;
+  type_code: string;
+  type_name: string;
+  is_active: boolean;
+  entitlement_hours: number;
+  adjustment_hours: number;
+  used_hours: number;
+  pending_hours: number;
+  available_hours: number; // pending already taken off
+}
+
+export interface LeaveBalances {
+  user_id: string;
+  user_name: string;
+  year: number;
+  paid_leave_eligible: boolean;
+  balances: LeaveBalance[];
+}
+
 // ---------- Notifications (notifications/schemas.py) ----------
 
 export interface Notification {

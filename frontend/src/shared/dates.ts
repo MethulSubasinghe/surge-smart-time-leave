@@ -19,3 +19,9 @@ export const dayLabel = (iso: string) =>
   new Date(iso).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", timeZone: "UTC" });
 export const dateLabel = (iso: string) =>
   new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+export const thisAndNextYear = () => {
+  const year = Number(todayInColombo().slice(0, 4));
+  return [year, year + 1];
+};
+export const fullDateLabel = (iso: string) =>
+  new Date(iso).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });

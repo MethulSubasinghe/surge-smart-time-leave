@@ -3,6 +3,7 @@ import { AccessRequestsPage } from "./features/access/AccessRequestsPage";
 import { ApprovalsPage } from "./features/approvals/ApprovalsPage";
 import { AuthProvider, useAuth } from "./features/auth/AuthContext";
 import { LoginPage } from "./features/auth/LoginPage";
+import { LeavePage } from "./features/leave/LeavePage";
 import { OverviewPage } from "./features/overview/OverviewPage";
 import { PlanningPage } from "./features/planning/PlanningPage";
 import { ProjectsPage } from "./features/projects/ProjectsPage";
@@ -47,6 +48,7 @@ const AuthenticatedShell: React.FC = () => {
       {activeTab === "users" && <UserManagementPage />}
       {activeTab === "projects" && <ProjectsPage />}
       {activeTab === "timesheet" && <MyTimesheetPage />}
+      {activeTab === "leave" && <LeavePage />}
       {activeTab === "approvals" && <ApprovalsPage />}
       {activeTab === "planning" && <PlanningPage />}
       {activeTab === "access_requests" && <AccessRequestsPage />}

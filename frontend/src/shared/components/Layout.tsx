@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Bell,
+  CalendarDays,
   CalendarRange,
   ChevronDown,
   ClipboardCheck,
@@ -24,6 +25,7 @@ export type NavTab =
   | "users"
   | "projects"
   | "timesheet"
+  | "leave"
   | "approvals"
   | "planning"
   | "access_requests"
@@ -63,12 +65,6 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
       visible: true,
     },
     {
-      id: "users",
-      label: caps.can_manage_users ? "User Portal" : "Department Roster",
-      icon: <Users className="w-4 h-4" />,
-      visible: canSeeDirectory,
-    },
-    {
       id: "projects",
       label: caps.can_approve_projects ? "Project Approvals" : "Projects",
       icon: <FolderKanban className="w-4 h-4" />,
@@ -81,12 +77,19 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
       // No capability for this yet: everyone but Leadership keeps a weekly timesheet.
       visible: user.role !== "leadership",
     },
+    { id: "leave", label: "Leave", icon: <CalendarDays className="w-4 h-4" />, visible: true },
     {
       id: "approvals",
       label: "Approvals",
       icon: <ClipboardCheck className="w-4 h-4" />,
       // Role-based like the timesheet tab: PMs, sector managers and Leadership approve.
       visible: user.role !== "employee",
+    },
+    {
+      id: "users",
+      label: caps.can_manage_users ? "User Portal" : "Department Roster",
+      icon: <Users className="w-4 h-4" />,
+      visible: canSeeDirectory,
     },
     { id: "planning", label: "Planning", icon: <CalendarRange className="w-4 h-4" />, visible: caps.can_view_projects },
     {
