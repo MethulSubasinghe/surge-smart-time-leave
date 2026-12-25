@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { useAuth } from "../../features/auth/AuthContext";
 import { apiRequest } from "../api/client";
+import { withReadableDates } from "../dates";
 import type { Notification } from "../types";
 import { SurgeLogo } from "./SurgeLogo";
 
@@ -381,7 +382,7 @@ const NotificationBell: React.FC<{ onOpenLink: (link: string) => void }> = ({ on
                     <span className="flex items-start gap-2">
                       {!n.read_at && <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-[#E91D27]" />}
                       <span>
-                        {n.message}
+                        {withReadableDates(n.message)}
                         {!n.read_at && <span className="sr-only"> (unread)</span>}
                         <span className="block mt-0.5 text-[11px] font-normal text-neutral-400">
                           {new Date(n.created_at).toLocaleString()}

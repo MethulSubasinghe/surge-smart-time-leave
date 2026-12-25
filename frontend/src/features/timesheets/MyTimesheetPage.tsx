@@ -3,8 +3,9 @@ import { Clock, Plus, Send, Upload, X } from "lucide-react";
 import { useAuth } from "../auth/AuthContext";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import { PlannedHoursTable } from "../../shared/components/PlannedHoursTable";
+import { TimeOffRows } from "../../shared/components/TimeOffRows";
 import { WeekPicker } from "../../shared/components/WeekPicker";
-import { addDays, dayLabel, saturdayOf, todayInColombo, TZ } from "../../shared/dates";
+import { addDays, dateLabel, dayLabel, saturdayOf, todayInColombo, TZ } from "../../shared/dates";
 import type {
   CalendarImportResult,
   Evidence,
@@ -45,6 +46,7 @@ const DAY_PROBLEM_LABELS: Record<string, string> = {
   over_cap: "Over the day's hours",
   unanswered_meeting: "Answer the meeting question",
   unassigned: "Hours left unassigned",
+  leave_changed: "Leave or a holiday changed",
 };
 
 const STATUS_LABELS: Record<TimesheetStatus, string> = {
@@ -95,6 +97,8 @@ const NOTE_LABELS: Record<EvidenceNote, string> = {
   not_attending: "No hours: the meeting was declined or cancelled.",
   covered: "Not added: you already answered for this work in another line.",
   locked: "Not on a line: a submitted timesheet no longer changes.",
+  on_leave: "No hours: you were on approved leave.",
+  holiday: "No hours: it was a public holiday.",
 };
 
 const SKIP_REASONS: [Exclude<keyof CalendarImportResult, "imported" | "updated" | "unchanged">, string][] = [
@@ -259,13 +263,26 @@ export const MyTimesheetPage: React.FC = () => {
       setNotice("Timesheet submitted for approval.");
     } catch (err) {
       const problems = err instanceof ApiError ? (err.body as TimesheetSubmitProblems | undefined) : undefined;
+      const flagged = Array.isArray(problems?.days) ? problems.days : [];
+      const changed = flagged.filter((d) => d.flags.includes("leave_changed"));
       if (Array.isArray(problems?.days)) {
-        setDayProblems(Object.fromEntries(problems.days.map((d) => [d.day, d.flags])));
+        // The other flags of a changed day were about the hours before the reload below.
+        setDayProblems(Object.fromEntries(flagged.map((d) => [d.day, changed.includes(d) ? ["leave_changed"] : d.flags])));
       }
       const asked = problems?.projects;
       if (Array.isArray(asked)) {
         // The server names only projects still without a reason, so keep the boxes already filled in.
         setQuestions([...questions.filter((q) => !asked.some((a) => a.project_id === q.project_id)), ...asked]);
+      }
+      if (changed.length > 0) {
+        await loadData(); // keeps the typed reasons
+        const text =
+          `Leave or a holiday changed ${changed.map((d) => dateLabel(d.day)).join(", ")} after you opened this page. ` +
+          "The week is now up to date. Check it, then submit again." +
+          (flagged.length > changed.length ? " Fix the other flagged days too." : "") +
+          (asked?.length ? " Give the reasons asked for below." : "");
+        setError((loadFailed) => loadFailed ?? text);
+        return;
       }
       setError(err instanceof ApiError ? err.detail : "Failed to submit the timesheet.");
     } finally {
@@ -314,8 +331,12 @@ export const MyTimesheetPage: React.FC = () => {
   const days = sheet?.days ?? [];
   const weekTotal = days.reduce((sum, d) => sum + d.total_hours, 0);
 
-  // Weekends (cap 0) and future days cannot take hours.
+  // Weekends, full days off (cap 0) and future days cannot take hours.
   const canLog = (d: { day: string; cap_hours: number }) => d.day <= today && d.cap_hours > 0;
+
+  const overAfterTimeOff = editable
+    ? days.filter((d) => d.total_hours > d.cap_hours && sheet?.time_off?.some((o) => o.day === d.day))
+    : [];
 
   const openAddForm = () => {
     const openDays = days.filter(canLog).map((d) => d.day);
@@ -412,6 +433,20 @@ export const MyTimesheetPage: React.FC = () => {
           {sheet.status === "returned" && sheet.return_reason && (
             <div className="rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 text-sm text-amber-800">
               Returned for changes: {sheet.return_reason}
+            </div>
+          )}
+
+          {overAfterTimeOff.length > 0 && (
+            <div className="rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 text-sm text-amber-800">
+              <p>Some days have more hours than your time off leaves for work. Edit or remove lines on these days:</p>
+              <ul className="list-disc pl-5">
+                {overAfterTimeOff.map((d) => (
+                  <li key={d.day}>
+                    {dayLabel(d.day)}: {d.total_hours}h on your lines,{" "}
+                    {d.cap_hours === 0 ? "but it is a full day off" : `at most ${d.cap_hours}h possible`}
+                  </li>
+                ))}
+              </ul>
             </div>
           )}
 
@@ -587,6 +622,8 @@ export const MyTimesheetPage: React.FC = () => {
                   </tbody>
                 );
               })}
+
+              <TimeOffRows timeOff={sheet.time_off} days={days.map((d) => d.day)} actionsColumn />
 
               <tfoot className="border-t-2 border-neutral-200">
                 <tr>

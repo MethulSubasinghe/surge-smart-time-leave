@@ -2,8 +2,10 @@ import React, { Fragment, useCallback, useEffect, useState } from "react";
 import { ClipboardCheck, X } from "lucide-react";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import { PlannedHoursTable } from "../../shared/components/PlannedHoursTable";
+import { TimeOffRows } from "../../shared/components/TimeOffRows";
 import { dateLabel, dayLabel, weekDays } from "../../shared/dates";
 import type { Approval, ApprovalDecision, EvidencePresence } from "../../shared/types";
+import { LeaveApprovals } from "./LeaveApprovals";
 
 const FLAG_LABELS: Record<string, string> = {
   did_you_attend: "did you attend?",
@@ -129,16 +131,19 @@ export const ApprovalsPage: React.FC = () => {
         <div>
           <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-[0.14em] text-[#E91D27] mb-1">
             <ClipboardCheck className="w-3.5 h-3.5" />
-            Timesheets
+            Decisions
           </div>
           <h1 className="font-display text-2xl font-extrabold text-[#171717]">Approvals</h1>
           <p className="text-sm text-neutral-500 mt-1 max-w-2xl">
-            Timesheets waiting for your decision, and ones you approved. You see hours, notes and where each line
-            came from.
+            Leave and timesheets waiting for your decision, and timesheets you approved. On a timesheet you see
+            hours, notes and where each line came from.
           </p>
         </div>
       </div>
 
+      <LeaveApprovals />
+
+      <h2 className="font-display text-base font-bold text-[#171717]">Timesheets</h2>
       <div className="inline-flex rounded-full bg-neutral-100 p-1" role="group" aria-label="Show timesheets">
         {(["pending", "approved"] as const).map((v) => (
           <button
@@ -415,6 +420,7 @@ const HoursGrid: React.FC<{ approval: Approval }> = ({ approval }) => {
           ))}
         </tbody>
       ))}
+      <TimeOffRows timeOff={approval.time_off} days={days} />
       <tfoot className="border-t-2 border-neutral-200">
         <tr>
           <th scope="row" className="text-left px-4 py-2 font-bold text-[#171717]">Day total</th>

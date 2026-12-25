@@ -25,3 +25,7 @@ export const thisAndNextYear = () => {
 };
 export const fullDateLabel = (iso: string) =>
   new Date(iso).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+export const dateRange = (start: string, end: string) =>
+  start === end ? fullDateLabel(start) : `${fullDateLabel(start)} to ${fullDateLabel(end)}`;
+// Server messages carry ISO dates.
+export const withReadableDates = (text: string) => text.replace(/\b\d{4}-\d{2}-\d{2}\b/g, dateLabel);

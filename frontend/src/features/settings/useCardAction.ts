@@ -14,7 +14,7 @@ export const useCardAction = () => {
     try {
       setNotice(await action());
     } catch (err) {
-      setError(err instanceof ApiError ? err.detail : failMessage);
+      setError(err instanceof ApiError && err.status < 500 ? err.detail : failMessage);
     } finally {
       setBusy(false);
     }

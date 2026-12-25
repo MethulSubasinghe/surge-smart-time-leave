@@ -314,9 +314,18 @@ export interface TimesheetLine {
   flags: string[]; // did_you_attend | weak | overlap | estimate
 }
 
+// Leave or a holiday on one day: never the type of leave or a reason, because approvers see it too.
+export interface TimeOff {
+  day: string;
+  kind: "leave" | "holiday";
+  hours: number;
+  start: string;
+  end: string;
+}
+
 export interface TimesheetDay {
   day: string;
-  cap_hours: number;
+  cap_hours: number; // what is left for work after time off
   total_hours: number;
   unassigned_hours: number;
 }
@@ -337,11 +346,13 @@ export interface Timesheet {
   days: TimesheetDay[];
   groups: TimesheetGroup[];
   allocations?: ProjectHours[]; // missing from an API older than this page
+  time_off?: TimeOff[]; // missing from an API older than this page
   evidence_notes: Record<string, EvidenceNote>; // evidence id -> why it is on no line
 }
 
 export type EvidenceNote =
-  | "too_short" | "outside_hours" | "overlap" | "in_block" | "day_full" | "weekend" | "not_attending" | "covered" | "locked";
+  | "too_short" | "outside_hours" | "overlap" | "in_block" | "day_full" | "weekend" | "not_attending" | "covered" | "locked"
+  | "on_leave" | "holiday";
 
 // Planned next to actual hours on one project.
 export interface ProjectHours {
@@ -370,7 +381,7 @@ export interface VarianceSettings {
 // Body of the submit 422: per-day problems and projects that need a reason.
 export interface TimesheetSubmitProblems {
   message: string;
-  days: { day: string; flags: string[] }[]; // over_cap | unanswered_meeting | unassigned
+  days: { day: string; flags: string[] }[]; // over_cap | unanswered_meeting | unassigned | leave_changed
   projects?: VarianceQuestion[];
 }
 
@@ -468,6 +479,7 @@ export interface Approval {
   submitted_at: string | null;
   groups: ApprovalGroup[]; // can be empty on a project step: hours planned, none logged
   allocations?: ProjectHours[]; // missing from an API older than this page
+  time_off?: TimeOff[]; // the same
 }
 
 export interface ApprovalDecision {
@@ -545,6 +557,93 @@ export interface LeaveBalances {
   balances: LeaveBalance[];
 }
 
+export type LeavePart = "full" | "morning" | "afternoon" | "custom";
+export type LeaveRequestStatus =
+  | "pending" | "awaiting_signoff" | "approved" | "rejected" | "withdrawn" | "cancellation_requested" | "cancelled";
+
+export interface LeaveDay {
+  day: string;
+  start_time: string | null; // null on a day that counts no hours
+  end_time: string | null;
+  hours: number;
+  paid_hours: number;
+  unpaid_hours: number;
+}
+
+// One balance year of a request.
+export interface BalanceChange {
+  year: number;
+  before_hours: number;
+  after_hours: number;
+}
+
+interface LeavePeriod {
+  start_date: string;
+  end_date: string;
+  part: LeavePart;
+  days: LeaveDay[];
+  total_hours: number;
+  paid_hours: number;
+  unpaid_hours: number;
+}
+
+export interface LeaveFigures extends LeavePeriod {
+  balances: BalanceChange[]; // empty for a type without a yearly balance
+  weeks: { week_start: string; available_hours: number; planned_hours: number | null; short_hours: number }[];
+  warnings: { code: string; message: string }[];
+}
+
+export interface LeavePreview extends LeaveFigures {
+  approver_name: string;
+}
+
+export interface LeaveApproval extends LeaveFigures {
+  id: string;
+  stage: "approval" | "signoff";
+  user_id: string;
+  user_name: string;
+  type_name: string;
+  submitted_at: string;
+  reason: string | null; // private; null at sign-off
+  paid_reason: string | null; // the approver's justification, at sign-off
+  can_keep_paid: boolean;
+}
+
+export interface LeaveDecision {
+  id: string;
+  status: LeaveRequestStatus;
+}
+
+// The person's own request. Hours kept paid by an approved exception are in paid_hours.
+export interface LeaveRequest extends LeavePeriod {
+  id: string;
+  type_id: string;
+  type_name: string;
+  status: LeaveRequestStatus;
+  reason: string;
+  approver_name: string;
+  decision_reason: string;
+  paid_exception: { hours: number; approved: boolean | null; signoff_reason: string } | null; // approved null = waiting
+  can_withdraw: boolean;
+  submitted_at: string;
+}
+
+// HR's list: neither the type nor the reason.
+export interface HrLeaveRequest {
+  id: string;
+  user_id: string;
+  user_name: string;
+  status: LeaveRequestStatus;
+  start_date: string;
+  end_date: string;
+  total_hours: number;
+  paid_hours: number;
+  unpaid_hours: number;
+  approver_name: string;
+  approver_active: boolean; // false = nobody can decide it now
+  submitted_at: string;
+}
+
 // ---------- Notifications (notifications/schemas.py) ----------
 
 export interface Notification {
@@ -553,7 +652,7 @@ export interface Notification {
   ref_type: string;
   ref_id: string;
   message: string;
-  link: string; // a tab name: projects | access_requests | timesheet | approvals
+  link: string; // a tab name: projects | access_requests | timesheet | approvals | leave | planning
   read_at: string | null;
   created_at: string;
 }
