@@ -26,3 +26,10 @@ npm-debug.log*
 .idea/
 .DS_Store
 Thumbs.db
+
+# Test output
+.coverage
+.coverage.*
+coverage.xml
+test-results/
+playwright-report/
