@@ -41,6 +41,26 @@ class MatchStatus(str, Enum):
     INTERNAL = "internal"  # the employee placed it on the Internal group (project_id None)
 
 
+class SyncErrorCode(str, Enum):
+    """Why the last import failed: our own words, never a provider's or parser's text (US19)."""
+
+    FILE_TOO_LARGE = "file_too_large"
+    NOT_A_CALENDAR = "not_a_calendar"
+    IMPORT_CONFLICT = "import_conflict"
+    UNEXPECTED = "unexpected"
+
+
+class RecoveryAction(str, Enum):
+    """What the person can do about a source; the screen words it (US19)."""
+
+    TURN_ON_COLLECTION = "turn_on_collection"
+    CONNECT_ACCOUNT = "connect_account"
+    ASK_IT_TO_LINK = "ask_it_to_link"
+    EXPORT_SHORTER_PERIOD = "export_shorter_period"
+    CHOOSE_ICS_FILE = "choose_ics_file"
+    TRY_AGAIN = "try_again"
+
+
 class ActivityLog(Base):
     """
     One piece of evidence from a tool (US15, US17), matched to a person and maybe a project.
@@ -97,3 +117,20 @@ class DiscardedEventCount(Base):
     day: Mapped[date] = mapped_column(Date, primary_key=True)
     source: Mapped[str] = mapped_column(String(16), primary_key=True)
     count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+
+class SyncState(Base):
+    """
+    How the last import of one source went for one person (US19). Times and our own error code only.
+
+    source is "calendar" for the .ics file; a live calendar needs its own value, even though its evidence is
+    "calendar" too. GitHub and Jira push to us and have no row: their last activity comes from ActivityLog.
+    """
+
+    __tablename__ = "integrations_sync_states"
+
+    user_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    source: Mapped[str] = mapped_column(String(16), primary_key=True)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_error_code: Mapped[str | None] = mapped_column(String(32), nullable=True)

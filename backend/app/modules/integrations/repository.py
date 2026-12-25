@@ -3,7 +3,7 @@ from datetime import date, datetime
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.modules.integrations.models import ActivityLog, DiscardedEventCount, WebhookDelivery
+from app.modules.integrations.models import ActivityLog, DiscardedEventCount, SyncState, WebhookDelivery
 
 
 class IntegrationsRepository:
@@ -62,6 +62,12 @@ class IntegrationsRepository:
             .order_by(DiscardedEventCount.day.desc(), DiscardedEventCount.source.asc())
         )
         return list(db.scalars(stmt).all())
+
+    def get_sync_state(self, db: Session, *, user_id: str, source: str) -> SyncState | None:
+        return db.get(SyncState, (user_id, source))
+
+    def add_sync_state(self, db: Session, row: SyncState) -> None:
+        db.add(row)
 
     def last_import_at(self, db: Session, *, user_id: str, source: str) -> datetime | None:
         return db.scalar(

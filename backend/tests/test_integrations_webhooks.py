@@ -607,3 +607,38 @@ def test_colombo_midnight_commit_lands_in_the_new_week(world):
     assert resp.status_code == 200, resp.text
     atlas = next(p for p in resp.json()["projects"] if p["project_code"] == "TECH-NOVA")
     assert {d["day"]: d["has_evidence"] for d in atlas["days"]}[WEEK.isoformat()] is True
+
+
+# ---------- Characters PostgreSQL refuses (US19) ----------
+
+
+@pytest.mark.parametrize("bad", ["\x00", "\ud800"])  # sent as the JSON escapes \\u0000 and \\ud800
+def test_github_push_with_unstorable_characters_is_stored_without_them(world, bad):
+    client, SessionLocal, ids = world
+    push = _push(f"surge-global-pppm/no{bad}va",
+                 _commit(f"{bad}abc", username=f"mfer{bad}nando", message=f"Fix{bad} login"), _commit("def"))
+    assert _gh(client, "push", push, "bad-1", secret="wrong").status_code == 401
+    assert _gh(client, "push", push, "bad-1").json() == {"status": "ok"}
+    assert _gh(client, "push", push, "bad-1").json() == {"status": "duplicate"}
+    with SessionLocal() as db:
+        stored = {(r.external_event_id, r.external_actor, r.resource_ref, r.detail, r.project_id) for r in db.query(ActivityLog)}
+    repo = "surge-global-pppm/nova"
+    assert stored == {(f"{repo}:abc", "mfernando", repo, "Fix login", ids["atlas"]),
+                      (f"{repo}:def", "mfernando", repo, "Fix login", ids["atlas"])}
+
+
+@pytest.mark.parametrize("bad", ["\x00", "\ud800"])
+def test_jira_change_with_unstorable_characters_is_stored_without_them(world, bad):
+    client, SessionLocal, ids = world
+    change = _jira_transition(account=f"{MAYA_JIRA}{bad}")
+    change["issue"]["key"] = f"NOVA{bad}-2"
+    change["issue"]["fields"]["project"]["key"] = f"NO{bad}VA"
+    change["issue"]["fields"]["summary"] = f"Build{bad} login page"
+    change["changelog"]["id"] = f"10{bad}124"
+    change["changelog"]["items"][0]["toString"] = f"Do{bad}ne"
+    assert _jira(client, change, "bad-1", secret="wrong").status_code == 401
+    assert _jira(client, change, "bad-1").json() == {"status": "ok"}
+    with SessionLocal() as db:
+        r = db.query(ActivityLog).one()
+    assert (r.external_event_id, r.external_actor, r.resource_ref, r.detail, r.status_to, r.project_id) == (
+        "jira:NOVA-2:10124", MAYA_JIRA, "NOVA", "NOVA-2 Build login page", "Done", ids["atlas"])

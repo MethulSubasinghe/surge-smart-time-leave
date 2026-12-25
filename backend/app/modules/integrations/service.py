@@ -3,6 +3,7 @@ import hmac
 import json
 import logging
 import re
+import traceback
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -24,6 +25,9 @@ from app.modules.integrations.models import (
     EvidenceEventType,
     EvidenceSource,
     MatchStatus,
+    RecoveryAction,
+    SyncErrorCode,
+    SyncState,
 )
 from app.modules.integrations.repository import integrations_repo
 from app.modules.integrations.schemas import (
@@ -37,6 +41,8 @@ from app.modules.integrations.schemas import (
     SourceInfoOut,
 )
 from app.modules.projects.contracts import ProjectSummaryDTO, projects_contract
+
+logger = logging.getLogger(__name__)
 
 _DETAIL_MAX = 1000
 _STATUS_MAX = 100
@@ -72,6 +78,25 @@ _SOURCE_RULES = {
     EvidenceSource.GITHUB.value: ("github_repo", "github_enabled"),
     EvidenceSource.JIRA.value: ("jira_project", "jira_enabled"),
 }
+
+# Failed calendar import -> (HTTP status, message, what the person can do about it)
+_IMPORT_FAILURES = {
+    SyncErrorCode.FILE_TOO_LARGE: (
+        status.HTTP_413_CONTENT_TOO_LARGE, "Calendar file is larger than 1 MB.", RecoveryAction.EXPORT_SHORTER_PERIOD),
+    SyncErrorCode.NOT_A_CALENDAR: (
+        status.HTTP_400_BAD_REQUEST, "File is not an iCalendar (.ics) calendar.", RecoveryAction.CHOOSE_ICS_FILE),
+    SyncErrorCode.IMPORT_CONFLICT: (
+        status.HTTP_409_CONFLICT, "Another import is running; try again.", RecoveryAction.TRY_AGAIN),
+    SyncErrorCode.UNEXPECTED: (
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        "The import could not be finished. Try again: no meeting is added twice.", RecoveryAction.TRY_AGAIN),
+}
+
+
+class _ImportFailed(Exception):
+    def __init__(self, code: SyncErrorCode) -> None:
+        super().__init__(code.value)
+        self.code = code
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -147,9 +172,16 @@ def _parse_iso(value) -> datetime | None:
     return _as_utc(dt)
 
 
+def _storable(obj: dict) -> dict:
+    """Drop what PostgreSQL text cannot hold (NUL, half a surrogate pair): one would lose the whole delivery."""
+    return {
+        k: v.replace("\x00", "").encode(errors="ignore").decode() if isinstance(v, str) else v for k, v in obj.items()
+    }
+
+
 def _parse_json(raw: bytes) -> dict:
     try:
-        payload = json.loads(raw)
+        payload = json.loads(raw, object_hook=_storable)  # every object, so every string _dig can reach
     except (ValueError, UnicodeDecodeError):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Body is not JSON.")
     if not isinstance(payload, dict):
@@ -512,26 +544,56 @@ class IntegrationsService:
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Calendar collection is switched off in your privacy settings. Turn it on to import.",
             )
-        if len(data) > CALENDAR_MAX_BYTES:
-            raise HTTPException(
-                status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="Calendar file is larger than 1 MB."
-            )
         try:
-            cal = Calendar.from_ical(data)
+            cal = self._parse_calendar(data)
+            counts = Counter(self._import_event(db, actor, ev) for ev in cal.events)
+            self._record_sync(db, actor.id, None)  # same commit as the meetings: success means they are stored
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            if isinstance(exc, _ImportFailed):
+                code = exc.code
+            elif isinstance(exc, IntegrityError):  # a concurrent import stored the same row first
+                code = SyncErrorCode.IMPORT_CONFLICT
+            else:
+                code = SyncErrorCode.UNEXPECTED
+            if not isinstance(exc, _ImportFailed):
+                # No message: a database error quotes the row, which holds meeting titles.
+                logger.error("calendar import failed: %s\n%s", type(exc).__name__, "".join(traceback.format_tb(exc.__traceback__)))
+            self._record_failure(db, actor.id, code)
+            http_status, detail, _ = _IMPORT_FAILURES[code]
+            raise HTTPException(status_code=http_status, detail=detail) from None
+        return CalendarImportOut(**counts)
+
+    def _parse_calendar(self, data: bytes) -> Calendar:
+        if len(data) > CALENDAR_MAX_BYTES:
+            raise _ImportFailed(SyncErrorCode.FILE_TOO_LARGE)
+        try:
+            cal = Calendar.from_ical(data.replace(b"\x00", b""))  # PostgreSQL text cannot hold NUL
         except Exception:  # untrusted bytes: any parser failure is a bad file (400), never a 500
             cal = None
         if not isinstance(cal, Calendar):  # a bare VEVENT parses as an Event
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, detail="File is not an iCalendar (.ics) calendar."
-            )
+            raise _ImportFailed(SyncErrorCode.NOT_A_CALENDAR)
+        return cal
+
+    def _record_sync(self, db: Session, user_id: str, error: SyncErrorCode | None) -> None:
+        source, now = EvidenceSource.CALENDAR.value, datetime.now(timezone.utc)
+        row = integrations_repo.get_sync_state(db, user_id=user_id, source=source)
+        if row is None:
+            row = SyncState(user_id=user_id, source=source)
+            integrations_repo.add_sync_state(db, row)
+        row.last_attempt_at, row.last_error_code = now, error.value if error else None
+        if error is None:
+            row.last_success_at = now
+
+    def _record_failure(self, db: Session, user_id: str, code: SyncErrorCode) -> None:
+        """In its own transaction, after the failed import was rolled back."""
         try:
-            # add_activity flushes per event, so a row a concurrent import stored first fails here, not at commit.
-            counts = Counter(self._import_event(db, actor, ev) for ev in cal.events)
+            self._record_sync(db, user_id, code)
             db.commit()
-        except IntegrityError:
+        except Exception as exc:  # the person still gets the answer about their import
             db.rollback()
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Another import is running; try again.")
-        return CalendarImportOut(**counts)
+            logger.error("sync state not saved: %s", type(exc).__name__)
 
     def _import_event(self, db: Session, actor: UserSummaryDTO, ev: Event) -> str:
         """Store or refresh one VEVENT; returns the CalendarImportOut counter it falls under."""
@@ -750,14 +812,30 @@ class IntegrationsService:
         for source, (flag, fields, purpose) in _SOURCE_INFO.items():
             connectable = source in _SOURCE_RULES  # github / jira, named like the projects providers
             handle = projects_contract.get_linked_handle(db, user_id=actor.id, provider=source) if connectable else None
+            enabled, can_connect = getattr(flags, flag), connectable and connect.is_available(source)
+            # Before the first recorded import (and always for GitHub / Jira) the newest stored evidence tells.
+            state = integrations_repo.get_sync_state(db, user_id=actor.id, source=source)
+            last_import_at = (state and state.last_success_at) or integrations_repo.last_import_at(
+                db, user_id=actor.id, source=source
+            )
+            error = SyncErrorCode(state.last_error_code) if state and state.last_error_code else None
+            if not enabled:
+                recovery = RecoveryAction.TURN_ON_COLLECTION
+            elif connectable and handle is None:
+                recovery = RecoveryAction.CONNECT_ACCOUNT if can_connect else RecoveryAction.ASK_IT_TO_LINK
+            else:
+                recovery = _IMPORT_FAILURES[error][2] if error else None
             out.append(SourceInfoOut(
                 source=source,
-                enabled=getattr(flags, flag),
+                enabled=enabled,
                 fields_collected=fields,
                 purpose=purpose + _SOURCE_PURPOSE_NOTE,
-                last_import_at=_as_utc(integrations_repo.last_import_at(db, user_id=actor.id, source=source)),
+                last_import_at=_as_utc(last_import_at),
+                last_attempt_at=_as_utc(state.last_attempt_at) if state else None,
+                last_error_code=error,
+                recovery_action=recovery,
                 has_demo_data=integrations_repo.has_demo_activity(db, user_id=actor.id, source=source),
-                connect_available=connectable and connect.is_available(source),
+                connect_available=can_connect,
                 connected=handle is not None,
                 handle=handle,
             ))
@@ -826,8 +904,6 @@ integrations_service = IntegrationsService()
 
 
 # ---------- In-app work as evidence (US35) ----------
-
-logger = logging.getLogger(__name__)
 
 # Audit event -> evidence title: the allow-list of in-app work. Titles are neutral (the audit detail holds emails).
 # Not counted: sign-ins, password and privacy changes, refusals, the person's own timesheet edits and

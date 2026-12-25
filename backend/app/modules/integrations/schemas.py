@@ -2,7 +2,13 @@ from datetime import date, datetime
 
 from pydantic import BaseModel, Field, computed_field, model_validator
 
-from app.modules.integrations.models import EvidenceEventType, EvidenceSource, MatchStatus
+from app.modules.integrations.models import (
+    EvidenceEventType,
+    EvidenceSource,
+    MatchStatus,
+    RecoveryAction,
+    SyncErrorCode,
+)
 
 
 class EvidenceOut(BaseModel):
@@ -88,13 +94,18 @@ class DiscardedCountOut(BaseModel):
 
 
 class SourceInfoOut(BaseModel):
-    """The employee's own view of one evidence source (US15-01)."""
+    """The employee's own view of one evidence source (US15-01) and its health (US19)."""
 
     source: EvidenceSource
     enabled: bool
     fields_collected: list[str]
     purpose: str
+    # Calendar file: last successful import. GitHub / Jira push to us: last activity received and kept, so an old
+    # or missing time is information, not an error.
     last_import_at: datetime | None
+    last_attempt_at: datetime | None = None  # calendar only: later than last_import_at when the last import failed
+    last_error_code: SyncErrorCode | None = None  # None = the last import worked
+    recovery_action: RecoveryAction | None = None  # None = nothing to do
     has_demo_data: bool
     # "Connect GitHub / Jira" (always false / None for the calendar, which is imported, not connected)
     connect_available: bool = False  # the server has OAuth credentials for this tool
