@@ -684,7 +684,8 @@ class LeaveService:
     def _require_approver(self, db: Session, person: UserSummaryDTO) -> UserSummaryDTO:
         approver = self._approver(db, person)
         if approver is None:
-            raise _conflict("No one can approve your leave: you have no manager on record. Contact HR.")
+            why = "there is no other active Leadership member" if person.is_leadership else "you have no manager on record"
+            raise _conflict(f"No one can approve your leave: {why}. Contact HR.")
         return approver
 
     def _request_out(self, db: Session, request: LeaveRequest) -> LeaveRequestOut:
