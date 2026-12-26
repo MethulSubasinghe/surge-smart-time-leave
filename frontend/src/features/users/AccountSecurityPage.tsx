@@ -21,9 +21,11 @@ import {
   type SessionInfo,
   type SourceInfo,
 } from "../../shared/types";
+import { GoogleCalendar } from "./GoogleCalendar";
+import { SourceHealth } from "./SourceHealth";
 import { useAuth } from "../auth/AuthContext";
 
-const TOOL_NAMES: Record<string, string> = { github: "GitHub", jira: "Jira" };
+const TOOL_NAMES: Record<string, string> = { github: "GitHub", jira: "Jira", google: "Google Calendar" };
 const CONNECTING_KEY = "surge_connecting"; // the error redirect names no tool, so remember which one we started
 
 const CONNECT_ERRORS: Record<string, (tool: string) => string> = {
@@ -33,6 +35,8 @@ const CONNECT_ERRORS: Record<string, (tool: string) => string> = {
   inactive: (tool) => `That ${tool} account is not active. Use your active work account.`,
   taken: (tool) => `That ${tool} account is already linked to someone else. Ask IT.`,
   mismatch: (tool) => `You already have a different ${tool} account linked. Ask IT to change it.`,
+  scope: (tool) => `${tool} was not connected, because reading your calendar was not allowed. Connect again and keep that permission ticked.`,
+  collection_off: (tool) => `${tool} was not connected, because Calendar Meetings is switched off. Turn it on first.`,
   user_inactive: () => "Your Surge account is not active, so nothing was connected.",
 };
 
@@ -47,7 +51,10 @@ function readConnectResult(): { message: string | null; error: string | null } {
   const connected = search.get("connected");
   const failed = search.get("connect_error");
   if (connected && Object.hasOwn(TOOL_NAMES, connected)) {
-    return { message: `${TOOL_NAMES[connected]} account connected.`, error: null };
+    const message = connected === "google"
+      ? "Google Calendar connected. Press Sync now to read your meetings, or open My timesheet."
+      : `${TOOL_NAMES[connected]} account connected.`;
+    return { message, error: null };
   }
   if (failed) {
     const pending = sessionStorage.getItem(CONNECTING_KEY) ?? "";
@@ -64,7 +71,8 @@ export const AccountSecurityPage: React.FC = () => {
   const [savingPrivacy, setSavingPrivacy] = useState(false);
   const [sources, setSources] = useState<SourceInfo[]>([]);
   const [sourcesError, setSourcesError] = useState<string | null>(null);
-  const [connecting, setConnecting] = useState<SourceInfo["source"] | null>(null);
+  const [connecting, setConnecting] = useState<SourceInfo["source"] | "google" | null>(null);
+  const [connectError, setConnectError] = useState<{ provider: SourceInfo["source"] | "google"; text: string } | null>(null);
 
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -116,12 +124,20 @@ export const AccountSecurityPage: React.FC = () => {
     }
   }, [loadSessions, user?.privacy]);
 
+  useEffect(() => {
+    // Back from the sign-in page with the browser's Back button: the page can be restored as it was left.
+    const onShow = (e: PageTransitionEvent) => e.persisted && setConnecting(null);
+    window.addEventListener("pageshow", onShow);
+    return () => window.removeEventListener("pageshow", onShow);
+  }, []);
+
   if (!user) return null;
 
   const handleTogglePrivacy = async (key: keyof PrivacySettings, value: boolean) => {
     if (!privacy) return;
     setError(null);
     setMessage(null);
+    setConnectError(null);
     setSavingPrivacy(true);
     try {
       const updated = await apiRequest<PrivacySettings>("/api/auth/me/privacy", {
@@ -138,8 +154,9 @@ export const AccountSecurityPage: React.FC = () => {
     }
   };
 
-  const handleConnect = async (provider: SourceInfo["source"]) => {
+  const handleConnect = async (provider: SourceInfo["source"] | "google") => {
     if (connecting) return;
+    setConnectError(null);
     setError(null);
     setMessage(null);
     setConnecting(provider);
@@ -152,7 +169,8 @@ export const AccountSecurityPage: React.FC = () => {
       // A full page navigation: the provider's sign-in page cannot run inside the app.
       window.location.assign(authorize_url);
     } catch (err) {
-      setError(err instanceof ApiError ? err.detail : `Could not start connecting ${TOOL_NAMES[provider]}.`);
+      const text = err instanceof ApiError ? err.detail : `Could not start connecting ${TOOL_NAMES[provider]}.`;
+      setConnectError({ provider, text });
       setConnecting(null); // on success the page is leaving, so the button stays disabled
     }
   };
@@ -217,13 +235,13 @@ export const AccountSecurityPage: React.FC = () => {
       </div>
 
       {error && (
-        <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 flex items-center gap-2">
+        <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 flex items-center gap-2">
           <ShieldAlert className="w-4 h-4 shrink-0" />
           {error}
         </div>
       )}
       {message && (
-        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800 flex items-center gap-2">
+        <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800 flex items-center gap-2">
           <CheckCircle2 className="w-4 h-4 shrink-0" />
           {message}
         </div>
@@ -309,7 +327,7 @@ export const AccountSecurityPage: React.FC = () => {
                     [
                       "calendar_enabled",
                       "Calendar Meetings",
-                      "Allow meetings from the calendar file you import to suggest time blocks.",
+                      "Allow meetings from your calendar file or your connected Google Calendar to suggest time blocks.",
                     ],
                     [
                       "github_enabled",
@@ -397,6 +415,9 @@ export const AccountSecurityPage: React.FC = () => {
                         ) : (
                           <span className="text-xs text-neutral-500">Not set up yet; IT can link it for you.</span>
                         )}
+                        {connectError?.provider === src.source && (
+                          <p role="alert" className="basis-full text-xs text-[#E91D27]">{connectError.text}</p>
+                        )}
                       </li>
                     );
                   })}
@@ -438,10 +459,25 @@ export const AccountSecurityPage: React.FC = () => {
                     <dd className="text-neutral-600">
                       <span className="font-semibold">Fields collected:</span> {src.fields_collected.join(", ")}
                     </dd>
-                    <dd className="text-neutral-600">
-                      <span className="font-semibold">Last import:</span>{" "}
-                      {src.last_import_at ? new Date(src.last_import_at).toLocaleString() : "never"}
-                    </dd>
+                    <SourceHealth src={src} />
+                    {src.live_calendar && (
+                      <dd>
+                        <GoogleCalendar
+                          live={src.live_calendar}
+                          enabled={src.enabled}
+                          connecting={connecting === "google"}
+                          connectBlocked={connecting !== null}
+                          connectError={connectError?.provider === "google" ? connectError.text : null}
+                          onConnect={() => void handleConnect("google")}
+                          onChanged={() => {
+                            setMessage(null); // "connected" would contradict what happened since
+                            setError(null);
+                            setConnectError(null);
+                            return loadSources();
+                          }}
+                        />
+                      </dd>
+                    )}
                   </div>
                 ))}
               </dl>

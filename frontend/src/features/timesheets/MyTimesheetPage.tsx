@@ -6,6 +6,7 @@ import { PlannedHoursTable } from "../../shared/components/PlannedHoursTable";
 import { TimeOffRows } from "../../shared/components/TimeOffRows";
 import { WeekPicker } from "../../shared/components/WeekPicker";
 import { addDays, dateLabel, dayLabel, saturdayOf, todayInColombo, TZ, withReadableDates } from "../../shared/dates";
+import { importCounts, importFailure } from "../../shared/sources";
 import type {
   CalendarImportResult,
   Evidence,
@@ -13,6 +14,7 @@ import type {
   EvidenceNote,
   MyAllocation,
   ProjectBrief,
+  SourceInfo,
   Timesheet,
   TimesheetDay,
   TimesheetLine,
@@ -105,15 +107,6 @@ const NOTE_LABELS: Record<EvidenceNote, string> = {
   holiday: "No hours: it was a public holiday.",
 };
 
-const SKIP_REASONS: [Exclude<keyof CalendarImportResult, "imported" | "updated" | "unchanged">, string][] = [
-  ["skipped_not_invited", "without your work email"],
-  ["skipped_declined", "declined"],
-  ["skipped_cancelled", "cancelled"],
-  ["skipped_all_day", "all-day"],
-  ["skipped_no_end", "with no end time"],
-  ["skipped_invalid", "unreadable"],
-];
-
 const smallButton =
   "rounded-full border border-neutral-200 px-2.5 py-1 text-[11px] font-semibold text-neutral-700 hover:border-[#171717] hover:text-[#171717] transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed";
 const inputClass =
@@ -151,6 +144,22 @@ const stillTrue = (flag: string, day: string, sheet: Timesheet) => {
 
 const EMPTY_FORM = { project_id: "", type: "", day: "", hours: "", note: "", overtime: false };
 
+// One sheet request at a time. The first can be syncing the live calendar, and a second one would not wait for that
+// and return the week without the new meetings. Skipped (null) when the page has moved on meanwhile.
+let lastSheetRequest: Promise<unknown> = Promise.resolve();
+const requestSheet = (weekStart: string, isLive: () => boolean) => {
+  const request = lastSheetRequest.then(() =>
+    isLive() ? apiRequest<Timesheet>(`/api/timesheets/me?week_start=${weekStart}`) : null
+  );
+  lastSheetRequest = request.catch(() => null); // a failed one does not stop the next
+  return request;
+};
+
+const readCalendarSource = () =>
+  apiRequest<SourceInfo[]>("/api/integrations/sources/me")
+    .then((sources) => sources.find((s) => s.source === "calendar"))
+    .catch(() => undefined);
+
 export const MyTimesheetPage: React.FC = () => {
   const { user } = useAuth();
   const today = todayInColombo();
@@ -182,15 +191,17 @@ export const MyTimesheetPage: React.FC = () => {
     try {
       const friday = addDays(weekStart, 6);
       const onDate = friday < today ? friday : today;
+      const sheetRequest = requestSheet(weekStart, isLive);
       const [ts, ev, mine, next] = await Promise.all([
-        apiRequest<Timesheet>(`/api/timesheets/me?week_start=${weekStart}`),
-        apiRequest<Evidence[]>(`/api/integrations/evidence?week_start=${weekStart}`),
+        sheetRequest,
+        // After the sheet: opening it can sync the live calendar, which adds evidence.
+        sheetRequest.then((s) => s && apiRequest<Evidence[]>(`/api/integrations/evidence?week_start=${weekStart}`)),
         // null falls back to the projects already on the sheet
         apiRequest<ProjectBrief[]>(`/api/projects/mine?on_date=${onDate}`).catch(() => null),
         // The week buttons stop at this week, so next week's plan is shown here. Extra information: never blocks the page.
         apiRequest<MyAllocation[]>(`/api/me/allocations?week_start=${addDays(saturdayOf(today), 7)}`).catch(() => []),
       ]);
-      if (!isLive()) return null;
+      if (!isLive() || !ts || !ev) return null;
       setSheet(ts);
       setEvidence(ev);
       setMyProjects(mine);
@@ -345,6 +356,16 @@ export const MyTimesheetPage: React.FC = () => {
       await loadData();
     }, "Failed to update the evidence.");
 
+  // before: the calendar source as it was before this upload.
+  const importProblem = async (err: unknown, before: SourceInfo | undefined) => {
+    if (!(err instanceof ApiError) || [500, 502, 504].includes(err.status))
+      return "The import got no clear answer, so it may or may not have finished. Import the file again: no meeting is added twice.";
+    const after = await readCalendarSource();
+    // An unchanged attempt time means that this failure was not saved: the saved reason is an older one.
+    const failure = before && after && after.last_attempt_at !== before.last_attempt_at ? importFailure(after) : null;
+    return `Calendar not imported. ${failure ?? `${err.detail} Nothing was changed.`}`;
+  };
+
   const importCalendar = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
@@ -352,16 +373,19 @@ export const MyTimesheetPage: React.FC = () => {
     const data = new FormData();
     data.append("file", file);
     void run(async () => {
-      const r = await apiRequest<CalendarImportResult>("/api/integrations/calendar/import", {
-        method: "POST",
-        body: data,
-      });
-      const reasons = SKIP_REASONS.filter(([key]) => r[key] > 0);
-      const skipped = reasons.reduce((sum, [key]) => sum + r[key], 0);
+      const before = await readCalendarSource();
+      let r: CalendarImportResult;
+      try {
+        r = await apiRequest<CalendarImportResult>("/api/integrations/calendar/import", { method: "POST", body: data });
+      } catch (err) {
+        const why = await importProblem(err, before);
+        await loadData(); // another import may have added meetings; it clears the error, so set it after
+        setError(why);
+        return;
+      }
       await loadData();
       setNotice(
-        `Calendar imported: ${r.imported} new, ${r.updated} updated, ${r.unchanged} unchanged, ${skipped} skipped` +
-          (skipped ? ` (${reasons.map(([key, why]) => `${r[key]} ${why}`).join(", ")}).` : ".") +
+        `Calendar imported: ${importCounts(r)}` +
           (r.skipped_not_invited ? ` Only meetings that include ${user?.email ?? "your work email"} are counted.` : "")
       );
     }, "Failed to import the calendar file.");
