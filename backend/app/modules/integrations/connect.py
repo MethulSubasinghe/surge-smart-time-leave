@@ -195,6 +195,8 @@ def _connect_calendar(
     # Google may have taken seconds: the person may have signed out, left or switched collection off meanwhile.
     user = _require_may_connect_calendar(db, user_id, session_id)
     row = integrations_repo.get_calendar_connection(db, user_id=user_id, for_update=True)
+    if row is None and leave_events:
+        raise _Failed("state")  # disconnected in another tab meanwhile: that was the last word
     if row is None:
         row = CalendarConnection(user_id=user_id)
         integrations_repo.add_calendar_connection(db, row)

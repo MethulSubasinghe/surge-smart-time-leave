@@ -703,6 +703,15 @@ def test_us24_disconnecting_leaves_the_entries_and_connecting_again_repairs(env,
     assert shown(writing) == ONE_DAY and statuses(env) == ["written"]
 
 
+def test_us24_consent_that_arrives_after_a_disconnect_does_not_connect_again(env, google):
+    connect(env)
+    state = ask(env)["state"]
+    disconnect(env)  # in another tab
+    google.scope = WRITE
+    assert _callback(env.client, "google", code=CODE, state=state).headers["location"] == f"{APP}/?connect_error=state"
+    assert connections(env) == [] and leave_state(env)["enabled"] is False
+
+
 def test_us24_another_google_account_gets_the_leave_that_is_not_over(env, writing):
     approved(env)
     sync(env)

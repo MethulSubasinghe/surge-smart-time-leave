@@ -2,16 +2,23 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, apiRequest } from "../../shared/api/client";
 import { dateLabel } from "../../shared/dates";
 import { importCounts, RECOVERY, SYNC_ERRORS, whenLabel } from "../../shared/sources";
-import type { CalendarImportResult, LiveCalendar } from "../../shared/types";
+import type { CalendarImportResult, LiveCalendar, SourceInfo, SyncErrorCode } from "../../shared/types";
 import { buttonClass, smallButton } from "../settings/SettingsCard";
+import { LeaveInCalendar } from "./LeaveInCalendar";
+
+type Action = "sync" | "disconnect" | "leave";
+const FAILED: Record<Action, string> = { sync: "The sync failed.", disconnect: "Not disconnected.", leave: "" };
+
+// Only connecting again helps.
+const needsReconnect = (code: SyncErrorCode | null) => code === "google_access_ended" || code === "google_permission";
 
 interface Props {
   live: LiveCalendar;
   enabled: boolean; // the person's Calendar Meetings switch
-  connecting: boolean;
-  connectBlocked: boolean; // another tool is being connected
-  connectError: string | null;
-  onConnect: () => void;
+  connecting: "google" | "google_leave" | null;
+  connectBlocked: boolean; // this or another tool is being connected
+  connectError: { provider: string; text: string } | null;
+  onConnect: (target: "google" | "google_leave") => void;
   onChanged: () => Promise<void>; // reads the sources again
 }
 
@@ -19,10 +26,10 @@ interface Props {
 export const GoogleCalendar: React.FC<Props> = ({
   live, enabled, connecting, connectBlocked, connectError, onConnect, onChanged,
 }) => {
-  const [busy, setBusy] = useState<"sync" | "disconnect" | null>(null);
+  const [busy, setBusy] = useState<Action | null>(null);
   const [asking, setAsking] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
-  const [error, setError] = useState<{ kind: "sync" | "disconnect"; text: string } | null>(null);
+  const [error, setError] = useState<{ kind: Action; text: string } | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
 
   useEffect(() => {
@@ -30,7 +37,7 @@ export const GoogleCalendar: React.FC<Props> = ({
     if (!busy && (notice || error) && document.activeElement === document.body) heading.current?.focus();
   }, [busy, notice, error]);
 
-  const run = async (kind: "sync" | "disconnect", action: () => Promise<string>) => {
+  const run = async (kind: Action, action: () => Promise<string>) => {
     if (busy) return;
     setBusy(kind);
     setNotice(null);
@@ -40,7 +47,12 @@ export const GoogleCalendar: React.FC<Props> = ({
     try {
       done = await action();
     } catch (err) {
-      failed = err instanceof ApiError ? err.detail : "The connection to this app was lost. Try again.";
+      failed =
+        err instanceof ApiError
+          ? err.detail
+          : kind === "leave"
+          ? "The connection to this app was lost, so this may or may not have worked. Check the switch below."
+          : "The connection to this app was lost. Try again.";
     }
     await onChanged(); // first, so that the result never stands next to the old state
     setNotice(done);
@@ -61,8 +73,20 @@ export const GoogleCalendar: React.FC<Props> = ({
       return "Google Calendar disconnected. Your collected activity and timesheet lines are still here.";
     });
 
+  const leaveOff = () =>
+    run("leave", async () => {
+      const sources = await apiRequest<SourceInfo[]>("/api/integrations/google/leave-events", { method: "DELETE" });
+      const now = sources.find((s) => s.source === "calendar")?.live_calendar;
+      if (now?.leave.requests.length) return "Switched off. Some entries still wait to be removed.";
+      // Without a finished sync the app never looked at what is in the calendar.
+      return now?.connected && now.leave.last_sync_at
+        ? "Switched off. Your leave is no longer shown in Google Calendar."
+        : "Switched off.";
+    });
+
   // Not recovery_action: with collection off that says to switch it on.
-  const reconnect = live.last_error_code === "google_access_ended" || live.last_error_code === "google_permission";
+  const reconnect = needsReconnect(live.last_error_code);
+  const connectAgain = reconnect || needsReconnect(live.leave.last_error_code);
   const freshSyncError = error?.kind === "sync";
   const canUse = live.available && enabled;
 
@@ -97,28 +121,29 @@ export const GoogleCalendar: React.FC<Props> = ({
           {enabled && live.recovery_action && RECOVERY[live.recovery_action]}
         </p>
       )}
-      {canUse && live.connected && reconnect && (
+      {canUse && live.connected && connectAgain && (
         <p>
           After you connect again, meetings deleted in Google meanwhile disappear from your suggestions. If you choose a
-          different Google account, the unconfirmed meetings of the old one are withdrawn too. Confirmed lines always stay.
+          different Google account, the unconfirmed meetings of the old one are withdrawn too, and leave entries already in the old one stay there.
+          Confirmed lines always stay.
         </p>
       )}
       {error && (
         <p role="alert" className="rounded-xl bg-red-50 border border-red-200 p-3 text-red-700">
-          <span className="font-semibold">{freshSyncError ? "The sync failed." : "Not disconnected."}</span> {error.text}
+          <span className="font-semibold">{FAILED[error.kind]}</span> {error.text}
         </p>
       )}
-      {connectError && (
-        <p role="alert" className="rounded-xl bg-red-50 border border-red-200 p-3 text-red-700">{connectError}</p>
+      {connectError?.provider === "google" && (
+        <p role="alert" className="rounded-xl bg-red-50 border border-red-200 p-3 text-red-700">{connectError.text}</p>
       )}
       {notice && (
         <p role="status" className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-emerald-800">{notice}</p>
       )}
       {(canUse || live.connected) && (
         <div className="flex flex-wrap items-center gap-2">
-          {canUse && (!live.connected || reconnect) && (
-            <button type="button" aria-disabled={connectBlocked} onClick={onConnect} className={`${buttonClass} aria-disabled:opacity-50`}>
-              {connecting ? "Connecting Google Calendar..." : live.connected ? "Connect again" : "Connect Google Calendar"}
+          {canUse && (!live.connected || connectAgain) && (
+            <button type="button" aria-disabled={connectBlocked} onClick={() => onConnect("google")} className={`${buttonClass} aria-disabled:opacity-50`}>
+              {connecting === "google" ? "Connecting Google Calendar..." : live.connected ? "Connect again" : "Connect Google Calendar"}
             </button>
           )}
           {canUse && live.connected && !reconnect && (
@@ -135,17 +160,33 @@ export const GoogleCalendar: React.FC<Props> = ({
       )}
       {live.connected && (
         <p className="text-neutral-500">
-          Switching Calendar Meetings off only pauses reading and keeps the connection; Disconnect removes the connection.
+          Switching Calendar Meetings off only pauses reading{live.leave.enabled && " and writing your leave"} and keeps the
+          connection; Disconnect removes the connection.
         </p>
       )}
+      {live.connected && (
+        <LeaveInCalendar
+          leave={live.leave}
+          canSwitchOn={canUse}
+          switching={connecting === "google_leave" ? "on" : busy === "leave" ? "off" : null}
+          blocked={connectBlocked || busy !== null}
+          error={connectError?.provider === "google_leave" ? connectError.text : null}
+          onSwitch={(on) => (on ? onConnect("google_leave") : void leaveOff())}
+        />
+      )}
       {asking && (
-        <DisconnectDialog busy={busy !== null} onConfirm={() => void disconnect()} onClose={() => setAsking(false)} />
+        <DisconnectDialog leave={live.leave} busy={busy !== null} onConfirm={() => void disconnect()} onClose={() => setAsking(false)} />
       )}
     </div>
   );
 };
 
-const DisconnectDialog: React.FC<{ busy: boolean; onConfirm: () => void; onClose: () => void }> = ({ busy, onConfirm, onClose }) => {
+const DisconnectDialog: React.FC<{
+  leave: LiveCalendar["leave"];
+  busy: boolean;
+  onConfirm: () => void;
+  onClose: () => void;
+}> = ({ leave, busy, onConfirm, onClose }) => {
   const dialog = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => {
     const el = dialog.current!;
@@ -167,6 +208,19 @@ const DisconnectDialog: React.FC<{ busy: boolean; onConfirm: () => void; onClose
         This app stops reading your calendar, deletes its saved access here and asks Google to end it. The activity
         already collected and your timesheet lines stay.
       </p>
+      {leave.enabled ? (
+        <p className="mt-3 font-semibold text-[#171717]">
+          Leave entries already written stay in your Google Calendar. To remove them, first switch off "Show my approved
+          leave in Google Calendar".
+        </p>
+      ) : (
+        leave.requests.length > 0 && (
+          <p className="mt-3 font-semibold text-[#171717]">
+            Leave entries that still wait to be removed stay in your Google Calendar. This app can no longer remove them
+            after you disconnect.
+          </p>
+        )
+      )}
       <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
         <button type="button" disabled={busy} onClick={onClose} className={smallButton}>Keep connected</button>
         <button type="button" disabled={busy} onClick={onConfirm} className={buttonClass}>

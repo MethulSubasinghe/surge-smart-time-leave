@@ -21,6 +21,7 @@ const EVENT_TYPES = [
   "access_request.revoke_raised", "access_request.cancelled",
   "external_identity.linked", "external_identity.corrected", "external_identity.self_connected", "external_identity.self_connect_refused",
   "evidence.assigned", "calendar.connected", "calendar.disconnected",
+  "calendar.leave_events_on", "calendar.leave_events_off",
   "timesheet.line_added", "timesheet.line_edited", "timesheet.submitted", "timesheet.group_approved",
   "timesheet.approved", "timesheet.returned", "timesheet.reopened", "settings.variance_changed",
   "leave.requested", "leave.withdrawn", "leave.approved", "leave.rejected",

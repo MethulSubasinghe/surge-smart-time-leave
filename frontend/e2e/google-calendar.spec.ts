@@ -109,3 +109,64 @@ test("us34 the timesheet asks for one week at a time and ends on the week chosen
   expect(weeks).toHaveLength(2); // the weeks passed on the way are never asked for
   expect(Date.parse(weeks[0]) - Date.parse(weeks[1])).toBe(21 * 86_400_000);
 });
+
+test("us24 a person switches approved leave in Google Calendar on and off again", async ({ page }) => {
+  const leave: Record<string, unknown> = {
+    enabled: false, last_sync_at: null, last_attempt_at: null, last_error_code: null, recovery_action: null, requests: [],
+  };
+  await fakeCalendar(page, { available: true, connected: true, leave });
+  const asked: string[] = [];
+  let answer = "connect_error=scope";
+  await page.route("**/api/integrations/google/connect**", (route) => {
+    asked.push(new URL(route.request().url()).search);
+    if (answer === "connected=google") Object.assign(leave, { enabled: true, requests: [{ leave_request_id: "a", status: "pending" }] });
+    return route.fulfill({ json: { authorize_url: `/?${answer}` } });
+  });
+  await signIn(page, "nina.kaur@surge.global");
+  await openTab(page, "Account & Security");
+  const google = page.getByRole("group", { name: /Google Calendar/ });
+  const show = google.getByRole("switch", { name: "Show my approved leave in Google Calendar" });
+  await expect(show).not.toBeChecked();
+  await expect(google).toContainText('Entries are called "Out of office", are private and show as busy.');
+  await expect(google).toContainText("not at the moment of approval");
+
+  await show.click();
+  await expect(page.getByText(/access to events was not allowed\. Nothing was changed/)).toBeVisible();
+  await expect(show).not.toBeChecked();
+  answer = "connected=google";
+  await show.click();
+  await expect(page.getByText(/^Your approved leave will be shown in Google Calendar\./)).toBeVisible();
+  expect(asked).toEqual(["?leave_events=true", "?leave_events=true"]);
+  await expect(show).toBeChecked();
+  await expect(google).toContainText("1 leave request: 1 waiting for the next sync.");
+
+  await page.route("**/api/integrations/google/sync", (route) => {
+    Object.assign(leave, {
+      last_sync_at: new Date().toISOString(), requests: [{ leave_request_id: "a", status: "written" }],
+    });
+    return route.fulfill({
+      json: {
+        imported: 0, updated: 0, unchanged: 0, skipped_cancelled: 0, skipped_all_day: 0, skipped_declined: 0,
+        skipped_not_invited: 0, skipped_no_end: 0, skipped_invalid: 0, skipped_outside_period: 0,
+      },
+    });
+  });
+  await google.getByRole("button", { name: "Sync now" }).click();
+  await expect(google).toContainText("1 leave request: 1 shown in Google Calendar.");
+  await google.getByRole("button", { name: "Disconnect" }).click();
+  await expect(page.getByRole("dialog")).toContainText("Leave entries already written stay in your Google Calendar.");
+  await page.getByRole("dialog").getByRole("button", { name: "Keep connected" }).click();
+
+  // Google is down: the switch is off at once, the entries wait for the next sync.
+  await page.route("**/api/integrations/google/leave-events", (route) => {
+    Object.assign(leave, {
+      enabled: false, last_error_code: "google_unavailable", recovery_action: "try_again_later",
+      requests: [{ leave_request_id: "a", status: "failed" }],
+    });
+    return route.fulfill({ json: [{ source: "calendar", live_calendar: { leave } }] });
+  });
+  await show.click();
+  await expect(show).not.toBeChecked();
+  await expect(google).toContainText("the entries of 1 leave request still wait to be removed");
+  await expect(google.getByRole("alert")).toContainText("Google Calendar did not answer in time. Try again later.");
+});

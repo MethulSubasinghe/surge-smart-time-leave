@@ -10,7 +10,7 @@ export const SYNC_ERRORS: Record<SyncErrorCode, string> = {
   import_conflict: "Another import or sync of your calendar was running at the same time.",
   unexpected: "Something went wrong in this app.",
   google_access_ended: "Google has ended this app's access to your calendar.",
-  google_permission: "Google did not allow this app to read your calendar.",
+  google_permission: "Google did not give this app the access it needs to your calendar.",
   google_rate_limited: "Google is limiting requests for now.",
   google_unavailable: "Google Calendar did not answer in time.",
   google_setup: "Google refused this app's set-up.",

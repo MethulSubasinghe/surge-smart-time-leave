@@ -311,6 +311,7 @@ def test_us31_someone_removed_by_mistake_can_be_added_back_the_same_day(env):
     assert (row.id, row.status, row.end_date) == (membership, "active", None)  # one row, so one project today
     assert rows(env, id=revoke.id)[0].status == "cancelled" and queue(env) == []
     assert env.client.post(url, headers=env.h(SARAH), json=body).status_code == 409
+    assert audits(env, "project.member_added")[-1].metadata_json["reopened"] is True
 
 
 def test_us31_reason_that_disappeared_stops_the_approval_and_the_queue_cancels_it(env):

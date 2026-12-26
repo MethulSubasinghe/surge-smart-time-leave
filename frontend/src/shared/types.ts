@@ -436,6 +436,18 @@ export type RecoveryAction =
   | "try_again_later"
   | "ask_it";
 
+export type LeaveEntryStatus = "pending" | "written" | "failed";
+
+// Approved leave in the person's own Google Calendar.
+export interface CalendarLeave {
+  enabled: boolean;
+  last_sync_at: string | null;
+  last_attempt_at: string | null;
+  last_error_code: SyncErrorCode | null;
+  recovery_action: RecoveryAction | null;
+  requests: { leave_request_id: string; status: LeaveEntryStatus }[]; // while enabled is false: still to be removed
+}
+
 // The person's own live Google Calendar.
 export interface LiveCalendar {
   available: boolean; // this app has Google credentials
@@ -447,6 +459,7 @@ export interface LiveCalendar {
   recovery_action: RecoveryAction | null;
   period_start: string;
   period_end: string;
+  leave: CalendarLeave;
 }
 
 export interface SourceInfo {

@@ -902,6 +902,7 @@ class ProjectService:
                 "project_code": project.code,
                 "membership_id": membership.id,
                 "start_date": membership.start_date.isoformat(),
+                "reopened": bool(covering),
             },
         )
         # Back before IT acted: the waiting revoke is cancelled. Back with an access that expired: one is raised.

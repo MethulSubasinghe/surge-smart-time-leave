@@ -26,7 +26,21 @@ import { SourceHealth } from "./SourceHealth";
 import { useAuth } from "../auth/AuthContext";
 
 const TOOL_NAMES: Record<string, string> = { github: "GitHub", jira: "Jira", google: "Google Calendar" };
+// google_leave: the same connection, with permission to write approved leave.
+type ConnectTarget = SourceInfo["source"] | "google" | "google_leave";
 const CONNECTING_KEY = "surge_connecting"; // the error redirect names no tool, so remember which one we started
+const LEAVE_WAS_ON_KEY = "surge_connecting_leave"; // the consent that comes back can lack writing
+const GOOGLE_CONNECTED = "Google Calendar connected. Press Sync now to read your meetings, or open My timesheet.";
+
+const LEAVE_NOT_ALLOWED =
+  "Your leave is not shown in Google Calendar, because access to events was not allowed. Nothing was changed, and reading your meetings goes on as before.";
+// Switching leave on: the connection there was is still there.
+const LEAVE_ERRORS: Record<string, string> = {
+  scope: LEAVE_NOT_ALLOWED,
+  denied: "Your leave is not shown in Google Calendar, because the sign-in was cancelled. Nothing was changed.",
+  exchange: "Google did not confirm the permission, so your leave is not shown in Google Calendar. Nothing was changed. Please try again later.",
+  collection_off: "Your leave is not shown in Google Calendar, because Calendar Meetings is switched off. Turn it on first.",
+};
 
 const CONNECT_ERRORS: Record<string, (tool: string) => string> = {
   state: () => "The connection took too long or was started in another browser. Please try again.",
@@ -37,6 +51,7 @@ const CONNECT_ERRORS: Record<string, (tool: string) => string> = {
   mismatch: (tool) => `You already have a different ${tool} account linked. Ask IT to change it.`,
   scope: (tool) => `${tool} was not connected, because reading your calendar was not allowed. Connect again and keep that permission ticked.`,
   collection_off: (tool) => `${tool} was not connected, because Calendar Meetings is switched off. Turn it on first.`,
+  leave_scope: () => LEAVE_NOT_ALLOWED,
   user_inactive: () => "Your Surge account is not active, so nothing was connected.",
 };
 
@@ -45,19 +60,19 @@ const CONNECT_ERRORS: Record<string, (tool: string) => string> = {
 const LOAD_SEARCH = window.location.search;
 let connectResultShown = false;
 
-function readConnectResult(): { message: string | null; error: string | null } {
+function readConnectResult(): { message: string | null; error: string | null; leaveAsked?: boolean } {
   if (connectResultShown) return { message: null, error: null };
   const search = new URLSearchParams(LOAD_SEARCH);
   const connected = search.get("connected");
   const failed = search.get("connect_error");
   if (connected && Object.hasOwn(TOOL_NAMES, connected)) {
-    const message = connected === "google"
-      ? "Google Calendar connected. Press Sync now to read your meetings, or open My timesheet."
-      : `${TOOL_NAMES[connected]} account connected.`;
-    return { message, error: null };
+    if (connected === "google")
+      return { message: GOOGLE_CONNECTED, error: null, leaveAsked: sessionStorage.getItem(LEAVE_WAS_ON_KEY) !== null };
+    return { message: `${TOOL_NAMES[connected]} account connected.`, error: null };
   }
   if (failed) {
     const pending = sessionStorage.getItem(CONNECTING_KEY) ?? "";
+    if (pending === "google_leave" && Object.hasOwn(LEAVE_ERRORS, failed)) return { message: null, error: LEAVE_ERRORS[failed] };
     const tool = Object.hasOwn(TOOL_NAMES, pending) ? TOOL_NAMES[pending] : "tool";
     return { message: null, error: (Object.hasOwn(CONNECT_ERRORS, failed) ? CONNECT_ERRORS[failed] : CONNECT_ERRORS.exchange)(tool) };
   }
@@ -71,8 +86,8 @@ export const AccountSecurityPage: React.FC = () => {
   const [savingPrivacy, setSavingPrivacy] = useState(false);
   const [sources, setSources] = useState<SourceInfo[]>([]);
   const [sourcesError, setSourcesError] = useState<string | null>(null);
-  const [connecting, setConnecting] = useState<SourceInfo["source"] | "google" | null>(null);
-  const [connectError, setConnectError] = useState<{ provider: SourceInfo["source"] | "google"; text: string } | null>(null);
+  const [connecting, setConnecting] = useState<ConnectTarget | null>(null);
+  const [connectError, setConnectError] = useState<{ provider: ConnectTarget; text: string } | null>(null);
 
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -92,6 +107,7 @@ export const AccountSecurityPage: React.FC = () => {
     url.searchParams.delete("connect_error");
     window.history.replaceState(null, "", url);
     sessionStorage.removeItem(CONNECTING_KEY);
+    sessionStorage.removeItem(LEAVE_WAS_ON_KEY);
   }, []);
 
   const loadSessions = useCallback(async () => {
@@ -133,6 +149,15 @@ export const AccountSecurityPage: React.FC = () => {
 
   if (!user) return null;
 
+  const calendarLeave = sources.find((s) => s.source === "calendar")?.live_calendar?.leave;
+  // What Google allowed is only known from the sources, which load later.
+  const shownMessage =
+    message !== GOOGLE_CONNECTED || !connectResult.leaveAsked || !calendarLeave
+      ? message
+      : calendarLeave.enabled
+      ? "Your approved leave will be shown in Google Calendar. Press Sync now to write it and to read your meetings, or open My timesheet."
+      : `${GOOGLE_CONNECTED} New leave is not written there, because access to events was not allowed.`;
+
   const handleTogglePrivacy = async (key: keyof PrivacySettings, value: boolean) => {
     if (!privacy) return;
     setError(null);
@@ -154,7 +179,7 @@ export const AccountSecurityPage: React.FC = () => {
     }
   };
 
-  const handleConnect = async (provider: SourceInfo["source"] | "google") => {
+  const handleConnect = async (provider: ConnectTarget) => {
     if (connecting) return;
     setConnectError(null);
     setError(null);
@@ -162,14 +187,16 @@ export const AccountSecurityPage: React.FC = () => {
     setConnecting(provider);
     try {
       const { authorize_url } = await apiRequest<{ authorize_url: string }>(
-        `/api/integrations/${provider}/connect`,
+        `/api/integrations/${provider === "google_leave" ? "google/connect?leave_events=true" : `${provider}/connect`}`,
         { method: "POST" }
       );
       sessionStorage.setItem(CONNECTING_KEY, provider);
+      if (provider === "google_leave" || (provider === "google" && calendarLeave?.enabled)) sessionStorage.setItem(LEAVE_WAS_ON_KEY, "1");
+      else sessionStorage.removeItem(LEAVE_WAS_ON_KEY);
       // A full page navigation: the provider's sign-in page cannot run inside the app.
       window.location.assign(authorize_url);
     } catch (err) {
-      const text = err instanceof ApiError ? err.detail : `Could not start connecting ${TOOL_NAMES[provider]}.`;
+      const text = err instanceof ApiError ? err.detail : `Could not start connecting ${TOOL_NAMES[provider] ?? TOOL_NAMES.google}.`;
       setConnectError({ provider, text });
       setConnecting(null); // on success the page is leaving, so the button stays disabled
     }
@@ -240,10 +267,10 @@ export const AccountSecurityPage: React.FC = () => {
           {error}
         </div>
       )}
-      {message && (
+      {shownMessage && (
         <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800 flex items-center gap-2">
           <CheckCircle2 className="w-4 h-4 shrink-0" />
-          {message}
+          {shownMessage}
         </div>
       )}
 
@@ -465,10 +492,10 @@ export const AccountSecurityPage: React.FC = () => {
                         <GoogleCalendar
                           live={src.live_calendar}
                           enabled={src.enabled}
-                          connecting={connecting === "google"}
+                          connecting={connecting === "google" || connecting === "google_leave" ? connecting : null}
                           connectBlocked={connecting !== null}
-                          connectError={connectError?.provider === "google" ? connectError.text : null}
-                          onConnect={() => void handleConnect("google")}
+                          connectError={connectError}
+                          onConnect={(target) => void handleConnect(target)}
                           onChanged={() => {
                             setMessage(null); // "connected" would contradict what happened since
                             setError(null);
