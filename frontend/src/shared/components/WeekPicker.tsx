@@ -1,6 +1,6 @@
 import React from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
-import { addDays, DAY_MS, dateLabel, dayLabel, saturdayOf, todayInColombo } from "../dates";
+import { addDays, DAY_MS, saturdayOf, todayInColombo, weekLabel } from "../dates";
 
 interface WeekPickerProps {
   weekStart: string; // a Saturday
@@ -24,16 +24,15 @@ export const WeekPicker: React.FC<WeekPickerProps> = ({ weekStart, onChange, all
       : weeksAgo > 0
       ? `${weeksAgo} weeks ago`
       : `In ${-weeksAgo} weeks`;
-  const friday = addDays(weekStart, 6);
 
   return (
     <div className="flex flex-wrap items-center gap-2">
       <button type="button" aria-label="Previous week" onClick={() => onChange(addDays(weekStart, -7))} className={arrowButton}>
         <ChevronLeft className="w-4 h-4" />
       </button>
-      <div className="text-sm font-semibold text-[#171717] tabular-nums min-w-52 text-center" aria-live="polite">
+      <div className="text-sm font-semibold text-[#171717] tabular-nums w-52 sm:w-64 text-center" aria-live="polite">
         <div className="text-[11px] font-bold uppercase tracking-wider text-[#E91D27]">{weekName}</div>
-        {dayLabel(weekStart)} – {dayLabel(friday)} {dateLabel(friday).replace(/^\d+ /, "")}
+        {weekLabel(weekStart)}
       </div>
       <button
         type="button"

@@ -226,24 +226,28 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
             </button>
           )}
 
-          {/* Upcoming Module: HR Payroll CSV (Sprint 2, HR only) */}
+          {/* Active: Export for HR */}
           {caps.can_export_payroll && (
-            <div className="bg-white/70 rounded-2xl border border-dashed border-neutral-300 p-6">
+            <button
+              type="button"
+              onClick={() => onNavigate("reports")}
+              className="text-left bg-white rounded-2xl border border-neutral-200/90 hover:border-[#171717] p-6 transition group cursor-pointer"
+            >
               <div className="flex items-center justify-between mb-4">
-                <div className="w-10 h-10 rounded-xl bg-neutral-100 text-neutral-500 flex items-center justify-center">
+                <div className="w-10 h-10 rounded-xl bg-[#171717] text-white flex items-center justify-center group-hover:bg-[#E91D27] transition-colors">
                   <FileSpreadsheet className="w-5 h-5" />
                 </div>
-                <span className="text-[11px] font-semibold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-neutral-100 text-neutral-500">
-                  Next • Sprint 2
+                <span className="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700">
+                  Live • Sprint 2
                 </span>
               </div>
-              <h3 className="font-display text-base font-bold text-neutral-700">
-                HR Payroll CSV Export
+              <h3 className="font-display text-base font-bold text-[#171717]">
+                Export Time &amp; Leave
               </h3>
               <p className="text-xs text-neutral-500 mt-1.5 leading-relaxed">
-                Generate payroll-ready `.csv` exports from approved employee timesheets for Surge&apos;s payroll software.
+                Download approved time and approved leave as a CSV file, by period and department.
               </p>
-            </div>
+            </button>
           )}
         </div>
       </div>

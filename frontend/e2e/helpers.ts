@@ -10,7 +10,7 @@ export async function signIn(page: Page, email: string) {
 // Tabs past the fifth sit under More.
 export async function openTab(page: Page, name: string) {
   const tab = page.getByRole("button", { name, exact: true });
-  const more = page.getByRole("button", { name: "More", exact: true });
+  const more = page.getByRole("button", { name: /^More(,|$)/ }); // its name is longer when it holds the current page
   await expect(tab.or(more).first()).toBeVisible();
   if (!(await tab.isVisible())) await more.click();
   await tab.click();

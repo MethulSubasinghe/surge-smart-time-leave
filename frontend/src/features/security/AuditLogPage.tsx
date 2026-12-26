@@ -26,6 +26,7 @@ const EVENT_TYPES = [
   "leave.cancellation_requested", "leave.cancelled", "leave.cancellation_refused", "leave.corrected",
   "leave.type_created", "leave.type_updated", "leave.policy_added", "leave.policy_corrected",
   "leave.holiday_added", "leave.holiday_deleted", "leave.balance_adjusted",
+  "report.exported",
 ];
 
 export const AuditLogPage: React.FC = () => {

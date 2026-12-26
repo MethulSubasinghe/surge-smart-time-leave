@@ -5,12 +5,31 @@ import { WeekPicker } from "../../shared/components/WeekPicker";
 import { dateLabel, saturdayOf, todayInColombo } from "../../shared/dates";
 import type { MemberAllocation, Project, ProjectAllocations } from "../../shared/types";
 import { useAuth } from "../auth/AuthContext";
+import { PlannedVsActual } from "../reports/PlannedVsActual";
+import { TeamCapacity } from "../reports/TeamCapacity";
 
 const toHours = (text: string) => (text === "" ? null : Number(text)); // empty = not set, 0 is a value
 
+const VIEWS = {
+  hours: {
+    label: "Planned hours",
+    help: "Hours planned for each project member, week by week (Saturday to Friday). Only the project's manager can change them.",
+  },
+  capacity: {
+    label: "Team capacity",
+    help: "Who is available in a week (Saturday to Friday), after public holidays and approved leave.",
+  },
+  actual: {
+    label: "Planned vs actual",
+    help: "Hours planned on a project next to the hours that were worked and approved.",
+  },
+};
+type View = keyof typeof VIEWS;
+
 export const PlanningPage: React.FC = () => {
   const { user } = useAuth();
-  const [projects, setProjects] = useState<Project[] | null>(null);
+  const [view, setView] = useState<View>("hours");
+  const [allProjects, setAllProjects] = useState<Project[] | null>(null);
   const [projectId, setProjectId] = useState("");
   const [weekStart, setWeekStart] = useState(() => saturdayOf(todayInColombo()));
   const [data, setData] = useState<ProjectAllocations | null>(null);
@@ -21,17 +40,23 @@ export const PlanningPage: React.FC = () => {
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    apiRequest<Project[]>("/api/projects?status=active")
+    apiRequest<Project[]>("/api/projects")
       .then((list) => {
-        setProjects(list);
-        setProjectId(list[0]?.id ?? "");
+        setAllProjects(list);
+        setProjectId(list.find((p) => p.status === "active")?.id ?? "");
       })
       .catch((err) => setError(err instanceof ApiError ? err.detail : "Unable to load projects."));
   }, []);
 
+  const projects = allProjects?.filter((p) => p.status === "active");
+  // The server refuses these reports to Leadership, who do see the planned hours.
+  const canSeeReports = user?.capabilities.can_create_projects || user?.capabilities.is_project_manager;
+  // Closed projects keep their hours; one that was never approved has none.
+  const reportProjects = allProjects?.filter((p) => p.status === "active" || p.status === "closed") ?? null;
+
   // isLive drops a response that lands after the user moved to another project or week.
   const loadData = useCallback(async (isLive: () => boolean) => {
-    if (!projectId) return;
+    if (!projectId || view !== "hours") return;
     setLoading(true);
     setError(null);
     try {
@@ -42,7 +67,7 @@ export const PlanningPage: React.FC = () => {
     } finally {
       if (isLive()) setLoading(false);
     }
-  }, [projectId, weekStart]);
+  }, [projectId, weekStart, view]);
 
   useEffect(() => {
     let live = true;
@@ -104,17 +129,45 @@ export const PlanningPage: React.FC = () => {
             </div>
             <h1 className="font-display text-2xl font-extrabold text-[#171717]">Planning</h1>
             <p className="text-sm text-neutral-500 mt-1 max-w-2xl">
-              Hours planned for each project member, week by week (Saturday to Friday). Only the project&apos;s manager
-              can change them.
+              {VIEWS[view].help}
             </p>
           </div>
         </div>
         {/* The fieldset stops a switch while a save is on its way. */}
-        <fieldset disabled={saving} className="min-w-0 lg:shrink-0">
-          <legend className="sr-only">Week</legend>
-          <WeekPicker weekStart={weekStart} onChange={(week) => switchTo(() => setWeekStart(week))} allowFuture />
-        </fieldset>
+        {view === "hours" && (
+          <fieldset disabled={saving} className="min-w-0 lg:shrink-0">
+            <legend className="sr-only">Week</legend>
+            <WeekPicker weekStart={weekStart} onChange={(week) => switchTo(() => setWeekStart(week))} allowFuture />
+          </fieldset>
+        )}
       </div>
+
+      {canSeeReports && (
+        <fieldset disabled={saving} className="min-w-0">
+          <legend className="sr-only">View</legend>
+          <div className="inline-flex flex-wrap gap-1 rounded-2xl bg-neutral-200/60 p-1">
+            {(Object.keys(VIEWS) as View[]).map((v) => (
+              <button
+                key={v}
+                type="button"
+                aria-pressed={v === view}
+                onClick={() =>
+                  v !== view &&
+                  switchTo(() => {
+                    setView(v);
+                    if (allProjects) setError(null); // without them the message is about every view
+                  })
+                }
+                className={`rounded-full px-4 py-1.5 text-xs font-semibold cursor-pointer transition-colors ${
+                  v === view ? "bg-[#171717] text-white" : "text-neutral-600 hover:text-[#171717]"
+                }`}
+              >
+                {VIEWS[v].label}
+              </button>
+            ))}
+          </div>
+        </fieldset>
+      )}
 
       {error && (
         <div role="alert" className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-[#E91D27] flex items-center justify-between gap-3">
@@ -133,7 +186,11 @@ export const PlanningPage: React.FC = () => {
         </div>
       )}
 
-      {projects?.length === 0 ? (
+      {view === "capacity" ? (
+        <TeamCapacity projects={reportProjects} />
+      ) : view === "actual" ? (
+        <PlannedVsActual projects={reportProjects} />
+      ) : projects?.length === 0 ? (
         <div className="bg-white rounded-2xl border border-neutral-200/90 p-10 text-center text-sm text-neutral-500">
           No active projects to plan.
         </div>

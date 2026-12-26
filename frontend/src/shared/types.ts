@@ -681,6 +681,76 @@ export interface LeaveCorrection {
   returned_weeks: string[];
 }
 
+// ---------- Reports (reports/schemas.py) ----------
+
+interface WorkTotals {
+  approved_hours: number; // final approval given, overtime included
+  approved_overtime_hours: number;
+  submitted_hours: number; // not finally approved yet, overtime included
+}
+
+export interface CapacityHours extends WorkTotals {
+  scheduled_hours: number;
+  holiday_hours: number;
+  leave_hours: number;
+  available_hours: number;
+  pending_leave_hours: number; // not subtracted
+}
+
+export interface CapacityRow extends CapacityHours {
+  user_id: string;
+  user_name: string;
+  week_start: string;
+}
+
+export interface CapacityReport {
+  work_scope: "all" | "own_projects";
+  rows: CapacityRow[];
+  totals: CapacityHours;
+}
+
+export interface PlannedActualRow extends WorkTotals {
+  user_id: string;
+  user_name: string;
+  week_start: string;
+  planned_hours: number | null; // null = not set
+  difference_hours: number | null;
+  variance_reason: string | null;
+}
+
+export interface PlannedActualReport {
+  rows: PlannedActualRow[];
+  totals: WorkTotals & {
+    planned_hours: number | null;
+    difference_hours: number | null;
+    approved_without_plan_hours: number; // approved = planned + difference + this
+  };
+}
+
+export interface UtilisationHours extends WorkTotals {
+  available_hours: number;
+  utilisation_percent: number | null; // null = not applicable
+}
+
+export interface UtilisationReport {
+  formula: string;
+  total: UtilisationHours;
+  departments: (UtilisationHours & { department_code: DepartmentCode; department_name: string })[];
+  projects: (UtilisationHours & { project_id: string | null; project_code: string; project_name: string })[]; // null = Internal
+  work_types: (UtilisationHours & { type: string })[];
+}
+
+export interface ExportSummary {
+  time_zone: string;
+  row_count: number;
+  work_hours: number; // overtime not included
+  overtime_hours: number;
+  leave_hours: number; // the three below together
+  paid_leave_hours: number;
+  unpaid_leave_hours: number;
+  paid_exception_hours: number;
+}
+
 // ---------- Notifications (notifications/schemas.py) ----------
 
 export interface Notification {

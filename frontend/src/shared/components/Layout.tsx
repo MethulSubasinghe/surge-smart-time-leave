@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  BarChart3,
   Bell,
   CalendarDays,
   CalendarRange,
@@ -29,6 +30,7 @@ export type NavTab =
   | "leave"
   | "approvals"
   | "planning"
+  | "reports"
   | "access_requests"
   | "audit_logs"
   | "settings"
@@ -93,6 +95,12 @@ export const Layout: React.FC<LayoutProps> = ({ activeTab, onSelectTab, children
       visible: canSeeDirectory,
     },
     { id: "planning", label: "Planning", icon: <CalendarRange className="w-4 h-4" />, visible: caps.can_view_projects },
+    {
+      id: "reports",
+      label: "Reports",
+      icon: <BarChart3 className="w-4 h-4" />,
+      visible: caps.can_export_payroll || caps.can_approve_projects, // HR: export. Leadership: utilisation.
+    },
     {
       id: "access_requests",
       label: "Access requests",

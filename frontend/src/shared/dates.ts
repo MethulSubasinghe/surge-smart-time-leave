@@ -19,6 +19,17 @@ export const dayLabel = (iso: string) =>
   new Date(iso).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", timeZone: "UTC" });
 export const dateLabel = (iso: string) =>
   new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+// "Sat 19 Dec – Fri 25 Dec 2026"; the first year only where it differs.
+export const weekLabel = (weekStart: string) => {
+  const friday = addDays(weekStart, 6);
+  const label = (iso: string) => `${dayLabel(iso)} ${dateLabel(iso).replace(/^\d+ /, "")}`;
+  const first = label(weekStart);
+  return `${weekStart.slice(0, 4) === friday.slice(0, 4) ? first.replace(/ \d{4}$/, "") : first} – ${label(friday)}`;
+};
+console.assert(
+  weekLabel("2026-12-26") === "Sat 26 Dec 2026 – Fri 1 Jan 2027" && weekLabel("2026-11-28") === "Sat 28 Nov – Fri 4 Dec 2026",
+  "weekLabel must name the month of both days, and both years where they differ"
+);
 export const thisAndNextYear = () => {
   const year = Number(todayInColombo().slice(0, 4));
   return [year, year + 1];

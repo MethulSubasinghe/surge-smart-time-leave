@@ -40,6 +40,7 @@ async function silentRefresh(): Promise<string | null> {
     return inFlightRefresh;
   }
 
+  const before = getStoredAccessToken();
   inFlightRefresh = (async () => {
     try {
       const res = await fetch("/api/auth/refresh", { method: "POST", credentials: "include" });
@@ -48,6 +49,10 @@ async function silentRefresh(): Promise<string | null> {
         return null;
       }
       const data = (await res.json()) as TokenResponse;
+      // The person signed out, or in again, meanwhile. With no token before and none now, a session may be restored.
+      if (getStoredAccessToken() !== before) {
+        return null;
+      }
       setSessionTokens(data.access_token);
       return data.access_token;
     } catch {
@@ -61,11 +66,12 @@ async function silentRefresh(): Promise<string | null> {
   return inFlightRefresh;
 }
 
-export async function apiRequest<T>(
-  path: string,
-  options: RequestInit = {},
-  { skipAuthRetry = false }: { skipAuthRetry?: boolean } = {}
-): Promise<T> {
+interface AuthOptions {
+  skipAuthRetry?: boolean;
+}
+
+/** The one place that signs a request, renews an expired token once and turns a refusal into an ApiError. */
+async function apiFetch(path: string, options: RequestInit, { skipAuthRetry = false }: AuthOptions): Promise<Response> {
   const headers = new Headers(options.headers || {});
   // FormData needs the browser to set the multipart boundary itself.
   if (!headers.has("Content-Type") && options.body && !(options.body instanceof FormData)) {
@@ -77,44 +83,41 @@ export async function apiRequest<T>(
     headers.set("Authorization", `Bearer ${token}`);
   }
 
-  const response = await fetch(path, {
-    ...options,
-    headers,
-    credentials: "include",
-  });
+  const send = () => fetch(path, { ...options, headers, credentials: "include" });
+  let response = await send();
 
   if (response.status === 401 && !skipAuthRetry && !path.startsWith("/api/auth/login")) {
     const freshToken = await silentRefresh();
     if (freshToken) {
       headers.set("Authorization", `Bearer ${freshToken}`);
-      const retry = await fetch(path, {
-        ...options,
-        headers,
-        credentials: "include",
-      });
-      if (retry.ok) {
-        return (await retry.json()) as T;
-      }
-      const retryErr = await parseError(retry);
-      if (retry.status === 401 && unauthorizedHandler) {
-        unauthorizedHandler();
-      }
-      throw retryErr;
+      response = await send();
     }
-    if (unauthorizedHandler) {
-      unauthorizedHandler();
+    if (response.status === 401) {
+      unauthorizedHandler?.();
     }
   }
 
   if (!response.ok) {
     throw await parseError(response);
   }
+  return response;
+}
 
-  if (response.status === 204) {
-    return undefined as T;
-  }
+export async function apiRequest<T>(path: string, options: RequestInit = {}, auth: AuthOptions = {}): Promise<T> {
+  const response = await apiFetch(path, options, auth);
+  return response.status === 204 ? (undefined as T) : ((await response.json()) as T);
+}
 
-  return (await response.json()) as T;
+/** Saves the answer as a file under the name the server gives it, and returns that name. */
+export async function apiDownload(path: string): Promise<string> {
+  const response = await apiFetch(path, {}, {});
+  const name = /filename="([^"]+)"/.exec(response.headers.get("Content-Disposition") ?? "")?.[1] ?? "download";
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(await response.blob());
+  link.download = name;
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(link.href), 60_000); // some browsers read it after the click returns
+  return name;
 }
 
 async function parseError(response: Response): Promise<ApiError> {

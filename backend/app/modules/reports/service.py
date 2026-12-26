@@ -40,7 +40,8 @@ FORMULA = (
     "Overtime counts as approved work but adds no available hours, so the result can be above 100%. "
     "Projects and work types are divided by the available hours of everyone, so each list adds up to the total. "
     "Scheduled hours use each person's current weekly hours, also for past weeks. "
-    "Every day of the period counts, so days without approved timesheets yet make the result lower."
+    "Every day of the period counts, so days without approved timesheets yet make the result lower. "
+    "Leadership keeps no timesheets but counts as available, which also makes the total lower."
 )
 EXPORT_COLUMNS = (
     "Employee", "Email", "Department", "Date", "Record", "Category", "Project",

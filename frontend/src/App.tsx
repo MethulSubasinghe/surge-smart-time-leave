@@ -7,6 +7,7 @@ import { LeavePage } from "./features/leave/LeavePage";
 import { OverviewPage } from "./features/overview/OverviewPage";
 import { PlanningPage } from "./features/planning/PlanningPage";
 import { ProjectsPage } from "./features/projects/ProjectsPage";
+import { ReportsPage } from "./features/reports/ReportsPage";
 import { MyTimesheetPage } from "./features/timesheets/MyTimesheetPage";
 import { AuditLogPage } from "./features/security/AuditLogPage";
 import { SettingsPage } from "./features/settings/SettingsPage";
@@ -51,6 +52,7 @@ const AuthenticatedShell: React.FC = () => {
       {activeTab === "leave" && <LeavePage />}
       {activeTab === "approvals" && <ApprovalsPage />}
       {activeTab === "planning" && <PlanningPage />}
+      {activeTab === "reports" && <ReportsPage />}
       {activeTab === "access_requests" && <AccessRequestsPage />}
       {activeTab === "audit_logs" && <AuditLogPage />}
       {activeTab === "settings" && <SettingsPage />}
