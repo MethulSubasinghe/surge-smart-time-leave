@@ -421,12 +421,13 @@ class LeaveService:
             if a.type_id == leave_type.id))
         adjustment = LeaveAdjustment(**payload.model_dump(), created_by_user_id=actor.id)
         db.add(adjustment)
-        # The reason may be personal, so it stays on the adjustment and out of the audit log.
+        db.flush()
+        # The reason and the type (sick leave) are personal: they stay on the adjustment, which only HR can open.
         self._audit(
             db, actor, ctx, "leave.balance_adjusted",
-            f"{leave_type.name} {payload.year} adjusted by {payload.hours:+}h.",
+            f"Leave balance {payload.year} adjusted by {payload.hours:+}h.",
             target_user_id=payload.user_id,
-            metadata={"type_code": leave_type.code, "year": payload.year, "hours": float(payload.hours),
+            metadata={"adjustment_id": adjustment.id, "year": payload.year, "hours": float(payload.hours),
                       "old_adjustment_total": old_total, "new_adjustment_total": old_total + float(payload.hours)},
         )
         db.commit()

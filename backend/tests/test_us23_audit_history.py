@@ -68,6 +68,7 @@ def test_us23_leave_correction_and_balance_adjustment_keep_before_and_after_with
         assert resp.status_code == 201, resp.text
     row = latest(env, "leave.balance_adjusted", NADIA, DANIEL)
     assert (row["old_adjustment_total"], row["hours"], row["new_adjustment_total"]) == (6, -2, 4)
+    assert "annual" not in str(row).lower()  # the type of leave (sick leave) is personal too
     assert SECRET not in str(history(env))
 
 
