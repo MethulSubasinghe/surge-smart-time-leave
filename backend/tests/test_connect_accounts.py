@@ -263,8 +263,9 @@ def test_jira_success_and_account_of_someone_else_is_taken(oauth):
     assert resp.headers["location"] == f"{APP}/?connected=jira"
     db = SessionLocal()
     try:
+        # Atlassian also sends the email. It is not needed for matching, so it is not stored.
         assert projects_contract.find_user_by_external_handle(
-            db, provider="jira", email="daniel.okafor@example.com") == daniel["user"]["id"]
+            db, provider="jira", email="daniel.okafor@example.com") is None
     finally:
         db.close()
 

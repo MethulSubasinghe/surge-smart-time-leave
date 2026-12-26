@@ -208,11 +208,11 @@ class ProjectsContract:
         return identity.handle if identity else None
 
     def link_self_connected_identity(
-        self, db: Session, *, user_id: str, provider: str, handle: str, email: str | None, ctx: RequestContext
+        self, db: Session, *, user_id: str, provider: str, handle: str, ctx: RequestContext
     ) -> str | None:
         """Link a tool account the person proved they own (OAuth). None if linked, else "taken" / "mismatch"."""
         return project_service.link_self_connected(
-            db, user_id=user_id, provider=provider, handle=handle, email=email, ctx=ctx
+            db, user_id=user_id, provider=provider, handle=handle, ctx=ctx
         )
 
 

@@ -120,8 +120,8 @@ def start(db: Session, user_id: str, session_id: str, provider: str, *, leave_ev
     return f"{config['authorize']}?{urlencode(query)}", cookie
 
 
-def _fetch_account(settings: Settings, provider: str, code: str) -> tuple[str, str | None]:
-    """Exchange the code, read the account once, drop the token. Returns (handle, email)."""
+def _fetch_account(settings: Settings, provider: str, code: str) -> str:
+    """Exchange the code, read the account once, drop the token. Returns the handle and never the account's email."""
     config = _PROVIDERS[provider]
     client_id, client_secret = _credentials(settings, provider)
     exchange = {"client_id": client_id, "client_secret": client_secret, "code": code,
@@ -148,16 +148,14 @@ def _fetch_account(settings: Settings, provider: str, code: str) -> tuple[str, s
     if provider == "github":
         # shortcut: only the login is kept (no column for GitHub's numeric id), so a GitHub rename breaks
         # matching until IT corrects the handle; upgrade = add an external_id column with a migration.
-        handle, email = body.get("login"), None
+        handle = body.get("login")
     else:
         if body.get("account_type") != "atlassian" or body.get("account_status") != "active":
             raise _Failed("inactive")
-        handle, email = body.get("account_id"), body.get("email")
+        handle = body.get("account_id")
     if not isinstance(handle, str) or not handle.strip() or len(handle) > 255:
         raise _Failed("exchange")
-    if not isinstance(email, str) or not 3 <= len(email) <= 255 or "@" not in email:
-        email = None
-    return handle, email
+    return handle
 
 
 def _require_may_connect_calendar(db: Session, user_id: str, session_id: str) -> UserSummaryDTO:
@@ -331,9 +329,9 @@ def finish(
         user = identity_contract.get_user_summary(db, claims.get("sub", ""))
         if user is None or not user.is_active:
             raise _Failed("user_inactive")
-        handle, email = _fetch_account(settings, provider, code)
+        handle = _fetch_account(settings, provider, code)
         refusal = projects_contract.link_self_connected_identity(
-            db, user_id=user.id, provider=provider, handle=handle, email=email, ctx=ctx
+            db, user_id=user.id, provider=provider, handle=handle, ctx=ctx
         )
         if refusal:
             raise _Failed(refusal)  # "taken" (someone else's) or "mismatch" (they already linked another)

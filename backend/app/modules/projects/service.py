@@ -1871,22 +1871,15 @@ class ProjectService:
         return True
 
     def link_self_connected(
-        self, db: Session, *, user_id: str, provider: str, handle: str, email: str | None, ctx: RequestContext
+        self, db: Session, *, user_id: str, provider: str, handle: str, ctx: RequestContext
     ) -> str | None:
         """Link an account the person proved they own (OAuth). None when linked, else "taken" / "mismatch"."""
         handle = normalize_handle(provider, handle)
-        email = email.strip().lower() if email else None
-        if email and self._email_taken(db, provider=provider, email=email, user_id=user_id):
-            email = None  # the proven account id wins; someone else's recorded email is left for IT to correct
         identity, refusal = self._identity_clash(db, user_id=user_id, provider=provider, handle=handle)
         if identity is not None and refusal is None:
-            # The same account again: nothing to audit; only fill a missing email.
-            if email and identity.email is None:
-                identity.email = email
-                db.commit()
-            return None
+            return None  # the same account again: nothing to audit
         if refusal is None:
-            identity = ExternalIdentity(user_id=user_id, provider=provider, handle=handle, email=email)
+            identity = ExternalIdentity(user_id=user_id, provider=provider, handle=handle)
             db.add(identity)
             try:
                 db.flush()
