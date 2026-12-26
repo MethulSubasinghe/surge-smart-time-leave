@@ -7,6 +7,8 @@ from app.modules.integrations.models import (
     ActivityLog,
     CalendarConnection,
     CalendarEventLink,
+    CalendarLeaveEvent,
+    CalendarLeaveSwitch,
     DiscardedEventCount,
     EvidenceSource,
     SyncState,
@@ -107,6 +109,26 @@ class IntegrationsRepository:
 
     def delete_calendar_links(self, db: Session, *, user_id: str) -> None:
         db.execute(delete(CalendarEventLink).where(CalendarEventLink.user_id == user_id))
+
+    def list_leave_events(self, db: Session, *, user_id: str) -> list[CalendarLeaveEvent]:
+        return list(db.scalars(select(CalendarLeaveEvent).where(CalendarLeaveEvent.user_id == user_id)).all())
+
+    def add_leave_event(self, db: Session, row: CalendarLeaveEvent) -> None:
+        db.add(row)
+
+    def delete_leave_event(self, db: Session, row: CalendarLeaveEvent) -> None:
+        db.delete(row)
+
+    def get_leave_switch(self, db: Session, *, user_id: str) -> CalendarLeaveSwitch | None:
+        # populate_existing: it may have changed while this session waited for the lock on the connection.
+        return db.get(CalendarLeaveSwitch, user_id, populate_existing=True)
+
+    def add_leave_switch(self, db: Session, row: CalendarLeaveSwitch) -> None:
+        db.add(row)
+
+    def delete_leave_switch_and_events(self, db: Session, *, user_id: str) -> None:
+        for table in (CalendarLeaveSwitch, CalendarLeaveEvent):
+            db.execute(delete(table).where(table.user_id == user_id))
 
     def last_import_at(self, db: Session, *, user_id: str, source: str) -> datetime | None:
         return db.scalar(

@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field, computed_field, model_validator
 from app.modules.integrations.models import (
     EvidenceEventType,
     EvidenceSource,
+    LeaveEventStatus,
     MatchStatus,
     RecoveryAction,
     SyncErrorCode,
@@ -99,6 +100,26 @@ class DiscardedCountOut(BaseModel):
     count: int
 
 
+class LeaveInCalendarOut(BaseModel):
+    """One leave request in the person's calendar (US24); the worst status of its entries."""
+
+    leave_request_id: str
+    status: LeaveEventStatus
+
+
+class CalendarLeaveOut(BaseModel):
+    """Approved leave in the person's Google Calendar (US24): for the person only."""
+
+    enabled: bool
+    last_sync_at: datetime | None  # last time the calendar was brought up to date
+    last_attempt_at: datetime | None
+    last_error_code: SyncErrorCode | None
+    recovery_action: RecoveryAction | None
+    # Leave that is not over, and older leave with something left to do. Leave that was cancelled, or any leave
+    # while enabled is false, is listed until its entries are removed.
+    requests: list[LeaveInCalendarOut]
+
+
 class LiveCalendarOut(BaseModel):
     """The person's live Google Calendar (US34). Nothing here comes from Google itself."""
 
@@ -112,6 +133,7 @@ class LiveCalendarOut(BaseModel):
     # First and last day that is read: four weeks before the current Saturday-Friday week, and that week.
     period_start: date
     period_end: date
+    leave: CalendarLeaveOut
 
 
 class SourceInfoOut(BaseModel):

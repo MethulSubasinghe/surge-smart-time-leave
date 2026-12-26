@@ -4,10 +4,12 @@ import json
 import logging
 import re
 import traceback
-from collections import Counter
+import uuid
+from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
+from time import monotonic
 
 from fastapi import HTTPException, status
 from icalendar import Calendar
@@ -21,12 +23,15 @@ from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
 from app.modules.integrations import connect, google_calendar
 from app.modules.integrations.calendar_events import ONCE, TEXT_MAX, Meeting, from_google, read_ics, storable
+from app.modules.integrations.leave_events import LeaveEvent, is_leave_event, leave_events, request_part
 from app.modules.integrations.models import (
     ActivityLog,
     CalendarConnection,
     CalendarEventLink,
+    CalendarLeaveEvent,
     EvidenceEventType,
     EvidenceSource,
+    LeaveEventStatus,
     MatchStatus,
     RecoveryAction,
     SyncErrorCode,
@@ -35,16 +40,19 @@ from app.modules.integrations.models import (
 from app.modules.integrations.repository import integrations_repo
 from app.modules.integrations.schemas import (
     CalendarImportOut,
+    CalendarLeaveOut,
     CalendarSyncOut,
     DayPresenceOut,
     DiscardedCountOut,
     EvidenceAssignRequest,
     EvidenceOut,
     EvidencePresenceOut,
+    LeaveInCalendarOut,
     LiveCalendarOut,
     ProjectPresenceOut,
     SourceInfoOut,
 )
+from app.modules.leave.contracts import leave_contract
 from app.modules.projects.contracts import ProjectSummaryDTO, projects_contract
 
 logger = logging.getLogger(__name__)
@@ -85,6 +93,7 @@ _SOURCE_RULES = {
 }
 
 SYNC_INTERVAL = timedelta(minutes=15)
+_WRITE_MIN_SECONDS = 0.5  # with less left after reading, writing leave waits for the next sync
 _EVENT_ID_MAX = 1024  # Google's own limit
 # Waiting does not help: only the person can, by connecting again.
 _NEEDS_RECONNECT = {SyncErrorCode.GOOGLE_ACCESS_ENDED.value, SyncErrorCode.GOOGLE_PERMISSION.value}
@@ -116,6 +125,12 @@ _IMPORT_FAILURES = {
         status.HTTP_503_SERVICE_UNAVAILABLE, "Google refused this app's set-up. Ask IT to check it.",
         RecoveryAction.ASK_IT),
 }
+
+
+def _waits(state: SyncState | None, now: datetime) -> bool:
+    """My timesheet does not try again yet: it is too soon, or only connecting again helps."""
+    return state is not None and (
+        state.last_error_code in _NEEDS_RECONNECT or now - _as_utc(state.last_attempt_at) < SYNC_INTERVAL)
 
 
 class _ImportFailed(Exception):
@@ -665,6 +680,8 @@ class IntegrationsService:
         """
         if m is None:
             return "skipped_invalid", None
+        if is_leave_event(m.uid):  # leave we wrote ourselves (US24), exported to a file
+            return "skipped_not_invited", None
         uid_key = m.uid if len(m.uid) <= _UID_MAX else hashlib.sha256(m.uid.encode()).hexdigest()
         prefix = f"calendar:{actor.id}:{uid_key}:"
         row, replaced = self._find_meeting(db, actor.id, prefix, m)
@@ -747,7 +764,8 @@ class IntegrationsService:
     def sync_google_calendar(self, db: Session, actor_user_id: str, *, auto: bool = False) -> CalendarSyncOut | None:
         """
         Three steps: a short transaction that claims the sync, Google without a transaction, a short transaction
-        that stores the result if the connection and the person's switch are still the same.
+        that stores the result if the connection and the person's switch are still the same. Then approved leave is
+        written (US24) in what is left of the time, so reading always goes first.
         auto: when My timesheet opens. Returns None when there is nothing to do or it failed.
         """
         actor = self._get_actor_summary(db, actor_user_id)
@@ -755,18 +773,20 @@ class IntegrationsService:
             return None
         conn = integrations_repo.get_calendar_connection(db, user_id=actor.id, for_update=True)
         state = integrations_repo.get_sync_state(db, user_id=actor.id, source=connect.GOOGLE_SYNC_SOURCE)
-        refusal = None
+        refusal, collection_off = None, False
         if not connect.is_available(connect.GOOGLE):
             refusal = status.HTTP_503_SERVICE_UNAVAILABLE, "Connecting google is not set up."
         elif conn is None:
             refusal = status.HTTP_409_CONFLICT, "Your Google Calendar is not connected."
         elif not identity_contract.get_privacy_flags(db, actor.id).calendar_enabled:
-            refusal = status.HTTP_409_CONFLICT, connect.CALENDAR_OFF + "sync."
+            refusal, collection_off = (status.HTTP_409_CONFLICT, connect.CALENDAR_OFF + "sync."), True
         now = datetime.now(timezone.utc)
-        waits = auto and state is not None and (
-            state.last_error_code in _NEEDS_RECONNECT or now - _as_utc(state.last_attempt_at) < SYNC_INTERVAL)
-        if refusal or waits:
+        if refusal or (auto and _waits(state, now)):
+            leave_state = integrations_repo.get_sync_state(db, user_id=actor.id, source=connect.GOOGLE_LEAVE_SOURCE)
+            leave_waits = auto and _waits(leave_state, now)
             db.commit()  # give the lock back
+            if collection_off and not leave_waits:  # removing our own entries collects nothing
+                self._write_leave(db, actor.id, google_calendar.LIMIT_SECONDS)
             if auto:
                 return None
             raise HTTPException(status_code=refusal[0], detail=refusal[1])
@@ -782,6 +802,7 @@ class IntegrationsService:
         db.commit()  # no lock and no open transaction from here until Google has answered
 
         counts: Counter = Counter()
+        write_before = monotonic() + google_calendar.LIMIT_SECONDS
         try:
             listing = google_calendar.list_events(
                 encrypted, sync_token, business_day_start(days[0]), business_day_start(days[1] + timedelta(days=1)))
@@ -801,10 +822,22 @@ class IntegrationsService:
             if self._same_connection(db, actor.id, before):
                 self._record_failure(db, actor.id, code, connect.GOOGLE_SYNC_SOURCE)
             db.commit()
+            if not isinstance(exc, google_calendar.GoogleFailed):  # a problem of ours with a meeting, not of Google
+                self._write_leave(db, actor.id, write_before - monotonic())
             if auto:
                 return None
             http_status, detail, _ = _IMPORT_FAILURES[code]
             raise HTTPException(status_code=http_status, detail=detail) from None
+        if conn is None and not auto:
+            now_there = integrations_repo.get_calendar_connection(db, user_id=actor.id)
+            replaced = now_there is None or now_there.connection_id != before[0] or not self._may_use_calendar(db, actor.id)
+            db.commit()
+            if replaced:  # otherwise another sync was faster and stored it all
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Your calendar connection or its switch changed during the sync, so nothing was saved. "
+                           "Check the connection and sync again.")
+        self._write_leave(db, actor.id, write_before - monotonic())
         return CalendarSyncOut(**counts)
 
     def _same_connection(self, db: Session, user_id: str, before: tuple[str, str | None]) -> CalendarConnection | None:
@@ -815,10 +848,14 @@ class IntegrationsService:
         conn = integrations_repo.get_calendar_connection(db, user_id=user_id, for_update=True)
         if conn is None or (conn.connection_id, conn.sync_token) != before:
             return None
+        return conn if self._may_use_calendar(db, user_id) else None
+
+    def _may_use_calendar(self, db: Session, user_id: str) -> bool:
+        return self._is_active(db, user_id) and identity_contract.get_privacy_flags(db, user_id).calendar_enabled
+
+    def _is_active(self, db: Session, user_id: str) -> bool:
         user = identity_contract.get_user_summary(db, user_id)
-        if user is None or not user.is_active or not identity_contract.get_privacy_flags(db, user_id).calendar_enabled:
-            return None
-        return conn
+        return user is not None and user.is_active
 
     def _apply_listing(
         self, db: Session, actor: UserSummaryDTO, listing: google_calendar.Listing, days: tuple[date, date]
@@ -830,8 +867,9 @@ class IntegrationsService:
             row = integrations_repo.get_activity(db, activity_id)
             return self._update(row, response="cancelled") if row else "unchanged"
 
-        ids = {item["id"]: item for item in listing.items if _is_event_id(item.get("id"))}
-        counts["skipped_invalid"] += sum(not _is_event_id(item.get("id")) for item in listing.items)
+        items = [item for item in listing.items if not is_leave_event(item.get("id"))]  # our own leave entries (US24)
+        ids = {item["id"]: item for item in items if _is_event_id(item.get("id"))}
+        counts["skipped_invalid"] += sum(not _is_event_id(item.get("id")) for item in items)
         # Deleted ones first: a series that was changed lists its old occurrences as deleted and its new ones as live.
         live = {}
         for event_id, item in ids.items():
@@ -894,6 +932,159 @@ class IntegrationsService:
             else _IMPORT_FAILURES[error][2] if error else None,
             period_start=start,
             period_end=end,
+            leave=self._calendar_leave(db, user_id, conn, enabled=enabled),
+        )
+
+    # ---------- Approved leave in the live calendar (US24) ----------
+
+    def switch_off_leave_events(self, db: Session, actor_user_id: str, ctx: RequestContext) -> list[SourceInfoOut]:
+        actor = self._get_actor_summary(db, actor_user_id)
+        connect.switch_off_leave_events(db, actor, ctx)
+        self._write_leave(db, actor.id, google_calendar.LIMIT_SECONDS)
+        return self.list_my_sources(db, actor.id)
+
+    def _leave_to_show(self, db: Session, user_id: str) -> tuple[dict[str, LeaveEvent], set[str]]:
+        """
+        Every entry the person's approved leave needs, by event id, and the requests that are not over. Older leave
+        is only kept right where it was written, never added.
+        """
+        person = identity_contract.get_user_summary(db, user_id)
+        events = leave_events(leave_contract.time_off(
+            db, user_id=user_id, weekly_capacity_hours=person.weekly_capacity_hours, start=date.min, end=date.max))
+        today = business_today()
+        return events, {request_part(e.event_id) for e in events.values() if e.last >= today}
+
+    def _write_leave(self, db: Session, user_id: str, limit: float) -> None:
+        """Never raises: the leave is approved whatever Google does, and the next sync repairs the calendar."""
+        if limit < _WRITE_MIN_SECONDS or not connect.is_available(connect.GOOGLE):
+            return
+        try:
+            self._sync_leave(db, user_id, limit)
+        except Exception as exc:
+            db.rollback()
+            logger.error("leave not written to the calendar: %s\n%s", type(exc).__name__, "".join(traceback.format_tb(exc.__traceback__)))
+            self._record_failure(db, user_id, SyncErrorCode.UNEXPECTED, connect.GOOGLE_LEAVE_SOURCE)
+
+    def _sync_leave(self, db: Session, user_id: str, limit: float) -> None:
+        """
+        Compares approved leave with what the calendar really shows and changes the differences: a lost entry, one
+        the person deleted or changed, leave that was cancelled or corrected. Three steps, as for reading.
+        """
+        conn = integrations_repo.get_calendar_connection(db, user_id=user_id, for_update=True)
+        switch = integrations_repo.get_leave_switch(db, user_id=user_id)
+        rows = integrations_repo.list_leave_events(db, user_id=user_id)
+        now = datetime.now(timezone.utc)
+        if (
+            conn is None
+            or switch is None
+            or google_calendar.WRITE_SCOPE not in conn.scopes.split()
+            or not (switch.enabled or rows)  # switched off: only until everything is removed
+            or (switch.writing_until and _as_utc(switch.writing_until) > now)
+            # Removing our own entries collects nothing, so it does not need the person's switch for collection.
+            or not (self._may_use_calendar(db, user_id) if switch.enabled else self._is_active(db, user_id))
+        ):
+            db.commit()
+            return
+        events, current = self._leave_to_show(db, user_id) if switch.enabled else ({}, set())
+        known = {row.event_id for row in rows}
+        for event_id, event in events.items():
+            if request_part(event_id) in current and event_id not in known:
+                integrations_repo.add_leave_event(db, CalendarLeaveEvent(
+                    user_id=user_id, event_id=event_id, leave_request_id=event.request_id))
+        # Twice the limit: a request we no longer wait for may still arrive.
+        switch.writing_until = now + timedelta(seconds=2 * google_calendar.LIMIT_SECONDS)
+        connection_id, encrypted = conn.connection_id, conn.refresh_token_encrypted
+        db.commit()  # no lock and no open transaction from here until Google has answered
+
+        present: set[str] | None = None  # what the calendar showed, once we know
+        planned: set[str] = set()
+
+        def plan(shown: dict[str, dict]) -> list[tuple[str, LeaveEvent | None]]:
+            nonlocal present, planned
+            kept = current | {request_part(event_id) for event_id in shown}
+            changes = [(event_id, None) for event_id in shown if event_id not in events]
+            changes += [
+                (event_id, event) for event_id, event in events.items()
+                if request_part(event_id) in kept and not (event_id in shown and event.matches(shown[event_id]))]
+            planned = {event_id for event_id, _ in changes}
+            present = set(shown)
+            return changes
+
+        done: dict[str, SyncErrorCode | None] = {}
+        error, still_running = None, False
+        try:
+            google_calendar.write_events(encrypted, user_id, plan, limit, done)
+        except google_calendar.GoogleFailed as exc:
+            error, still_running = exc.code, exc.still_running
+        done = dict(done)  # an abandoned call may still add to it
+        error = error or next((code for code in done.values() if code), None)
+
+        conn = integrations_repo.get_calendar_connection(db, user_id=user_id, for_update=True)
+        if conn is None or conn.connection_id != connection_id:  # disconnected, or connected again
+            db.commit()
+            return
+        if not still_running:
+            integrations_repo.get_leave_switch(db, user_id=user_id).writing_until = None
+        stored = {row.event_id: row for row in integrations_repo.list_leave_events(db, user_id=user_id)}
+        for event_id in stored.keys() | planned | (present or set()):
+            row, event, code = stored.get(event_id), events.get(event_id), done.get(event_id)
+            changed = event_id in done and code is None
+            if event is None and (changed or (present is not None and event_id not in present)):
+                if row:
+                    integrations_repo.delete_leave_event(db, row)
+                continue
+            if row is None:
+                row = CalendarLeaveEvent(
+                    user_id=user_id, event_id=event_id, attempts=0, status=LeaveEventStatus.PENDING.value,
+                    leave_request_id=str(uuid.UUID(request_part(event_id)[-32:])))
+                integrations_repo.add_leave_event(db, row)
+            if event and (changed or (present is not None and event_id in present - planned)):
+                row.status, row.last_day, row.attempts = LeaveEventStatus.WRITTEN.value, event.last, 0
+            elif code or (error and row.status != LeaveEventStatus.WRITTEN.value):
+                row.status = LeaveEventStatus.FAILED.value
+                row.attempts += 1
+        self._record_sync(db, user_id, error, connect.GOOGLE_LEAVE_SOURCE)
+        db.commit()
+
+    def _calendar_leave(
+        self, db: Session, user_id: str, conn: CalendarConnection | None, *, enabled: bool
+    ) -> CalendarLeaveOut:
+        rows = {r.event_id: r for r in integrations_repo.list_leave_events(db, user_id=user_id)}
+        switch = integrations_repo.get_leave_switch(db, user_id=user_id)
+        is_on = conn is not None and switch is not None and switch.enabled
+        events, current = self._leave_to_show(db, user_id) if is_on else ({}, set())
+        found: dict[str, set[LeaveEventStatus]] = defaultdict(set)
+        for event_id in events.keys() | rows.keys():
+            event, row = events.get(event_id), rows.get(event_id)
+            is_current = request_part(event_id) in current
+            if row is None and not is_current:
+                continue
+            state = LeaveEventStatus(row.status) if row else LeaveEventStatus.PENDING
+            if state == LeaveEventStatus.WRITTEN:
+                if event is None or event.last != row.last_day:
+                    state = LeaveEventStatus.PENDING  # cancelled, corrected or switched off since then
+                elif not is_current:
+                    continue
+            found[event.request_id if event else row.leave_request_id].add(state)
+        worst_first = (LeaveEventStatus.FAILED, LeaveEventStatus.PENDING, LeaveEventStatus.WRITTEN)
+        active = is_on or (conn is not None and bool(rows))
+        state = integrations_repo.get_sync_state(
+            db, user_id=user_id, source=connect.GOOGLE_LEAVE_SOURCE) if active else None
+        error = SyncErrorCode(state.last_error_code) if state and state.last_error_code else None
+        if active and google_calendar.WRITE_SCOPE not in conn.scopes.split():
+            error = SyncErrorCode.GOOGLE_PERMISSION  # connected again without it, so what is left cannot be removed
+        # Connecting again is refused while collection is off.
+        needs_collection = active and not enabled and (is_on or (error and error.value in _NEEDS_RECONNECT))
+        return CalendarLeaveOut(
+            enabled=is_on,
+            last_sync_at=_as_utc(state.last_success_at) if state else None,
+            last_attempt_at=_as_utc(state.last_attempt_at) if state else None,
+            last_error_code=error,
+            recovery_action=RecoveryAction.TURN_ON_COLLECTION if needs_collection
+            else _IMPORT_FAILURES[error][2] if error else None,
+            requests=[
+                LeaveInCalendarOut(leave_request_id=request_id, status=next(s for s in worst_first if s in states))
+                for request_id, states in sorted(found.items())],
         )
 
     # ---------- Employee evidence ----------

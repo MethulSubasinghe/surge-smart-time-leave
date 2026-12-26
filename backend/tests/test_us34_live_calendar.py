@@ -871,10 +871,19 @@ def test_us34_a_result_that_comes_too_late_is_dropped(env, live, event):
         "disconnect": lambda: disconnect(env), "switch": lambda: privacy(env), "reconnect": lambda: connect(env),
         "leaves": lambda: (env.db.query(User).filter_by(id=uid).update({"is_active": False}), env.db.commit()),
     }[event]
-    env.client.post(SYNC, headers=env.h(MAYA))
+    resp = env.client.post(SYNC, headers=env.h(MAYA))
+    assert resp.status_code == 409 and "nothing was saved" in resp.json()["detail"]  # not "synced"
     assert meetings(env) == [] and env.db.query(CalendarEventLink).count() == 0
     assert len(connections(env)) == (event != "disconnect")
     assert all(c.sync_token is None for c in connections(env))
+
+
+def test_us34_my_timesheet_stays_silent_when_the_result_is_dropped(env, live):
+    live.put("m")
+    env.h(MAYA)
+    live.hooks["events"] = lambda: privacy(env)
+    open_week(env.client, env.h(MAYA))
+    assert "events" in live.paths() and meetings(env) == []
 
 
 # ---------- Switch, disconnecting, leaving ----------

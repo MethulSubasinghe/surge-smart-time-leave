@@ -1,6 +1,7 @@
 """
 "Connect GitHub / Jira": the employee proves which tool account is theirs with OAuth, once.
-"Connect Google Calendar" (US34): the same flow, to keep reading the employee's own calendar.
+"Connect Google Calendar" (US34): the same flow, to keep reading the employee's own calendar. Putting approved leave
+in it (US24) is a second consent through the same flow.
 
 The provider's access token is used for one identity call and then dropped: never stored, logged or audited.
 Google is the one exception: its refresh token is stored, encrypted, until the person disconnects or leaves.
@@ -25,7 +26,7 @@ from app.core.security import create_access_token, decode_access_token, decrypt_
 from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
 from app.modules.integrations import google_calendar
-from app.modules.integrations.models import CalendarConnection
+from app.modules.integrations.models import CalendarConnection, CalendarLeaveSwitch, LeaveEventStatus
 from app.modules.integrations.repository import integrations_repo
 from app.modules.projects.contracts import projects_contract
 
@@ -35,6 +36,7 @@ COOKIE_PATH = "/api/integrations"
 COOKIE_MAX_AGE = 600
 GOOGLE = "google"
 GOOGLE_SYNC_SOURCE = "google_calendar"  # the live calendar in integrations_sync_states
+GOOGLE_LEAVE_SOURCE = "google_leave"  # writing approved leave there (US24)
 CALENDAR_OFF = "Calendar collection is switched off in your privacy settings. Turn it on to "
 _TOKEN_TYPE = "oauth_connect"  # never accepted as an access token, and vice versa
 
@@ -90,7 +92,7 @@ def _redirect_uri(settings: Settings, provider: str) -> str:
     return f"{settings.app_base_url.rstrip('/')}/api/integrations/{provider}/connect/callback"
 
 
-def start(db: Session, user_id: str, session_id: str, provider: str) -> tuple[str, str]:
+def start(db: Session, user_id: str, session_id: str, provider: str, *, leave_events: bool = False) -> tuple[str, str]:
     """(authorize URL, signed cookie value) for an already authenticated user and their login session."""
     config = _require_provider(provider)
     settings = get_settings()
@@ -98,14 +100,23 @@ def start(db: Session, user_id: str, session_id: str, provider: str) -> tuple[st
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=f"Connecting {provider} is not set up.")
     if provider == GOOGLE and not identity_contract.get_privacy_flags(db, user_id).calendar_enabled:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=CALENDAR_OFF + "connect.")
+    params, claims = config["params"], {}
+    if provider == GOOGLE:
+        row = integrations_repo.get_calendar_connection(db, user_id=user_id)
+        if leave_events and row is None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Connect your Google Calendar first.")
+        if leave_events:
+            params, claims = {**params, "scope": google_calendar.WRITE_SCOPE}, {"leave_events": True}
+        elif row and needs_write(db, user_id):  # both, so that the person can untick writing and still read
+            params = {**params, "scope": f"{google_calendar.READ_SCOPE} {google_calendar.WRITE_SCOPE}"}
     client_id, _ = _credentials(settings, provider)
     nonce = secrets.token_urlsafe(32)
     cookie, _ = create_access_token(
         user_id,
-        {"type": _TOKEN_TYPE, "provider": provider, "nonce": nonce, "sid": session_id},
+        {"type": _TOKEN_TYPE, "provider": provider, "nonce": nonce, "sid": session_id, **claims},
         expires_minutes=COOKIE_MAX_AGE // 60,
     )
-    query = {"client_id": client_id, "redirect_uri": _redirect_uri(settings, provider), "state": nonce, **config["params"]}
+    query = {"client_id": client_id, "redirect_uri": _redirect_uri(settings, provider), "state": nonce, **params}
     return f"{config['authorize']}?{urlencode(query)}", cookie
 
 
@@ -160,7 +171,15 @@ def _require_may_connect_calendar(db: Session, user_id: str, session_id: str) ->
     return user
 
 
-def _connect_calendar(db: Session, settings: Settings, user_id: str, session_id: str, code: str, ctx: RequestContext) -> None:
+def needs_write(db: Session, user_id: str) -> bool:
+    """The switch for leave is on, or it is off and entries still have to be removed."""
+    switch = integrations_repo.get_leave_switch(db, user_id=user_id)
+    return (switch is not None and switch.enabled) or bool(integrations_repo.list_leave_events(db, user_id=user_id))
+
+
+def _connect_calendar(
+    db: Session, settings: Settings, user_id: str, session_id: str, code: str, ctx: RequestContext, *, leave_events: bool
+) -> None:
     _require_may_connect_calendar(db, user_id, session_id)
     db.commit()  # no open transaction while waiting for Google
     try:
@@ -170,8 +189,11 @@ def _connect_calendar(db: Session, settings: Settings, user_id: str, session_id:
         raise _Failed("exchange") from None
     if not refresh_token:
         raise _Failed("exchange")
-    if google_calendar.READ_SCOPE not in scopes.split():
+    can_write = google_calendar.WRITE_SCOPE in scopes.split()
+    if not can_write and google_calendar.READ_SCOPE not in scopes.split():
         raise _Failed("scope")  # Google lets people untick a permission
+    if leave_events and not can_write:
+        raise _Failed("leave_scope")  # nothing changes: the connection there is keeps reading
     # Google may have taken seconds: the person may have signed out, left or switched collection off meanwhile.
     user = _require_may_connect_calendar(db, user_id, session_id)
     row = integrations_repo.get_calendar_connection(db, user_id=user_id, for_update=True)
@@ -185,9 +207,21 @@ def _connect_calendar(db: Session, settings: Settings, user_id: str, session_id:
     # shortcut: with another Google account it withdraws the old account's meetings of the period too (confirmed
     # lines stay); telling accounts apart needs a wider scope, add it if people switch accounts without disconnecting.
     row.sync_token = row.period_start = None
-    integrations_repo.delete_sync_state(db, user_id=user_id, source=GOOGLE_SYNC_SOURCE)
+    _forget_syncs(db, user_id)
+    # writing_until stays: a write with the old access may still arrive.
+    switch = integrations_repo.get_leave_switch(db, user_id=user_id)
+    was_on = switch is not None and switch.enabled
+    is_on = can_write and (leave_events or was_on)
+    if switch:
+        switch.enabled = is_on
+    elif is_on:
+        integrations_repo.add_leave_switch(db, CalendarLeaveSwitch(user_id=user_id, enabled=True))
+    for event in integrations_repo.list_leave_events(db, user_id=user_id):
+        event.status = LeaveEventStatus.PENDING.value  # it may be another account: looked up again
     try:
         _audit_calendar(db, user, ctx, "calendar.connected", "Connected their own Google Calendar")
+        if is_on != was_on:
+            _audit_switch(db, user, ctx, is_on)
         db.commit()
     except IntegrityError:  # two first connects at once: the other one won
         db.rollback()
@@ -199,13 +233,29 @@ def _connect_calendar(db: Session, settings: Settings, user_id: str, session_id:
         raise _Failed("user_inactive")
 
 
+def _forget_syncs(db: Session, user_id: str) -> None:
+    for source in (GOOGLE_SYNC_SOURCE, GOOGLE_LEAVE_SOURCE):
+        integrations_repo.delete_sync_state(db, user_id=user_id, source=source)
+
+
+def switch_off_leave_events(db: Session, actor: UserSummaryDTO, ctx: RequestContext) -> None:
+    """The entries go with the next write. Google keeps the permission, which removing them needs."""
+    row = integrations_repo.get_calendar_connection(db, user_id=actor.id, for_update=True)
+    switch = integrations_repo.get_leave_switch(db, user_id=actor.id)
+    if row and switch and switch.enabled:
+        switch.enabled = False
+        _audit_switch(db, actor, ctx, False)
+    db.commit()
+
+
 def forget_calendar(db: Session, user_id: str) -> str | None:
     """Deletes the connection without committing; its encrypted token, or None when there was none."""
     row = integrations_repo.get_calendar_connection(db, user_id=user_id, for_update=True)
     if row is None:
         return None
     integrations_repo.delete_calendar_links(db, user_id=user_id)
-    integrations_repo.delete_sync_state(db, user_id=user_id, source=GOOGLE_SYNC_SOURCE)
+    integrations_repo.delete_leave_switch_and_events(db, user_id=user_id)
+    _forget_syncs(db, user_id)
     integrations_repo.delete_calendar_connection(db, row)
     return row.refresh_token_encrypted
 
@@ -213,7 +263,10 @@ def forget_calendar(db: Session, user_id: str) -> str | None:
 def disconnect_calendar(
     db: Session, user_id: str, *, actor: UserSummaryDTO | None = None, ctx: RequestContext | None = None
 ) -> None:
-    """Deletes the token first, then asks Google to end the access. Evidence already collected stays."""
+    """
+    Deletes the token first, then asks Google to end the access. Evidence already collected stays, and so does leave
+    already written to the calendar: that calendar is the person's, and ending the access never waits for a clean-up.
+    """
     encrypted = forget_calendar(db, user_id)
     if encrypted is None:
         return
@@ -225,6 +278,14 @@ def disconnect_calendar(
     except ValueError:  # TOKEN_ENCRYPTION_KEY was changed: nothing left to revoke with
         return
     google_calendar.revoke(token)
+
+
+def _audit_switch(db: Session, user: UserSummaryDTO, ctx: RequestContext, on: bool) -> None:
+    if on:
+        _audit_calendar(db, user, ctx, "calendar.leave_events_on", "Approved leave goes to their own Google Calendar")
+    else:
+        _audit_calendar(
+            db, user, ctx, "calendar.leave_events_off", "Approved leave no longer goes to their own Google Calendar")
 
 
 def _audit_calendar(db: Session, user: UserSummaryDTO, ctx: RequestContext, event_type: str, detail: str) -> None:
@@ -264,7 +325,8 @@ def finish(
         if not is_available(provider):
             raise _Failed("exchange")
         if provider == GOOGLE:
-            _connect_calendar(db, settings, claims.get("sub", ""), sid, code, ctx)
+            _connect_calendar(db, settings, claims.get("sub", ""), sid, code, ctx,
+                              leave_events=claims.get("leave_events") is True)
             return f"{base}/?{urlencode({'connected': provider})}"
         user = identity_contract.get_user_summary(db, claims.get("sub", ""))
         if user is None or not user.is_active:

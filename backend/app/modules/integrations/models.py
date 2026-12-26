@@ -3,7 +3,7 @@ import uuid
 from datetime import date, datetime, timezone
 from enum import Enum
 
-from sqlalchemy import Date, DateTime, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, DateTime, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -133,7 +133,8 @@ class SyncState(Base):
     How the last import of one source went for one person (US19). Times and our own error code only.
 
     source is "calendar" for the .ics file and "google_calendar" for the live calendar; the evidence of both is
-    "calendar". GitHub and Jira push to us and have no row: their last activity comes from ActivityLog.
+    "calendar". "google_leave" is writing approved leave to the live calendar (US24). GitHub and Jira push to us and
+    have no row: their last activity comes from ActivityLog.
     """
 
     __tablename__ = "integrations_sync_states"
@@ -158,6 +159,43 @@ class CalendarConnection(Base):
     sync_token: Mapped[str | None] = mapped_column(Text, nullable=True)  # None = read the whole period
     period_start: Mapped[date | None] = mapped_column(Date, nullable=True)  # the period sync_token was made for
     connected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class CalendarLeaveSwitch(Base):
+    """
+    The person's switch for approved leave in their Google Calendar (US24). Only read for a decision or changed while
+    the CalendarConnection row is locked. Stays when they connect again; deleted when they disconnect or leave.
+    """
+
+    __tablename__ = "integrations_calendar_leave_switches"
+
+    user_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False)  # only Google's consent screen turns it on
+    # One writer at a time, without holding a lock while Google answers; it ends by itself after a crash.
+    writing_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class LeaveEventStatus(str, Enum):
+    PENDING = "pending"
+    WRITTEN = "written"
+    FAILED = "failed"
+
+
+class CalendarLeaveEvent(Base):
+    """
+    One entry for approved leave in the person's Google Calendar (US24). Stored before Google is asked, so an entry
+    whose answer was lost is known too. Stays when the person connects again: it is what still has to be removed.
+    Deleted when they disconnect or leave.
+    """
+
+    __tablename__ = "integrations_calendar_events"
+
+    user_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    event_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    leave_request_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default=LeaveEventStatus.PENDING.value, nullable=False)
+    last_day: Mapped[date | None] = mapped_column(Date, nullable=True)  # as last written; the first is in the id
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)  # failed ones since the last success
 
 
 class CalendarEventLink(Base):

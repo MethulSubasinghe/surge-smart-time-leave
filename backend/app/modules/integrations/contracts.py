@@ -70,8 +70,8 @@ class IntegrationsContract:
 
     def sync_live_calendar_if_due(self, db: Session, *, user_id: str) -> None:
         """
-        Read the person's connected Google Calendar if the last try is 15 minutes old. Never raises and takes at most
-        about 5 seconds. It commits, so call it before anything is locked or changed in this session.
+        Read the person's connected Google Calendar, and bring their approved leave there up to date (US24), if the
+        last try is 15 minutes old. Never raises and takes at most about 5 seconds for both. It commits, so call it before anything is locked or changed in this session.
         """
         try:
             integrations_service.sync_google_calendar(db, user_id, auto=True)

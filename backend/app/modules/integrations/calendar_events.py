@@ -10,7 +10,7 @@ from app.core.dates import BUSINESS_TZ
 
 ONCE = "once"  # the occurrence of a meeting that does not repeat
 TEXT_MAX = 1000
-_UNREADABLE = (ValueError, ArithmeticError, AttributeError, TypeError)
+UNREADABLE = (ValueError, ArithmeticError, AttributeError, TypeError)
 _GOOGLE_ANSWERS = {"needsAction": "NEEDS-ACTION"}  # the others are PARTSTAT values in lower case
 
 
@@ -112,7 +112,7 @@ def _from_ics(ev: Event, email: str, repeated: set[str]) -> Meeting | None:
             title=title,
             text=f"{title}\n{_first(ev.get('DESCRIPTION', ''))}",
         )
-    except _UNREADABLE:
+    except UNREADABLE:
         # icalendar's InvalidCalendar / IncompleteComponent, a year-1 or year-9999 time overflowing on
         # conversion, or a property of an unexpected type.
         return None
@@ -133,14 +133,14 @@ def read_ics(cal: Calendar, email: str) -> list[Meeting | None]:
 # ---------- Google Calendar ----------
 
 
-def _google_time(value: dict) -> date:
+def google_time(value: dict) -> date:
     return datetime.fromisoformat(value["dateTime"]) if value.get("dateTime") else date.fromisoformat(value.get("date"))
 
 
 def from_google(item: dict) -> Meeting | None:
     """One entry of events.list that is not deleted (a deleted one may hold nothing but its id)."""
     try:
-        uid, start = item["iCalUID"].strip(), _google_time(item["start"])
+        uid, start = item["iCalUID"].strip(), google_time(item["start"])
         if not uid:
             return None
         guests = item.get("attendees") or []
@@ -156,14 +156,14 @@ def from_google(item: dict) -> Meeting | None:
         title = str(item.get("summary") or "")[:TEXT_MAX]
         return _meeting(
             start,
-            _google_time(item["end"]),
+            google_time(item["end"]),
             no_end=item.get("endTimeUnspecified") is True,
             uid=uid,
-            occurrence=_occurrence(_google_time(original)) if original else ONCE,
+            occurrence=_occurrence(google_time(original)) if original else ONCE,
             answer=answer,
             cancelled=False,
             title=title,
             text=f"{title}\n{item.get('description') or ''}",
         )
-    except (*_UNREADABLE, KeyError):
+    except (*UNREADABLE, KeyError):
         return None

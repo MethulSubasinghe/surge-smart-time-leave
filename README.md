@@ -102,7 +102,7 @@ Set in `backend/.env` (copy `backend/.env.example`). Never commit real values; `
 | `APP_BASE_URL` | `http://localhost:5173` | Public origin of the app; "Connect GitHub / Jira" builds its OAuth callback URLs and post-connect redirects from it |
 | `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET` | empty | GitHub OAuth App used by "Connect GitHub"; the button is offered (and `POST /api/integrations/github/connect` answers instead of 503) only when both are set |
 | `ATLASSIAN_OAUTH_CLIENT_ID`, `ATLASSIAN_OAUTH_CLIENT_SECRET` | empty | Atlassian developer-console app (User Identity API, `read:me`) used by "Connect Jira"; same rule |
-| `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | empty | Google Cloud web client (Calendar API, scope `calendar.events.owned.readonly`) used by "Connect Google Calendar"; redirect address `{APP_BASE_URL}/api/integrations/google/connect/callback`; same rule |
+| `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | empty | Google Cloud web client (Calendar API; scopes `calendar.events.owned.readonly` to read and `calendar.events.owned`, asked for only when someone switches on "approved leave in my calendar") used by "Connect Google Calendar"; redirect address `{APP_BASE_URL}/api/integrations/google/connect/callback`; same rule |
 | `WEBHOOK_HOSTS` | empty | Comma-separated hostnames (for example `hooks.nutechsolutions.online`) that answer only `POST /api/integrations/github` and `/jira`; everything else on them is 404. Empty means no gate |
 | `FRONTEND_DIST_DIR` | empty | Folder of the built React app for FastAPI to serve (`/assets`, and `index.html` for any non-`/api` path). Set to `/app/frontend_dist` by the root `Dockerfile`; leave empty locally |
 

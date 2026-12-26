@@ -77,6 +77,16 @@ def disconnect_google_calendar(
     return integrations_service.disconnect_google_calendar(db, actor.id, ctx)
 
 
+@router.delete("/api/integrations/google/leave-events", response_model=list[SourceInfoOut])
+def switch_off_leave_events(
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    # Turning it on needs Google's consent: POST /api/integrations/google/connect?leave_events=true
+    return integrations_service.switch_off_leave_events(db, actor.id, ctx)
+
+
 # ---------- Employee evidence (own rows, with detail) ----------
 
 
@@ -112,13 +122,15 @@ def list_my_sources(actor: User = Depends(get_current_user), db: Session = Depen
 def start_connect(
     provider: str,
     response: Response,
+    leave_events: bool = Query(default=False),  # google only: also put approved leave in the calendar (US24)
     actor: User = Depends(get_current_user),
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
     db: Session = Depends(get_db),
 ):
     # POST + cookie: the browser then navigates to authorize_url, and a navigation cannot carry the bearer header.
     # get_current_user has already validated the token; its sid ties the cookie to this login session.
-    authorize_url, token = connect.start(db, actor.id, decode_access_token(credentials.credentials)["sid"], provider)
+    session_id = decode_access_token(credentials.credentials)["sid"]
+    authorize_url, token = connect.start(db, actor.id, session_id, provider, leave_events=leave_events)
     response.set_cookie(
         key=connect.cookie_name(provider),
         value=token,
