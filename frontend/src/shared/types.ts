@@ -283,10 +283,11 @@ export interface AccessRequest {
   resource_ref: string;
   target_user_id: string;
   target_user_name: string;
-  requested_by_user_id: string;
+  requested_by_user_id: string | null; // null on a revoke: the app raised it, the name is "System"
   requested_by_name: string;
   reviewed_by_user_id?: string | null;
   reason: string;
+  manual_step?: string | null; // only in IT's queue, on a pending revoke: what IT does by hand in the tool
   review_note: string;
   expires_at?: string | null;
   created_at: string;
@@ -413,16 +414,55 @@ export interface Evidence {
 }
 
 // GET /api/integrations/sources/me: the employee's own view of each source.
+export type SyncErrorCode =
+  | "file_too_large"
+  | "not_a_calendar"
+  | "import_conflict"
+  | "unexpected"
+  | "google_access_ended"
+  | "google_permission"
+  | "google_rate_limited"
+  | "google_unavailable"
+  | "google_setup";
+
+export type RecoveryAction =
+  | "turn_on_collection"
+  | "connect_account"
+  | "ask_it_to_link"
+  | "export_shorter_period"
+  | "choose_ics_file"
+  | "try_again"
+  | "reconnect_calendar"
+  | "try_again_later"
+  | "ask_it";
+
+// The person's own live Google Calendar.
+export interface LiveCalendar {
+  available: boolean; // this app has Google credentials
+  connected: boolean;
+  connected_at: string | null;
+  last_sync_at: string | null;
+  last_attempt_at: string | null;
+  last_error_code: SyncErrorCode | null;
+  recovery_action: RecoveryAction | null;
+  period_start: string;
+  period_end: string;
+}
+
 export interface SourceInfo {
   source: Exclude<Evidence["source"], "app">; // app activity has no source switch of its own
   enabled: boolean;
   fields_collected: string[];
   purpose: string;
-  last_import_at: string | null;
+  last_import_at: string | null; // GitHub and Jira: last activity received
+  last_attempt_at: string | null; // calendar file only
+  last_error_code: SyncErrorCode | null; // null = the last import worked
+  recovery_action: RecoveryAction | null; // null = nothing to do
   has_demo_data: boolean;
   connect_available: boolean; // always false for the calendar, which is imported, not connected
   connected: boolean;
   handle: string | null;
+  live_calendar: LiveCalendar | null; // calendar only; the fields above are about the .ics file
 }
 
 // GET /api/integrations/unknown-accounts (IT only): counts, nothing else.
@@ -453,6 +493,7 @@ export interface CalendarImportResult {
   skipped_not_invited: number;
   skipped_no_end: number;
   skipped_invalid: number;
+  skipped_outside_period?: number; // only a sync of the live calendar
 }
 
 // ---------- Approvals (timesheets/schemas.py) ----------

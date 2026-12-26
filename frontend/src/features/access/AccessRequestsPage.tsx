@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { KeyRound, X } from "lucide-react";
 import { ApiError, apiRequest } from "../../shared/api/client";
+import { dateLabel } from "../../shared/dates";
 import {
   RESOURCE_KIND_LABELS,
   type AccessRequest,
@@ -25,6 +26,16 @@ const TOOL_FOR_KIND: Partial<Record<AccessRequest["resource_kind"], string>> = {
 const isWaitingToConnect = (r: AccessRequest) =>
   r.type === "grant" && r.status === "approved" && !r.account_linked && Boolean(TOOL_FOR_KIND[r.resource_kind]);
 
+export const AccessTypeBadge: React.FC<{ type: AccessRequest["type"] }> = ({ type }) => (
+  <span
+    className={`inline-block rounded-full border font-semibold px-2.5 py-0.5 ${
+      type === "revoke" ? "bg-red-50 border-red-200 text-red-700" : "bg-emerald-50 border-emerald-200 text-emerald-800"
+    }`}
+  >
+    {type === "revoke" ? "Revoke" : "Grant"}
+  </span>
+);
+
 const inputClass =
   "w-full rounded-xl border border-neutral-200 px-3 py-2 text-xs focus:outline-none focus:border-[#171717]";
 
@@ -40,6 +51,7 @@ export const AccessRequestsPage: React.FC = () => {
   const [handle, setHandle] = useState("");
   const [email, setEmail] = useState("");
 
+  // Returns the pending requests, or null when they could not be loaded.
   const loadData = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -50,8 +62,10 @@ export const AccessRequestsPage: React.FC = () => {
       ]);
       setRequests(pending);
       setWaiting(approved.filter(isWaitingToConnect));
+      return pending;
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : "Unable to load access requests.");
+      return null;
     } finally {
       setLoading(false);
     }
@@ -61,8 +75,22 @@ export const AccessRequestsPage: React.FC = () => {
     void loadData();
   }, [loadData]);
 
-  const openModal = (request: AccessRequest, decision: Decision) => {
-    setModal({ request, decision });
+  const revoking = modal?.request.type === "revoke";
+
+  const openModal = async (request: AccessRequest, decision: Decision) => {
+    if (busy) return;
+    setBusy(true);
+    setNotice(null);
+    // What IT must do in the tool can have changed since the list was loaded.
+    const pending = await loadData();
+    setBusy(false);
+    if (!pending) return; // the load error is shown
+    const fresh = pending.find((r) => r.id === request.id);
+    if (!fresh) {
+      setError(`The request for ${request.target_user_name} on ${request.resource_ref} is no longer waiting. The list is now up to date.`);
+      return;
+    }
+    setModal({ request: fresh, decision });
     setNote("");
     setHandle("");
     setEmail("");
@@ -74,6 +102,7 @@ export const AccessRequestsPage: React.FC = () => {
     if (!modal) return;
     setBusy(true);
     setError(null);
+    setNotice(null);
     try {
       const reviewed = await apiRequest<AccessRequest>(`/api/access-requests/${modal.request.id}/review`, {
         method: "POST",
@@ -86,7 +115,7 @@ export const AccessRequestsPage: React.FC = () => {
         }),
       });
       setNotice(
-        `${modal.decision === "approve" ? "Approved" : "Rejected"} access to ${modal.request.resource_ref} for ${modal.request.target_user_name}.` +
+        `${revoking ? "Recorded the revoke of" : modal.decision === "approve" ? "Approved access to" : "Rejected access to"} ${modal.request.resource_ref} for ${modal.request.target_user_name}.` +
           (isWaitingToConnect(reviewed)
             ? ` Waiting for ${reviewed.target_user_name} to connect ${TOOL_FOR_KIND[reviewed.resource_kind]}.`
             : "")
@@ -94,13 +123,19 @@ export const AccessRequestsPage: React.FC = () => {
       setModal(null);
       await loadData();
     } catch (err) {
+      if (err instanceof ApiError && (err.status === 403 || err.status === 409)) {
+        const pending = await loadData(); // clears the error, so set it after
+        // Still waiting, for example because the typed account is someone else's: keep the dialog and its text.
+        const fresh = pending?.find((r) => r.id === modal.request.id);
+        setModal(fresh ? { ...modal, request: fresh } : null);
+      }
       setError(err instanceof ApiError ? err.detail : "Failed to review access request.");
     } finally {
       setBusy(false);
     }
   };
 
-  const handleLabel = modal ? HANDLE_LABELS[modal.request.resource_kind] : undefined;
+  const handleLabel = modal && !revoking ? HANDLE_LABELS[modal.request.resource_kind] : undefined;
 
   return (
     <div className="space-y-6">
@@ -113,13 +148,14 @@ export const AccessRequestsPage: React.FC = () => {
           </div>
           <h1 className="font-display text-2xl font-extrabold text-[#171717]">Access requests</h1>
           <p className="text-sm text-neutral-500 mt-1 max-w-2xl">
-            Approve or reject tool access that Project Managers requested for their project members.
+            Grant the tool access that Project Managers requested, and revoke access that is no longer needed. This app
+            only records your decision: you give or remove the access in GitHub, Jira or the other tool yourself.
           </p>
         </div>
       </div>
 
-      {error && (
-        <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-[#E91D27] flex items-center justify-between gap-3">
+      {error && !modal && (
+        <div role="alert" className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-[#E91D27] flex items-center justify-between gap-3">
           <span>{error}</span>
           <button type="button" aria-label="Dismiss" onClick={() => setError(null)} className="cursor-pointer">
             <X className="w-4 h-4" />
@@ -127,7 +163,7 @@ export const AccessRequestsPage: React.FC = () => {
         </div>
       )}
       {notice && (
-        <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-sm text-emerald-800 flex items-center justify-between gap-3">
+        <div role="status" className="rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-sm text-emerald-800 flex items-center justify-between gap-3">
           <span>{notice}</span>
           <button type="button" aria-label="Dismiss" onClick={() => setNotice(null)} className="cursor-pointer">
             <X className="w-4 h-4" />
@@ -139,6 +175,7 @@ export const AccessRequestsPage: React.FC = () => {
         <table className="w-full text-xs">
           <thead className="bg-[#F7F7F8] text-left text-[11px] uppercase tracking-wider text-neutral-500">
             <tr>
+              <th className="px-4 py-3 font-semibold">Type</th>
               <th className="px-4 py-3 font-semibold">Project</th>
               <th className="px-4 py-3 font-semibold">Resource</th>
               <th className="px-4 py-3 font-semibold">Member</th>
@@ -148,21 +185,24 @@ export const AccessRequestsPage: React.FC = () => {
             </tr>
           </thead>
           <tbody className="divide-y divide-neutral-100">
-            {loading ? (
+            {loading && requests.length === 0 ? (
               <tr>
-                <td colSpan={6} className="px-4 py-6 text-center text-neutral-500">
+                <td colSpan={7} className="px-4 py-6 text-center text-neutral-500">
                   Loading...
                 </td>
               </tr>
             ) : requests.length === 0 ? (
               <tr>
-                <td colSpan={6} className="px-4 py-6 text-center text-neutral-500">
+                <td colSpan={7} className="px-4 py-6 text-center text-neutral-500">
                   No pending access requests.
                 </td>
               </tr>
             ) : (
               requests.map((r) => (
                 <tr key={r.id}>
+                  <td className="px-4 py-3">
+                    <AccessTypeBadge type={r.type} />
+                  </td>
                   <td className="px-4 py-3 font-semibold text-[#171717]">{r.project_code}</td>
                   <td className="px-4 py-3">
                     <div className="font-mono font-semibold text-[#171717]">{r.resource_ref}</div>
@@ -170,26 +210,33 @@ export const AccessRequestsPage: React.FC = () => {
                   </td>
                   <td className="px-4 py-3">
                     {r.target_user_name}
-                    {r.expires_at && <div className="text-neutral-500">Access until {r.expires_at}</div>}
+                    {r.expires_at && <div className="text-neutral-500">Access until {dateLabel(r.expires_at)}</div>}
                   </td>
                   <td className="px-4 py-3">{r.requested_by_name}</td>
-                  <td className="px-4 py-3 text-neutral-600">{r.reason || "-"}</td>
+                  <td className="px-4 py-3 text-neutral-600 min-w-64">
+                    {r.type === "revoke" ? `${r.reason}.` : r.reason || "-"}
+                    {r.manual_step && <div className="mt-1 text-[#171717]">{r.manual_step}</div>}
+                  </td>
                   <td className="px-4 py-3">
                     <div className="flex justify-end gap-2">
                       <button
                         type="button"
-                        onClick={() => openModal(r, "approve")}
+                        aria-disabled={busy}
+                        onClick={() => void openModal(r, "approve")}
                         className="rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-3 py-1 cursor-pointer"
                       >
                         Approve
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => openModal(r, "reject")}
-                        className="rounded-full border border-neutral-200 hover:border-red-300 hover:text-[#E91D27] text-neutral-600 font-semibold px-3 py-1 cursor-pointer"
-                      >
-                        Reject
-                      </button>
+                      {r.type === "grant" && (
+                        <button
+                          type="button"
+                          aria-disabled={busy}
+                          onClick={() => void openModal(r, "reject")}
+                          className="rounded-full border border-neutral-200 hover:border-red-300 hover:text-[#E91D27] text-neutral-600 font-semibold px-3 py-1 cursor-pointer"
+                        >
+                          Reject
+                        </button>
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -239,7 +286,7 @@ export const AccessRequestsPage: React.FC = () => {
           >
             <div className="flex items-center justify-between mb-3">
               <h2 id="review-access-title" className="font-display text-lg font-bold text-[#171717]">
-                {modal.decision === "approve" ? "Approve access" : "Reject access"}
+                {revoking ? "Revoke access" : modal.decision === "approve" ? "Grant access" : "Reject access"}
               </h2>
               <button
                 type="button"
@@ -260,6 +307,15 @@ export const AccessRequestsPage: React.FC = () => {
                 {RESOURCE_KIND_LABELS[modal.request.resource_kind]} &bull; {modal.request.project_code} &bull;
                 Requested by {modal.request.requested_by_name}
               </div>
+              {modal.request.reason && (
+                <div className="text-neutral-600">
+                  Reason: {modal.request.reason}
+                  {revoking && "."}
+                </div>
+              )}
+              {modal.request.manual_step && (
+                <p className="pt-1 font-semibold text-[#171717]">{modal.request.manual_step}</p>
+              )}
             </div>
 
             {error && (
@@ -329,7 +385,7 @@ export const AccessRequestsPage: React.FC = () => {
                       : "bg-[#E91D27] hover:bg-red-700"
                   }`}
                 >
-                  {busy ? "Saving..." : modal.decision === "approve" ? "Approve" : "Reject"}
+                  {busy ? "Saving..." : revoking ? "Record revoke" : modal.decision === "approve" ? "Approve" : "Reject"}
                 </button>
               </div>
             </form>

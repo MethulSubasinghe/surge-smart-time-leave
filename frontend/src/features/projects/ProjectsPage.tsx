@@ -24,7 +24,9 @@ import type {
   ResourceKind,
   User,
 } from "../../shared/types";
+import { todayInColombo } from "../../shared/dates";
 import { RESOURCE_KIND_LABELS } from "../../shared/types";
+import { AccessTypeBadge } from "../access/AccessRequestsPage";
 import { useAuth } from "../auth/AuthContext";
 
 const SECTOR_OPTIONS: { code: DepartmentCode; label: string }[] = [
@@ -1175,6 +1177,8 @@ const ProjectTeamModal: React.FC<{
       await load();
       return true;
     } catch (err) {
+      // Refused: the list was out of date. load clears the error, so set it after.
+      if (err instanceof ApiError && (err.status === 403 || err.status === 409)) await load();
       setError(err instanceof ApiError ? err.detail : "Request failed.");
       return false;
     } finally {
@@ -1205,20 +1209,25 @@ const ProjectTeamModal: React.FC<{
     }
   };
 
-  // Latest request per resource for the chosen member decides the badge.
+  // The same rule as the server: only a pending grant, or an approved one that has not ended, blocks a new request.
+  // A cancelled request changed nothing.
   const accessState = (resourceId: string) => {
-    const latest = accessRequests
-      .filter((r) => r.target_user_id === reqUserId && r.resource_id === resourceId)
-      .sort((x, y) => y.created_at.localeCompare(x.created_at))[0];
-    if (!latest) return "none";
-    if (latest.status === "pending") return "pending";
-    if (latest.type === "grant" && latest.status === "approved") return "approved";
-    if (latest.type === "grant" && latest.status === "rejected") return "rejected";
-    return "none";
+    const rows = accessRequests
+      .filter((r) => r.target_user_id === reqUserId && r.resource_id === resourceId && r.status !== "cancelled")
+      .sort((x, y) => y.created_at.localeCompare(x.created_at));
+    if (rows.some((r) => r.type === "grant" && r.status === "pending")) return "pending";
+    const last = rows.filter((r) => r.status === "approved").sort((x, y) => (y.reviewed_at ?? "").localeCompare(x.reviewed_at ?? ""))[0];
+    const granted = last?.type === "grant";
+    const expired = granted && !!last.expires_at && last.expires_at < todayInColombo();
+    if (granted && !expired) return rows.some((r) => r.status === "pending") ? "revoking" : "approved";
+    if (rows.find((r) => r.type === "grant")?.status === "rejected") return "rejected";
+    return expired ? "expired" : "none";
   };
   const BADGES = {
     none: "no access",
     pending: "pending",
+    revoking: "waiting for IT to revoke",
+    expired: "expired \u2014 request again",
     approved: "approved",
     rejected: "rejected \u2014 request again",
   } as const;
@@ -1436,7 +1445,7 @@ const ProjectTeamModal: React.FC<{
                       .filter((r) => r.status === "active")
                       .map((r) => {
                         const st = accessState(r.id);
-                        const locked = st === "pending" || st === "approved";
+                        const locked = st === "pending" || st === "revoking" || st === "approved";
                         return (
                           <li key={r.id}>
                             <label className="flex items-center gap-2 px-3 py-2 text-xs">
@@ -1488,10 +1497,15 @@ const ProjectTeamModal: React.FC<{
                   <li key={r.id} className="px-3 py-2 text-xs">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-semibold text-[#171717]">
-                        {r.target_user_name} &rarr; <span className="font-mono">{r.resource_ref}</span>
+                        <AccessTypeBadge type={r.type} /> {r.target_user_name} &rarr;{" "}
+                        <span className="font-mono">{r.resource_ref}</span>
                       </span>
                       <span className="text-neutral-600">{r.status}</span>
                     </div>
+                    {r.type === "revoke" && <div className="text-neutral-600 mt-0.5">{r.reason}.</div>}
+                    {r.status === "cancelled" && r.review_note && (
+                      <div className="text-neutral-600 mt-0.5">Cancelled: {r.review_note}.</div>
+                    )}
                     {r.status === "rejected" && r.review_note && (
                       <div className="text-[#E91D27] mt-0.5">Reason: {r.review_note}</div>
                     )}
