@@ -127,7 +127,7 @@ def test_import_rules_and_reimport_without_duplicates(world):
     assert (acc.occurred_at.replace(tzinfo=timezone.utc), acc.ends_at.replace(tzinfo=timezone.utc)) == (_utc(8, 30), _utc(10))
     assert (acc.response, acc.match_status, acc.project_id) == ("accepted", "matched", ids["atlas"])
     assert acc.resource_ref == names["atlas_code"] and acc.detail == f"{names['atlas_code']} client call"
-    assert acc.external_event_id == f"calendar:{ids['maya']}:accepted:{_utc(8, 30).isoformat()}"
+    assert acc.external_event_id == f"calendar:{ids['maya']}:accepted:once"
 
     tz = rows["tzid"]
     assert tz.occurred_at.replace(tzinfo=timezone.utc) == _utc(0) and tz.ends_at.replace(tzinfo=timezone.utc) == _utc(1)

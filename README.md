@@ -102,6 +102,7 @@ Set in `backend/.env` (copy `backend/.env.example`). Never commit real values; `
 | `APP_BASE_URL` | `http://localhost:5173` | Public origin of the app; "Connect GitHub / Jira" builds its OAuth callback URLs and post-connect redirects from it |
 | `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET` | empty | GitHub OAuth App used by "Connect GitHub"; the button is offered (and `POST /api/integrations/github/connect` answers instead of 503) only when both are set |
 | `ATLASSIAN_OAUTH_CLIENT_ID`, `ATLASSIAN_OAUTH_CLIENT_SECRET` | empty | Atlassian developer-console app (User Identity API, `read:me`) used by "Connect Jira"; same rule |
+| `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | empty | Google Cloud web client (Calendar API, scope `calendar.events.owned.readonly`) used by "Connect Google Calendar"; redirect address `{APP_BASE_URL}/api/integrations/google/connect/callback`; same rule |
 | `WEBHOOK_HOSTS` | empty | Comma-separated hostnames (for example `hooks.nutechsolutions.online`) that answer only `POST /api/integrations/github` and `/jira`; everything else on them is 404. Empty means no gate |
 | `FRONTEND_DIST_DIR` | empty | Folder of the built React app for FastAPI to serve (`/assets`, and `index.html` for any non-`/api` path). Set to `/app/frontend_dist` by the root `Dockerfile`; leave empty locally |
 
@@ -118,7 +119,7 @@ Set in `backend/.env` (copy `backend/.env.example`). Never commit real values; `
 
 ## Demo World and Backup Replay (US32)
 - The seed creates the fictional projects **TECH-NOVA** (renamed from `TECH-ATLAS`; Jira `NOVA`, repo `Surge-Global-PPPM/Nova`), **TECH-ORBIT**, **DES-LUMEN** and **ROB-ROVER** with their members, resources and placeholder tool accounts (`DEMO_TOOL_ACCOUNTS` in `backend/app/seed.py`). There are no migrations: after pulling new tables, columns or seed data (for example, a local database that still holds `TECH-ATLAS`, or one without the Jira `role` column on `integrations_activity_logs`), **reset the database** (delete `backend/surge_time_leave_dev.db`, or see [docs/deployment.md](docs/deployment.md) section 8).
-- Backup replay (needs `GITHUB_WEBHOOK_SECRET` and `JIRA_WEBHOOK_SECRET` set to the server's values): `cd backend && .venv/bin/python -m app.demo.replay [--week-start YYYY-MM-DD] [--base-url URL]`. Running it twice for the same week adds nothing.
+- Backup replay (needs `GITHUB_WEBHOOK_SECRET` and `JIRA_WEBHOOK_SECRET` set to the server's values): `cd backend && .venv/bin/python -m app.demo.replay [--week-start YYYY-MM-DD] [--base-url URL]`. Running it twice for the same week adds nothing. After upgrading to the version with the live calendar, do not replay a week that was already replayed before the upgrade: its demo meetings would be added a second time.
 
 ## Deployment
 Run the whole stack (PostgreSQL, backend, frontend on `http://localhost:8080`) with `docker compose up -d --build`. For hosting under the team domain with HTTPS, environment variables, the GitHub and Jira webhooks, the database reset and the demo replay fallback, follow [docs/deployment.md](docs/deployment.md).

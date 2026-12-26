@@ -5,23 +5,26 @@ import logging
 import re
 import traceback
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 
 from fastapi import HTTPException, status
-from icalendar import Calendar, Event, vCalAddress
+from icalendar import Calendar
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.core.dates import BUSINESS_TZ, business_date, business_today
+from app.core.dates import BUSINESS_TZ, business_date, business_day_start, business_today
 from app.core.events import DomainEvent, event_bus
 from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
-from app.modules.integrations import connect
+from app.modules.integrations import connect, google_calendar
+from app.modules.integrations.calendar_events import ONCE, TEXT_MAX, Meeting, from_google, read_ics, storable
 from app.modules.integrations.models import (
     ActivityLog,
+    CalendarConnection,
+    CalendarEventLink,
     EvidenceEventType,
     EvidenceSource,
     MatchStatus,
@@ -32,11 +35,13 @@ from app.modules.integrations.models import (
 from app.modules.integrations.repository import integrations_repo
 from app.modules.integrations.schemas import (
     CalendarImportOut,
+    CalendarSyncOut,
     DayPresenceOut,
     DiscardedCountOut,
     EvidenceAssignRequest,
     EvidenceOut,
     EvidencePresenceOut,
+    LiveCalendarOut,
     ProjectPresenceOut,
     SourceInfoOut,
 )
@@ -44,16 +49,16 @@ from app.modules.projects.contracts import ProjectSummaryDTO, projects_contract
 
 logger = logging.getLogger(__name__)
 
-_DETAIL_MAX = 1000
+_DETAIL_MAX = TEXT_MAX
 _STATUS_MAX = 100
 CALENDAR_MAX_BYTES = 1024 * 1024
-_UID_MAX = 150  # keeps calendar:<user id>:<UID>:<start> inside the 255-char external_event_id
+_UID_MAX = 150  # keeps calendar:<user id>:<UID>:<occurrence> inside the 255-char external_event_id
 _KEPT_PARTSTATS = {"ACCEPTED", "TENTATIVE", "NEEDS-ACTION"}
 
 # Jira sends X-Hub-Signature as "<method>=<hex>"; anything but sha256 is refused.
 _JIRA_DIGESTS = {"sha256": hashlib.sha256}
 
-# What each source keeps and why, for the employee's privacy screen (US15-01); matches what _store / _import_event save.
+# What each source keeps and why, for the employee's privacy screen (US15-01); matches what _store / _save_meeting save.
 _SOURCE_INFO = {
     EvidenceSource.CALENDAR.value: (
         "calendar_enabled",
@@ -79,7 +84,12 @@ _SOURCE_RULES = {
     EvidenceSource.JIRA.value: ("jira_project", "jira_enabled"),
 }
 
-# Failed calendar import -> (HTTP status, message, what the person can do about it)
+SYNC_INTERVAL = timedelta(minutes=15)
+_EVENT_ID_MAX = 1024  # Google's own limit
+# Waiting does not help: only the person can, by connecting again.
+_NEEDS_RECONNECT = {SyncErrorCode.GOOGLE_ACCESS_ENDED.value, SyncErrorCode.GOOGLE_PERMISSION.value}
+
+# Failed calendar import or sync -> (HTTP status, message, what the person can do about it)
 _IMPORT_FAILURES = {
     SyncErrorCode.FILE_TOO_LARGE: (
         status.HTTP_413_CONTENT_TOO_LARGE, "Calendar file is larger than 1 MB.", RecoveryAction.EXPORT_SHORTER_PERIOD),
@@ -90,6 +100,21 @@ _IMPORT_FAILURES = {
     SyncErrorCode.UNEXPECTED: (
         status.HTTP_503_SERVICE_UNAVAILABLE,
         "The import could not be finished. Try again: no meeting is added twice.", RecoveryAction.TRY_AGAIN),
+    SyncErrorCode.GOOGLE_ACCESS_ENDED: (
+        status.HTTP_409_CONFLICT, "Your Google Calendar connection has ended. Connect it again.",
+        RecoveryAction.RECONNECT_CALENDAR),
+    SyncErrorCode.GOOGLE_PERMISSION: (
+        status.HTTP_409_CONFLICT, "Google did not allow reading your calendar. Connect it again and allow access.",
+        RecoveryAction.RECONNECT_CALENDAR),
+    SyncErrorCode.GOOGLE_RATE_LIMITED: (
+        status.HTTP_503_SERVICE_UNAVAILABLE, "Google is limiting requests for now. Try again later.",
+        RecoveryAction.TRY_AGAIN_LATER),
+    SyncErrorCode.GOOGLE_UNAVAILABLE: (
+        status.HTTP_503_SERVICE_UNAVAILABLE, "Google Calendar did not answer in time. Try again later.",
+        RecoveryAction.TRY_AGAIN_LATER),
+    SyncErrorCode.GOOGLE_SETUP: (
+        status.HTTP_503_SERVICE_UNAVAILABLE, "Google refused this app's set-up. Ask IT to check it.",
+        RecoveryAction.ASK_IT),
 }
 
 
@@ -172,16 +197,9 @@ def _parse_iso(value) -> datetime | None:
     return _as_utc(dt)
 
 
-def _storable(obj: dict) -> dict:
-    """Drop what PostgreSQL text cannot hold (NUL, half a surrogate pair): one would lose the whole delivery."""
-    return {
-        k: v.replace("\x00", "").encode(errors="ignore").decode() if isinstance(v, str) else v for k, v in obj.items()
-    }
-
-
 def _parse_json(raw: bytes) -> dict:
     try:
-        payload = json.loads(raw, object_hook=_storable)  # every object, so every string _dig can reach
+        payload = json.loads(raw, object_hook=storable)  # every object, so every string _dig can reach
     except (ValueError, UnicodeDecodeError):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Body is not JSON.")
     if not isinstance(payload, dict):
@@ -330,20 +348,21 @@ def _jira_events(p: dict) -> list[_Event]:
     ]
 
 
-def _calendar_utc(value: datetime) -> datetime:
-    """
-    Calendar instant -> aware UTC. Floating (naive) times are the employee's local time; users have
-    no timezone field yet, so every employee is assumed to be in Asia/Colombo (BUSINESS_TZ).
-    An unknown TZID also parses as naive and is read the same way.
-    """
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=BUSINESS_TZ)
-    return value.astimezone(timezone.utc)
+def _live_period(today: date) -> tuple[date, date]:
+    """First and last day read from the live calendar: this Saturday-Friday week and the four before it."""
+    week_start = today - timedelta(days=(today.weekday() - 5) % 7)
+    return week_start - timedelta(weeks=4), week_start + timedelta(days=6)
 
 
-def _first(value):
-    """icalendar returns a list when a property is repeated (two SUMMARY lines): use the first."""
-    return value[0] if isinstance(value, list) and value else value
+def _is_event_id(value) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= _EVENT_ID_MAX
+
+
+def _is_instant(text: str) -> bool:
+    try:
+        return datetime.fromisoformat(text).tzinfo is not None
+    except ValueError:
+        return False
 
 
 def _mentions(text: str, term: str) -> bool:
@@ -542,11 +561,17 @@ class IntegrationsService:
         if not identity_contract.get_privacy_flags(db, actor.id).calendar_enabled:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="Calendar collection is switched off in your privacy settings. Turn it on to import.",
+                detail=connect.CALENDAR_OFF + "import.",
             )
         try:
             cal = self._parse_calendar(data)
-            counts = Counter(self._import_event(db, actor, ev) for ev in cal.events)
+            # Locked: a sync and an import of one person do not store the same meeting at the same time.
+            integrations_repo.get_calendar_connection(db, user_id=actor.id, for_update=True)
+            live = integrations_repo.get_sync_state(db, user_id=actor.id, source=connect.GOOGLE_SYNC_SOURCE)
+            # Once Google has ended the access, a file is the only way left to correct those meetings.
+            owned = set() if live and live.last_error_code in _NEEDS_RECONNECT else {
+                link.activity_id for link in integrations_repo.list_calendar_links(db, user_id=actor.id)}
+            counts = Counter(self._save_meeting(db, actor, m, owned)[0] for m in read_ics(cal, actor.email.lower()))
             self._record_sync(db, actor.id, None)  # same commit as the meetings: success means they are stored
             db.commit()
         except Exception as exc:
@@ -576,8 +601,10 @@ class IntegrationsService:
             raise _ImportFailed(SyncErrorCode.NOT_A_CALENDAR)
         return cal
 
-    def _record_sync(self, db: Session, user_id: str, error: SyncErrorCode | None) -> None:
-        source, now = EvidenceSource.CALENDAR.value, datetime.now(timezone.utc)
+    def _record_sync(
+        self, db: Session, user_id: str, error: SyncErrorCode | None, source: str = EvidenceSource.CALENDAR.value
+    ) -> None:
+        now = datetime.now(timezone.utc)
         row = integrations_repo.get_sync_state(db, user_id=user_id, source=source)
         if row is None:
             row = SyncState(user_id=user_id, source=source)
@@ -586,125 +613,288 @@ class IntegrationsService:
         if error is None:
             row.last_success_at = now
 
-    def _record_failure(self, db: Session, user_id: str, code: SyncErrorCode) -> None:
+    def _record_failure(
+        self, db: Session, user_id: str, code: SyncErrorCode, source: str = EvidenceSource.CALENDAR.value
+    ) -> None:
         """In its own transaction, after the failed import was rolled back."""
         try:
-            self._record_sync(db, user_id, code)
+            self._record_sync(db, user_id, code, source)
             db.commit()
         except Exception as exc:  # the person still gets the answer about their import
             db.rollback()
             logger.error("sync state not saved: %s", type(exc).__name__)
 
-    def _import_event(self, db: Session, actor: UserSummaryDTO, ev: Event) -> str:
-        """Store or refresh one VEVENT; returns the CalendarImportOut counter it falls under."""
-        email = actor.email.lower()
-        # Everything read from the untrusted VEVENT stays inside this try: one bad event never aborts the file.
-        try:
-            cancelled = str(_first(ev.get("STATUS", ""))).upper() == "CANCELLED"
-            start = ev.start
-            if not isinstance(start, datetime):  # datetime subclasses date: check datetime first
-                return "skipped_all_day"
-            # ev.end silently returns start when both DTEND and DURATION are missing.
-            if "DTEND" not in ev and ev.DURATION is None:
-                return "skipped_no_end"
-            end = ev.end
-            uid = str(_first(ev.get("UID", ""))).strip()
-            if not uid or not isinstance(end, datetime):
-                return "skipped_invalid"
-            start_utc, end_utc = _calendar_utc(start), _calendar_utc(end)
-            day = business_date(start_utc)
-            # ATTENDEE;VALUE=TEXT parses as vText, which iterates as characters: keep real addresses only.
-            partstat = next(
-                (
-                    str(a.params.get("PARTSTAT", "NEEDS-ACTION")).upper()
-                    for a in ev.attendees
-                    if isinstance(a, vCalAddress) and a.email.lower() == email
-                ),
-                None,
-            )
-            # The organizer of a meeting they did not list themselves in is taken as attending.
-            if partstat is None and str(getattr(ev.get("ORGANIZER"), "email", "")).lower() == email:
-                partstat = "ACCEPTED"
-            summary = _text(str(_first(ev.get("SUMMARY", ""))))
-            text = f"{summary}\n{_first(ev.get('DESCRIPTION', ''))}"
-        except (ValueError, ArithmeticError, AttributeError):
-            # icalendar's InvalidCalendar / IncompleteComponent, a year-1 or year-9999 time overflowing on
-            # conversion, or a property of an unexpected type.
-            return "skipped_invalid"
-        if end_utc < start_utc:
-            return "skipped_invalid"
+    def _find_meeting(
+        self, db: Session, user_id: str, prefix: str, m: Meeting
+    ) -> tuple[ActivityLog | None, list[ActivityLog]]:
+        """
+        The stored row of this meeting, and older rows of the same meeting that it replaces.
 
-        uid_key = uid if len(uid) <= _UID_MAX else hashlib.sha256(uid.encode()).hexdigest()
-        # shortcut: start is part of the key, so a rescheduled meeting becomes a new row and the old one stays;
-        # match on UID alone (plus RECURRENCE-ID) if that shows up in timesheets.
-        # shortcut: RRULE is not expanded; one row per VEVENT; expand with dateutil.rrule if demo calendars need recurring meetings.
-        key = f"calendar:{actor.id}:{uid_key}:{start_utc.isoformat()}"
-        row = integrations_repo.get_activity_by_external_id(db, external_event_id=key)
-        # Unconfirmed = needs_project / ambiguous. matched may be the employee's own assignment
-        # (assign_evidence sets the same value) and dismissed is their decision: re-import keeps their project.
-        unconfirmed = row is not None and row.match_status in (MatchStatus.NEEDS_PROJECT.value, MatchStatus.AMBIGUOUS.value)
+        Before US34 the key ended with the start, so each move left another row. Those rows are recognised by their
+        key and taken over the first time the meeting is seen again.
+        """
+        def get(occurrence: str | None) -> ActivityLog | None:
+            return occurrence and integrations_repo.get_activity_by_external_id(db, external_event_id=prefix + occurrence)
 
-        if cancelled:
+        row = get(m.occurrence)
+        if row is not None:
+            return row, []
+        start = m.start.isoformat() if m.start else None
+        if m.occurrence == ONCE:
+            by_start = {
+                key: r for r in integrations_repo.list_meetings_by_prefix(db, user_id=user_id, prefix=prefix)
+                if _is_instant(key := r.external_event_id[len(prefix):])
+            }
+            # "@": it was one occurrence of a series until now.
+            keep = get(start and f"@{start}") or by_start.get(start) or max(
+                by_start.values(), key=lambda r: r.created_at, default=None)
+            return keep, [r for r in by_start.values() if r is not keep]
+        # Never by UID alone: the other rows of a series are its other occurrences.
+        original = m.occurrence[1:]
+        found = [r for key in dict.fromkeys((start, original)) if (r := get(key))]
+        if not found and (once := get(ONCE)) and _as_utc(once.occurred_at).isoformat() == original:
+            found = [once]  # a single meeting that repeats from now on
+        return (found[0], found[1:]) if found else (None, [])
+
+    def _save_meeting(
+        self, db: Session, actor: UserSummaryDTO, m: Meeting | None, owned: Collection[str] = ()
+    ) -> tuple[str, ActivityLog | None]:
+        """
+        Store or refresh one meeting, whatever it was read from: the CalendarImportOut counter it falls under and
+        its row. `owned`: rows that only the live calendar may change, given when a file is read.
+        """
+        if m is None:
+            return "skipped_invalid", None
+        uid_key = m.uid if len(m.uid) <= _UID_MAX else hashlib.sha256(m.uid.encode()).hexdigest()
+        prefix = f"calendar:{actor.id}:{uid_key}:"
+        row, replaced = self._find_meeting(db, actor.id, prefix, m)
+        if row is not None:
+            if any(r.id in owned for r in (row, *replaced)):
+                return "unchanged", row
+            for old in replaced:
+                if old.match_status != MatchStatus.DISMISSED.value:
+                    old.response = "cancelled"
+            if row.external_event_id != prefix + m.occurrence:
+                row.external_event_id = prefix + m.occurrence
+                db.flush()  # sessions do not autoflush: the next meeting must find it
+
+        if m.skip:
+            skip = m.skip
+        elif m.cancelled:
             skip = "skipped_cancelled"
-        elif partstat is None:
+        elif m.answer is None:
             skip = "skipped_not_invited"
-        elif partstat not in _KEPT_PARTSTATS:
+        elif m.answer not in _KEPT_PARTSTATS:
             skip = "skipped_declined"  # DECLINED, or DELEGATED to someone else
         else:
             skip = None
         if skip:
             if row is None:
-                return skip
+                return skip, None
             # Stored earlier (matched or not), now off for this employee: keep the row and its project but
             # mark it, so the suggestion builder (which ignores declined/cancelled meetings) stops counting it.
-            return self._set_response(row, "cancelled" if cancelled else "declined")
+            return self._update(row, response="cancelled" if m.cancelled or m.skip else "declined"), row
+
+        day = business_date(m.start)
+        when = dict(occurred_at=m.start, ends_at=m.end, response=m.answer.lower())
+        # needs_project / ambiguous are still open. matched may be the employee's own assignment (assign_evidence
+        # sets the same value), dismissed and internal are their decision: only the time and the answer follow the
+        # calendar, unless the meeting moved to a day on which they were not in that project.
+        if row is not None and row.match_status not in (MatchStatus.NEEDS_PROJECT.value, MatchStatus.AMBIGUOUS.value) and (
+            row.project_id is None
+            or business_date(row.occurred_at) == day
+            or projects_contract.is_member(db, user_id=actor.id, project_id=row.project_id, on_date=day)
+        ):
+            return self._update(row, **when), row
+
         hits: dict[str, str] = {}
-        for m in projects_contract.list_active_memberships(db, user_id=actor.id, on_date=day):
-            p = projects_contract.get_project_summary(db, m.project_id)
-            if p is not None and (_mentions(text, p.code) or _mentions(text, p.name)):
+        for membership in projects_contract.list_active_memberships(db, user_id=actor.id, on_date=day):
+            p = projects_contract.get_project_summary(db, membership.project_id)
+            if p is not None and (_mentions(m.text, p.code) or _mentions(m.text, p.name)):
                 hits[p.id] = p.code
         if len(hits) == 1:
             (project_id, resource_ref), match_status = next(iter(hits.items())), MatchStatus.MATCHED.value
         else:
             project_id, resource_ref = None, ""
             match_status = (MatchStatus.AMBIGUOUS if hits else MatchStatus.NEEDS_PROJECT).value
-
         fields = dict(
-            ends_at=end_utc,
-            response=partstat.lower(),
-            detail=summary,
-            project_id=project_id,
-            resource_ref=resource_ref,
-            match_status=match_status,
-        )
+            **when, detail=m.title, project_id=project_id, resource_ref=resource_ref, match_status=match_status)
         if row is not None:
-            if not unconfirmed:
-                # The employee's project choice stands; only the answer follows the calendar (a cancelled meeting is back on).
-                return self._set_response(row, fields["response"])
-            # SQLite hands ends_at back naive: compare in UTC, or every re-import would count as "updated".
-            changed = {n: v for n, v in fields.items() if (_as_utc(row.ends_at) if n == "ends_at" else getattr(row, n)) != v}
-            for name, value in changed.items():
-                setattr(row, name, value)
-            return "updated" if changed else "unchanged"
-        integrations_repo.add_activity(
-            db,
-            ActivityLog(
-                source=EvidenceSource.CALENDAR.value,
-                external_event_id=key,
-                event_type=EvidenceEventType.MEETING.value,
-                external_actor=actor.email,
-                occurred_at=start_utc,
-                user_id=actor.id,
-                **fields,
-            ),
+            return self._update(row, **fields), row
+        row = ActivityLog(
+            source=EvidenceSource.CALENDAR.value,
+            external_event_id=prefix + m.occurrence,
+            event_type=EvidenceEventType.MEETING.value,
+            external_actor=actor.email,
+            user_id=actor.id,
+            **fields,
         )
-        return "imported"
+        integrations_repo.add_activity(db, row)
+        return "imported", row
 
-    def _set_response(self, row: ActivityLog, response: str) -> str:
-        if row.response == response:
-            return "unchanged"
-        row.response = response
-        return "updated"
+    def _update(self, row: ActivityLog, **fields) -> str:
+        # SQLite hands times back naive: compare in UTC, or every re-import would count as "updated".
+        changed = {
+            n: v for n, v in fields.items()
+            if (_as_utc(old) if isinstance(old := getattr(row, n), datetime) else old) != v
+        }
+        for name, value in changed.items():
+            setattr(row, name, value)
+        return "updated" if changed else "unchanged"
+
+    # ---------- Live Google Calendar (US34) ----------
+
+    def sync_google_calendar(self, db: Session, actor_user_id: str, *, auto: bool = False) -> CalendarSyncOut | None:
+        """
+        Three steps: a short transaction that claims the sync, Google without a transaction, a short transaction
+        that stores the result if the connection and the person's switch are still the same.
+        auto: when My timesheet opens. Returns None when there is nothing to do or it failed.
+        """
+        actor = self._get_actor_summary(db, actor_user_id)
+        if auto and integrations_repo.get_calendar_connection(db, user_id=actor.id) is None:
+            return None
+        conn = integrations_repo.get_calendar_connection(db, user_id=actor.id, for_update=True)
+        state = integrations_repo.get_sync_state(db, user_id=actor.id, source=connect.GOOGLE_SYNC_SOURCE)
+        refusal = None
+        if not connect.is_available(connect.GOOGLE):
+            refusal = status.HTTP_503_SERVICE_UNAVAILABLE, "Connecting google is not set up."
+        elif conn is None:
+            refusal = status.HTTP_409_CONFLICT, "Your Google Calendar is not connected."
+        elif not identity_contract.get_privacy_flags(db, actor.id).calendar_enabled:
+            refusal = status.HTTP_409_CONFLICT, connect.CALENDAR_OFF + "sync."
+        now = datetime.now(timezone.utc)
+        waits = auto and state is not None and (
+            state.last_error_code in _NEEDS_RECONNECT or now - _as_utc(state.last_attempt_at) < SYNC_INTERVAL)
+        if refusal or waits:
+            db.commit()  # give the lock back
+            if auto:
+                return None
+            raise HTTPException(status_code=refusal[0], detail=refusal[1])
+        if state is None:
+            state = SyncState(user_id=actor.id, source=connect.GOOGLE_SYNC_SOURCE)
+            integrations_repo.add_sync_state(db, state)
+        state.last_attempt_at = now  # a second page opened now does not sync too
+        days = _live_period(business_today())
+        # A new week moves the period, and Google does not report old meetings that have only now come into it.
+        sync_token = conn.sync_token if conn.period_start == days[0] else None
+        before = conn.connection_id, conn.sync_token
+        encrypted = conn.refresh_token_encrypted
+        db.commit()  # no lock and no open transaction from here until Google has answered
+
+        counts: Counter = Counter()
+        try:
+            listing = google_calendar.list_events(
+                encrypted, sync_token, business_day_start(days[0]), business_day_start(days[1] + timedelta(days=1)))
+            if conn := self._same_connection(db, actor.id, before):
+                counts = self._apply_listing(db, actor, listing, days)
+                conn.sync_token, conn.period_start = listing.sync_token, days[0]
+                self._record_sync(db, actor.id, None, connect.GOOGLE_SYNC_SOURCE)
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            if isinstance(exc, google_calendar.GoogleFailed):
+                code = exc.code
+            else:
+                code = SyncErrorCode.IMPORT_CONFLICT if isinstance(exc, IntegrityError) else SyncErrorCode.UNEXPECTED
+                # No message: a database error quotes the row, which holds meeting titles.
+                logger.error("calendar sync failed: %s\n%s", type(exc).__name__, "".join(traceback.format_tb(exc.__traceback__)))
+            if self._same_connection(db, actor.id, before):
+                self._record_failure(db, actor.id, code, connect.GOOGLE_SYNC_SOURCE)
+            db.commit()
+            if auto:
+                return None
+            http_status, detail, _ = _IMPORT_FAILURES[code]
+            raise HTTPException(status_code=http_status, detail=detail) from None
+        return CalendarSyncOut(**counts)
+
+    def _same_connection(self, db: Session, user_id: str, before: tuple[str, str | None]) -> CalendarConnection | None:
+        """
+        The connection, locked, if it is still the one the sync started with. Otherwise its result is dropped: the
+        person disconnected, connected again, left or switched collection off, or another sync was faster.
+        """
+        conn = integrations_repo.get_calendar_connection(db, user_id=user_id, for_update=True)
+        if conn is None or (conn.connection_id, conn.sync_token) != before:
+            return None
+        user = identity_contract.get_user_summary(db, user_id)
+        if user is None or not user.is_active or not identity_contract.get_privacy_flags(db, user_id).calendar_enabled:
+            return None
+        return conn
+
+    def _apply_listing(
+        self, db: Session, actor: UserSummaryDTO, listing: google_calendar.Listing, days: tuple[date, date]
+    ) -> Counter:
+        counts: Counter = Counter()
+        links = {link.event_id: link for link in integrations_repo.list_calendar_links(db, user_id=actor.id)}
+
+        def withdraw(activity_id: str) -> str:
+            row = integrations_repo.get_activity(db, activity_id)
+            return self._update(row, response="cancelled") if row else "unchanged"
+
+        ids = {item["id"]: item for item in listing.items if _is_event_id(item.get("id"))}
+        counts["skipped_invalid"] += sum(not _is_event_id(item.get("id")) for item in listing.items)
+        # Deleted ones first: a series that was changed lists its old occurrences as deleted and its new ones as live.
+        live = {}
+        for event_id, item in ids.items():
+            if item.get("status") != "cancelled":
+                live[event_id] = item
+                continue
+            known = [link for link in links.values() if event_id in (link.event_id, link.recurring_event_id)]
+            counts.update([withdraw(link.activity_id) for link in known] or ["skipped_cancelled"])
+
+        stored = set()
+        for event_id, item in live.items():
+            m = from_google(item)
+            if (
+                m and m.start and event_id not in links
+                and not (business_date(m.end) >= days[0] and business_date(m.start) <= days[1])
+            ):
+                counts["skipped_outside_period"] += 1  # changes are reported whatever their date
+                continue
+            outcome, row = self._save_meeting(db, actor, m)
+            counts[outcome] += 1
+            if row is None:
+                continue
+            stored.add(row.id)
+            if link := links.get(event_id):
+                link.activity_id = row.id
+            else:
+                series = item.get("recurringEventId")
+                links[event_id] = CalendarEventLink(
+                    user_id=actor.id, event_id=event_id, activity_id=row.id,
+                    recurring_event_id=series if _is_event_id(series) else None)
+                integrations_repo.add_calendar_link(db, links[event_id])
+
+        if listing.complete:  # it does not name what was deleted: what it should have named and did not is gone
+            for link in links.values():
+                if link.event_id in live or link.activity_id in stored:
+                    continue
+                row = integrations_repo.get_activity(db, link.activity_id)
+                if row and days[0] <= business_date(row.occurred_at) <= days[1]:
+                    counts[self._update(row, response="cancelled")] += 1
+        return counts
+
+    def disconnect_google_calendar(self, db: Session, actor_user_id: str, ctx: RequestContext) -> list[SourceInfoOut]:
+        actor = self._get_actor_summary(db, actor_user_id)
+        connect.disconnect_calendar(db, actor.id, actor=actor, ctx=ctx)
+        return self.list_my_sources(db, actor.id)
+
+    def _live_calendar(self, db: Session, user_id: str, *, enabled: bool) -> LiveCalendarOut:
+        conn = integrations_repo.get_calendar_connection(db, user_id=user_id)
+        state = integrations_repo.get_sync_state(db, user_id=user_id, source=connect.GOOGLE_SYNC_SOURCE)
+        error = SyncErrorCode(state.last_error_code) if state and state.last_error_code else None
+        start, end = _live_period(business_today())
+        return LiveCalendarOut(
+            available=connect.is_available(connect.GOOGLE),
+            connected=conn is not None,
+            connected_at=_as_utc(conn.connected_at) if conn else None,
+            last_sync_at=_as_utc(state.last_success_at) if state else None,
+            last_attempt_at=_as_utc(state.last_attempt_at) if state else None,
+            last_error_code=error,
+            recovery_action=RecoveryAction.TURN_ON_COLLECTION if conn and not enabled
+            else _IMPORT_FAILURES[error][2] if error else None,
+            period_start=start,
+            period_end=end,
+        )
 
     # ---------- Employee evidence ----------
 
@@ -838,6 +1028,8 @@ class IntegrationsService:
                 connect_available=can_connect,
                 connected=handle is not None,
                 handle=handle,
+                live_calendar=self._live_calendar(db, actor.id, enabled=enabled)
+                if source == EvidenceSource.CALENDAR.value else None,
             ))
         return out
 
@@ -973,3 +1165,29 @@ def _on_audit_recorded(e: DomainEvent) -> None:
 
 # Module import runs once per process, so this never doubles up (never subscribe in create_app()).
 event_bus.subscribe("identity.audit_recorded", _on_audit_recorded)
+
+
+def _on_user_deactivated(e: DomainEvent) -> None:
+    """identity.user_deactivated: the calendar token is deleted (US34)."""
+    connect.disconnect_calendar(e.db, e.payload["user_id"])
+
+
+event_bus.subscribe("identity.user_deactivated", _on_user_deactivated)
+
+
+def _on_user_activated(e: DomainEvent) -> None:
+    """
+    Someone who comes back gives consent again (US34): a connection is only left here if the deactivation event was
+    lost. Deleted inside the reactivation's own transaction, so it cannot be lost as well.
+    """
+    p, db = e.payload, e.db
+    if (p["event_type"], p["status"]) != ("user.activated", "success"):
+        return
+    try:
+        # shortcut: not revoked at Google, which must not be waited for in this transaction; the token itself is gone.
+        connect.forget_calendar(db, p["target_user_id"])
+    except Exception as exc:  # never raise, as above; no message: it may quote the row
+        logger.error("calendar connection not deleted: %s", type(exc).__name__)
+
+
+event_bus.subscribe("identity.audit_recorded", _on_user_activated)

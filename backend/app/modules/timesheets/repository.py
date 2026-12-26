@@ -9,6 +9,8 @@ from app.modules.timesheets.models import (
     ApprovalDecision,
     GroupApproval,
     LeaveEntry,
+    LineSource,
+    LineStatus,
     Timesheet,
     TimesheetLine,
     TimesheetStatus,
@@ -66,6 +68,22 @@ class TimesheetRepository:
             .order_by(TimesheetLine.day.asc())
         )
         return list(db.scalars(stmt).all())
+
+    def list_answered_elsewhere(self, db: Session, *, user_id: str, timesheet_id: str) -> set[str]:
+        """Meetings the person already counted in another week: confirmed or edited there, or submitted with it."""
+        rows = db.scalars(
+            select(TimesheetLine.evidence_ids)
+            .join(Timesheet, Timesheet.id == TimesheetLine.timesheet_id)
+            .where(
+                Timesheet.user_id == user_id,
+                Timesheet.id != timesheet_id,
+                TimesheetLine.source == LineSource.CALENDAR.value,
+                TimesheetLine.status != LineStatus.REMOVED.value,
+                (TimesheetLine.status != LineStatus.SUGGESTED.value)
+                | Timesheet.status.not_in((TimesheetStatus.DRAFT.value, TimesheetStatus.RETURNED.value)),
+            )
+        )
+        return {evidence_id for ids in rows for evidence_id in ids or []}
 
     def list_submitted_lines(
         self, db: Session, *, start: date, end: date, user_ids: Collection[str] | None = None,

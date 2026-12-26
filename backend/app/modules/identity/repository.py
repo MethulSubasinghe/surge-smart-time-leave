@@ -226,7 +226,7 @@ class IdentityRepository:
         # rolls back with this row; a subscriber must therefore never raise (the bus would roll the caller back).
         event_bus.publish(DomainEvent("identity.audit_recorded", payload={
             "audit_id": record.id, "event_type": event_type, "status": status, "actor_user_id": actor_user_id,
-            "metadata": dict(record.metadata_json), "occurred_at": record.created_at,
+            "target_user_id": target_user_id, "metadata": dict(record.metadata_json), "occurred_at": record.created_at,
         }, db=db))
         return record
 

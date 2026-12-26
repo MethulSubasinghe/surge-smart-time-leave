@@ -65,6 +65,12 @@ class CalendarImportOut(BaseModel):
     skipped_invalid: int = 0
 
 
+class CalendarSyncOut(CalendarImportOut):
+    """The same counts for one sync of the live calendar; `updated` includes meetings withdrawn in Google."""
+
+    skipped_outside_period: int = 0
+
+
 # Manager-safe schemas: deliberately no detail, actor, resource or count fields.
 
 
@@ -93,6 +99,21 @@ class DiscardedCountOut(BaseModel):
     count: int
 
 
+class LiveCalendarOut(BaseModel):
+    """The person's live Google Calendar (US34). Nothing here comes from Google itself."""
+
+    available: bool  # the server has Google credentials
+    connected: bool
+    connected_at: datetime | None
+    last_sync_at: datetime | None  # last successful sync
+    last_attempt_at: datetime | None
+    last_error_code: SyncErrorCode | None
+    recovery_action: RecoveryAction | None
+    # First and last day that is read: four weeks before the current Saturday-Friday week, and that week.
+    period_start: date
+    period_end: date
+
+
 class SourceInfoOut(BaseModel):
     """The employee's own view of one evidence source (US15-01) and its health (US19)."""
 
@@ -111,6 +132,7 @@ class SourceInfoOut(BaseModel):
     connect_available: bool = False  # the server has OAuth credentials for this tool
     connected: bool = False
     handle: str | None = None  # the person's own linked login / account ID
+    live_calendar: LiveCalendarOut | None = None  # calendar only; the fields above are about the .ics file
 
 
 class ConnectStartOut(BaseModel):

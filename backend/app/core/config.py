@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     github_oauth_client_secret: str = ""
     atlassian_oauth_client_id: str = ""
     atlassian_oauth_client_secret: str = ""
+    # "Connect Google Calendar" (US34), same rule.
+    google_oauth_client_id: str = ""
+    google_oauth_client_secret: str = ""
 
     # Hosting: hosts that only accept the two signed webhook POSTs, and the built React app to serve.
     webhook_hosts: str = ""

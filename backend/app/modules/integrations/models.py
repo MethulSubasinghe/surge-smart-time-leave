@@ -48,6 +48,12 @@ class SyncErrorCode(str, Enum):
     NOT_A_CALENDAR = "not_a_calendar"
     IMPORT_CONFLICT = "import_conflict"
     UNEXPECTED = "unexpected"
+    # Live calendar (US34)
+    GOOGLE_ACCESS_ENDED = "google_access_ended"
+    GOOGLE_PERMISSION = "google_permission"
+    GOOGLE_RATE_LIMITED = "google_rate_limited"
+    GOOGLE_UNAVAILABLE = "google_unavailable"
+    GOOGLE_SETUP = "google_setup"
 
 
 class RecoveryAction(str, Enum):
@@ -59,6 +65,9 @@ class RecoveryAction(str, Enum):
     EXPORT_SHORTER_PERIOD = "export_shorter_period"
     CHOOSE_ICS_FILE = "choose_ics_file"
     TRY_AGAIN = "try_again"
+    RECONNECT_CALENDAR = "reconnect_calendar"
+    TRY_AGAIN_LATER = "try_again_later"
+    ASK_IT = "ask_it"
 
 
 class ActivityLog(Base):
@@ -123,8 +132,8 @@ class SyncState(Base):
     """
     How the last import of one source went for one person (US19). Times and our own error code only.
 
-    source is "calendar" for the .ics file; a live calendar needs its own value, even though its evidence is
-    "calendar" too. GitHub and Jira push to us and have no row: their last activity comes from ActivityLog.
+    source is "calendar" for the .ics file and "google_calendar" for the live calendar; the evidence of both is
+    "calendar". GitHub and Jira push to us and have no row: their last activity comes from ActivityLog.
     """
 
     __tablename__ = "integrations_sync_states"
@@ -134,3 +143,32 @@ class SyncState(Base):
     last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     last_error_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class CalendarConnection(Base):
+    """A person's live Google Calendar (US34). Deleted when they disconnect or their account is deactivated."""
+
+    __tablename__ = "integrations_calendar_connections"
+
+    user_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    # New on every connect, so a sync that started before it cannot write its result.
+    connection_id: Mapped[str] = mapped_column(String(36), default=_uuid_str, nullable=False)
+    refresh_token_encrypted: Mapped[str] = mapped_column(Text, nullable=False)  # only through encrypt_secret
+    scopes: Mapped[str] = mapped_column(Text, nullable=False)  # as granted, separated by spaces
+    sync_token: Mapped[str | None] = mapped_column(Text, nullable=True)  # None = read the whole period
+    period_start: Mapped[date | None] = mapped_column(Date, nullable=True)  # the period sync_token was made for
+    connected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class CalendarEventLink(Base):
+    """
+    Which evidence a Google entry became (US34): Google may report a deleted entry by its id alone, and a meeting
+    with a link belongs to the live calendar, so a file does not change it. Deleted with the connection.
+    """
+
+    __tablename__ = "integrations_calendar_event_links"
+
+    user_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    event_id: Mapped[str] = mapped_column(String(1024), primary_key=True)
+    recurring_event_id: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    activity_id: Mapped[str] = mapped_column(String(36), nullable=False)

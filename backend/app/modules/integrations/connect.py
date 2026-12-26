@@ -1,30 +1,41 @@
 """
 "Connect GitHub / Jira": the employee proves which tool account is theirs with OAuth, once.
+"Connect Google Calendar" (US34): the same flow, to keep reading the employee's own calendar.
 
 The provider's access token is used for one identity call and then dropped: never stored, logged or audited.
+Google is the one exception: its refresh token is stored, encrypted, until the person disconnects or leaves.
 The OAuth state is a nonce bound to the starting browser by a short-lived signed httpOnly cookie.
 """
 
 import hmac
 import logging
 import secrets
+import uuid
+from datetime import datetime, timezone
 from urllib.parse import urlencode
 
 import httpx
 import jwt
 from fastapi import HTTPException, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
-from app.core.security import create_access_token, decode_access_token
-from app.modules.identity.contracts import identity_contract
+from app.core.security import create_access_token, decode_access_token, decrypt_secret, encrypt_secret
+from app.modules.identity.contracts import UserSummaryDTO, identity_contract
 from app.modules.identity.service import RequestContext
+from app.modules.integrations import google_calendar
+from app.modules.integrations.models import CalendarConnection
+from app.modules.integrations.repository import integrations_repo
 from app.modules.projects.contracts import projects_contract
 
 logger = logging.getLogger(__name__)
 
 COOKIE_PATH = "/api/integrations"
 COOKIE_MAX_AGE = 600
+GOOGLE = "google"
+GOOGLE_SYNC_SOURCE = "google_calendar"  # the live calendar in integrations_sync_states
+CALENDAR_OFF = "Calendar collection is switched off in your privacy settings. Turn it on to "
 _TOKEN_TYPE = "oauth_connect"  # never accepted as an access token, and vice versa
 
 _PROVIDERS = {
@@ -41,6 +52,13 @@ _PROVIDERS = {
         "params": {"audience": "api.atlassian.com", "scope": "read:me", "response_type": "code", "prompt": "consent"},
         "token": "https://auth.atlassian.com/oauth/token",
         "me": "https://api.atlassian.com/me",
+    },
+    GOOGLE: {
+        "settings": "google",
+        "authorize": "https://accounts.google.com/o/oauth2/v2/auth",
+        # offline + consent: without both, Google leaves the refresh token out on a second connect.
+        "params": {"scope": google_calendar.READ_SCOPE, "response_type": "code", "access_type": "offline",
+                   "prompt": "consent"},
     },
 }
 
@@ -72,12 +90,14 @@ def _redirect_uri(settings: Settings, provider: str) -> str:
     return f"{settings.app_base_url.rstrip('/')}/api/integrations/{provider}/connect/callback"
 
 
-def start(user_id: str, session_id: str, provider: str) -> tuple[str, str]:
+def start(db: Session, user_id: str, session_id: str, provider: str) -> tuple[str, str]:
     """(authorize URL, signed cookie value) for an already authenticated user and their login session."""
     config = _require_provider(provider)
     settings = get_settings()
     if not is_available(provider):
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=f"Connecting {provider} is not set up.")
+    if provider == GOOGLE and not identity_contract.get_privacy_flags(db, user_id).calendar_enabled:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=CALENDAR_OFF + "connect.")
     client_id, _ = _credentials(settings, provider)
     nonce = secrets.token_urlsafe(32)
     cookie, _ = create_access_token(
@@ -129,6 +149,90 @@ def _fetch_account(settings: Settings, provider: str, code: str) -> tuple[str, s
     return handle, email
 
 
+def _require_may_connect_calendar(db: Session, user_id: str, session_id: str) -> UserSummaryDTO:
+    user = identity_contract.get_user_summary(db, user_id)
+    if user is None or not user.is_active:
+        raise _Failed("user_inactive")
+    if not identity_contract.session_is_active(db, session_id, user_id):
+        raise _Failed("state")
+    if not identity_contract.get_privacy_flags(db, user_id).calendar_enabled:
+        raise _Failed("collection_off")
+    return user
+
+
+def _connect_calendar(db: Session, settings: Settings, user_id: str, session_id: str, code: str, ctx: RequestContext) -> None:
+    _require_may_connect_calendar(db, user_id, session_id)
+    db.commit()  # no open transaction while waiting for Google
+    try:
+        refresh_token, scopes = google_calendar.exchange_code(code, _redirect_uri(settings, GOOGLE))
+    except google_calendar.GoogleFailed as exc:
+        logger.warning("OAuth connect to google failed: %s", exc)
+        raise _Failed("exchange") from None
+    if not refresh_token:
+        raise _Failed("exchange")
+    if google_calendar.READ_SCOPE not in scopes.split():
+        raise _Failed("scope")  # Google lets people untick a permission
+    # Google may have taken seconds: the person may have signed out, left or switched collection off meanwhile.
+    user = _require_may_connect_calendar(db, user_id, session_id)
+    row = integrations_repo.get_calendar_connection(db, user_id=user_id, for_update=True)
+    if row is None:
+        row = CalendarConnection(user_id=user_id)
+        integrations_repo.add_calendar_connection(db, row)
+    # The old token is not revoked: at Google that would end the access just given, if it is the same account.
+    row.connection_id, row.connected_at = str(uuid.uuid4()), datetime.now(timezone.utc)
+    row.refresh_token_encrypted, row.scopes = encrypt_secret(refresh_token), scopes
+    # Read the whole period next. The links stay, so that read also withdraws what was deleted in Google meanwhile.
+    # shortcut: with another Google account it withdraws the old account's meetings of the period too (confirmed
+    # lines stay); telling accounts apart needs a wider scope, add it if people switch accounts without disconnecting.
+    row.sync_token = row.period_start = None
+    integrations_repo.delete_sync_state(db, user_id=user_id, source=GOOGLE_SYNC_SOURCE)
+    try:
+        _audit_calendar(db, user, ctx, "calendar.connected", "Connected their own Google Calendar")
+        db.commit()
+    except IntegrityError:  # two first connects at once: the other one won
+        db.rollback()
+        raise _Failed("exchange") from None
+    # A deactivation committed since the check above found no connection to delete.
+    user = identity_contract.get_user_summary(db, user_id)
+    if user is None or not user.is_active:
+        disconnect_calendar(db, user_id)
+        raise _Failed("user_inactive")
+
+
+def forget_calendar(db: Session, user_id: str) -> str | None:
+    """Deletes the connection without committing; its encrypted token, or None when there was none."""
+    row = integrations_repo.get_calendar_connection(db, user_id=user_id, for_update=True)
+    if row is None:
+        return None
+    integrations_repo.delete_calendar_links(db, user_id=user_id)
+    integrations_repo.delete_sync_state(db, user_id=user_id, source=GOOGLE_SYNC_SOURCE)
+    integrations_repo.delete_calendar_connection(db, row)
+    return row.refresh_token_encrypted
+
+
+def disconnect_calendar(
+    db: Session, user_id: str, *, actor: UserSummaryDTO | None = None, ctx: RequestContext | None = None
+) -> None:
+    """Deletes the token first, then asks Google to end the access. Evidence already collected stays."""
+    encrypted = forget_calendar(db, user_id)
+    if encrypted is None:
+        return
+    if actor and ctx:
+        _audit_calendar(db, actor, ctx, "calendar.disconnected", "Disconnected their own Google Calendar")
+    db.commit()
+    try:
+        token = decrypt_secret(encrypted)
+    except ValueError:  # TOKEN_ENCRYPTION_KEY was changed: nothing left to revoke with
+        return
+    google_calendar.revoke(token)
+
+
+def _audit_calendar(db: Session, user: UserSummaryDTO, ctx: RequestContext, event_type: str, detail: str) -> None:
+    identity_contract.record_audit_log(
+        db, event_type=event_type, status="success", detail=detail, actor_user_id=user.id, actor_email=user.email,
+        target_user_id=user.id, ip_address=ctx.ip_address, user_agent=ctx.user_agent)
+
+
 def finish(
     db: Session, provider: str, cookie: str | None, *, code: str, state: str, error: str, ctx: RequestContext
 ) -> str:
@@ -159,6 +263,9 @@ def finish(
             raise _Failed("denied")
         if not is_available(provider):
             raise _Failed("exchange")
+        if provider == GOOGLE:
+            _connect_calendar(db, settings, claims.get("sub", ""), sid, code, ctx)
+            return f"{base}/?{urlencode({'connected': provider})}"
         user = identity_contract.get_user_summary(db, claims.get("sub", ""))
         if user is None or not user.is_active:
             raise _Failed("user_inactive")

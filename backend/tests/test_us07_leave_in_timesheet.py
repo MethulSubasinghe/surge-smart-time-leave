@@ -248,7 +248,7 @@ def test_us07_no_check_without_time_off_or_with_suggestions_off(env, monkeypatch
         take(env, MAYA, WED, part="morning")
     calls, real = [], timesheet_service._build_week
     monkeypatch.setattr(
-        timesheet_service, "_build_week", lambda db, actor, s, off: (calls.append(s.status), real(db, actor, s, off))[1])
+        timesheet_service, "_build_week", lambda db, actor, s, *rest: (calls.append(s.status), real(db, actor, s, *rest))[1])
     assert submit(env, sheet, acknowledge_under_cap=True).status_code == 200
     assert calls.count("draft") == 0  # the answer after submission builds the notes as before
 

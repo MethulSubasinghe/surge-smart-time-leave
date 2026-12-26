@@ -113,6 +113,8 @@ def run(client: httpx.Client, week_start: date, *, github_secret: str, jira_secr
         text = _ICS_TIME.sub(
             lambda m: f"{(week_start + timedelta(days=int(m[1]))):%Y%m%d}T{m[2]}{m[3]}00", path.read_text()
         )
+        # Per week, like the ids above: the same UID next week would be this meeting, moved.
+        text = re.sub(r"(?m)^UID:.+$", lambda m: f"{m[0]}-{week_start}", text)
         data = "\r\n".join(text.splitlines()).encode() + b"\r\n"  # RFC 5545 line endings
         resp = _check(
             client.post(

@@ -5,6 +5,7 @@ Downstream modules (timesheets) MUST import only from this module. `detail` (com
 issue or meeting title) is deliberately left out: it is private to the employee.
 """
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -12,6 +13,9 @@ from sqlalchemy.orm import Session
 
 from app.modules.integrations.models import ActivityLog, EvidenceSource
 from app.modules.integrations.repository import integrations_repo
+from app.modules.integrations.service import integrations_service
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -63,6 +67,17 @@ class IntegrationsContract:
         """All of the user's evidence with start_utc <= occurred_at < end_utc, any match status."""
         rows = integrations_repo.list_user_activity(db, user_id=user_id, start=start_utc, end=end_utc)
         return [_evidence(r) for r in rows]
+
+    def sync_live_calendar_if_due(self, db: Session, *, user_id: str) -> None:
+        """
+        Read the person's connected Google Calendar if the last try is 15 minutes old. Never raises and takes at most
+        about 5 seconds. It commits, so call it before anything is locked or changed in this session.
+        """
+        try:
+            integrations_service.sync_google_calendar(db, user_id, auto=True)
+        except Exception as exc:
+            db.rollback()
+            logger.error("live calendar sync failed: %s", type(exc).__name__)  # no message: it may quote a title
 
 
 integrations_contract = IntegrationsContract()

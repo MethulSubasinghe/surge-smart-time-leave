@@ -201,7 +201,7 @@ def test_us19_answers_use_only_our_own_codes(env):
     assert calendar["last_error_code"] in set(SyncErrorCode) and calendar["recovery_action"] in set(RecoveryAction)
     assert set(calendar) == {
         "source", "enabled", "fields_collected", "purpose", "last_import_at", "last_attempt_at", "last_error_code",
-        "recovery_action", "has_demo_data", "connect_available", "connected", "handle"}
+        "recovery_action", "has_demo_data", "connect_available", "connected", "handle", "live_calendar"}
 
 
 # ---------- The rest of the app while the sources are down ----------

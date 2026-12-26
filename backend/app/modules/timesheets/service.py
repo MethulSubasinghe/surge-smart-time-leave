@@ -248,6 +248,10 @@ def _time_off_out(time_off: list[TimeOff]) -> list[TimeOffOut]:
     return [TimeOffOut(day=o.day, kind=o.kind, hours=o.hours, start=o.start, end=o.end) for o in time_off]
 
 
+def _answered_elsewhere(db: Session, sheet: Timesheet) -> set[str]:
+    return timesheet_repo.list_answered_elsewhere(db, user_id=sheet.user_id, timesheet_id=sheet.id)
+
+
 def _suggestion_key(s: TimesheetLine | SuggestedLine) -> tuple:
     return s.day, s.project_id, s.source, tuple(sorted(s.evidence_ids or []))
 
@@ -380,6 +384,7 @@ class TimesheetService:
         actor = self._get_actor_summary(db, actor_user_id)
         if week_start.weekday() != 5:
             raise _unprocessable("week_start must be a Saturday (weeks run Saturday to Friday).")
+        integrations_contract.sync_live_calendar_if_due(db, user_id=actor.id)  # before the sheet is locked
         sheet = timesheet_repo.get_for_week(db, user_id=actor.id, week_start=week_start)
         if sheet is None:
             sheet = Timesheet(user_id=actor.id, week_start=week_start)
@@ -389,13 +394,14 @@ class TimesheetService:
                 db.rollback()
                 sheet = timesheet_repo.get_for_week(db, user_id=actor.id, week_start=week_start)
         time_off = _time_off(db, actor, sheet)
+        elsewhere = _answered_elsewhere(db, sheet)
         if sheet.status in EDITABLE and identity_contract.get_privacy_flags(db, actor.id).timesheet_suggestions_enabled:
-            self._sync_suggestions(db, actor, sheet, time_off)
+            self._sync_suggestions(db, actor, sheet, time_off, elsewhere)
         db.commit()
-        return self._serialize(db, actor, sheet, time_off, synced=True)
+        return self._serialize(db, actor, sheet, time_off, synced=True, elsewhere=elsewhere)
 
     def _build_week(
-        self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, time_off: list[TimeOff]
+        self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, time_off: list[TimeOff], elsewhere: set[str]
     ) -> tuple[list[EvidenceItem], dict[date, DaySuggestion]]:
         start = business_day_start(sheet.week_start)
         end = start + timedelta(days=7)
@@ -406,8 +412,9 @@ class TimesheetService:
         now = _utcnow()
         revocations = projects_contract.list_access_revocations(db, user_id=actor.id)
         items = [_item(e, revocations) for e in evidence if e.match_status in ("matched", "internal") and e.occurred_at < now]
+        # A meeting that moved here after it was confirmed in another week takes no time and is not suggested again.
         week = build_suggestions(
-            items,
+            [i for i in items if i.id not in elsewhere],
             week_start=sheet.week_start,
             weekly_capacity_hours=actor.weekly_capacity_hours,
             now=now if now < end else None,  # an unfinished week ends open Jira windows now
@@ -417,17 +424,20 @@ class TimesheetService:
 
     def _evidence_notes(
         self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, lines: list[TimesheetLine],
-        time_off: list[TimeOff], *, synced: bool,
+        time_off: list[TimeOff], elsewhere: set[str] | None, *, synced: bool,
     ) -> dict[str, str]:
         """Why placed evidence is on no line. It explains the builder's result and never changes the sheet."""
         if not identity_contract.get_privacy_flags(db, actor.id).timesheet_suggestions_enabled:
             return {}
-        items, week = self._build_week(db, actor, sheet, time_off)
+        if elsewhere is None:
+            elsewhere = _answered_elsewhere(db, sheet)
+        items, week = self._build_week(db, actor, sheet, time_off, elsewhere)
         notes = {i.id: "not_attending" for i in items if (i.response or "").casefold() in ("declined", "cancelled")}
         for day in week.values():
             for ids, reason in day.dropped:
                 notes.update(dict.fromkeys(ids, reason))
         editable = sheet.status in EDITABLE
+        notes.update((i.id, "covered") for i in items if i.id in elsewhere)
         for day in week.values():  # last: a window dropped on one day may have a line on another
             for s in day.lines:
                 for evidence_id in s.evidence_ids:
@@ -448,15 +458,15 @@ class TimesheetService:
         suggested = [ln for ln in lines if ln.day in off_days and ln.status == LineStatus.SUGGESTED.value]
         if not suggested or not identity_contract.get_privacy_flags(db, actor.id).timesheet_suggestions_enabled:
             return set()
-        _, week = self._build_week(db, actor, sheet, time_off)
+        _, week = self._build_week(db, actor, sheet, time_off, _answered_elsewhere(db, sheet))
         current = {(_suggestion_key(s), s.hours) for d in off_days for s in week[d].lines}
         return {ln.day for ln in suggested if (_suggestion_key(ln), ln.hours) not in current}
 
     def _sync_suggestions(
-        self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, time_off: list[TimeOff]
+        self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, time_off: list[TimeOff], elsewhere: set[str]
     ) -> None:
         """Rebuild the week from evidence; lines the employee touched stay, untouched suggestions follow the evidence."""
-        _, week = self._build_week(db, actor, sheet, time_off)
+        _, week = self._build_week(db, actor, sheet, time_off, elsewhere)
 
         kept, stale = [], {}
         for ln in timesheet_repo.list_lines(db, timesheet_id=sheet.id):
@@ -506,7 +516,8 @@ class TimesheetService:
                 timesheet_repo.delete(db, ln)
 
     def _serialize(
-        self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, time_off: list[TimeOff], *, synced: bool = False
+        self, db: Session, actor: UserSummaryDTO, sheet: Timesheet, time_off: list[TimeOff], *, synced: bool = False,
+        elsewhere: set[str] | None = None,
     ) -> TimesheetOut:
         lines = timesheet_repo.list_lines(db, timesheet_id=sheet.id)
         totals, overtime = _day_totals(lines), _day_totals(lines, overtime=True)
@@ -532,7 +543,7 @@ class TimesheetService:
             groups=groups,
             allocations=_project_hours(db, sheet, lines),
             time_off=_time_off_out(time_off),
-            evidence_notes=self._evidence_notes(db, actor, sheet, lines, time_off, synced=synced),
+            evidence_notes=self._evidence_notes(db, actor, sheet, lines, time_off, elsewhere, synced=synced),
         )
 
     # ---------- Write ----------

@@ -1,9 +1,17 @@
 from datetime import date, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
-from app.modules.integrations.models import ActivityLog, DiscardedEventCount, SyncState, WebhookDelivery
+from app.modules.integrations.models import (
+    ActivityLog,
+    CalendarConnection,
+    CalendarEventLink,
+    DiscardedEventCount,
+    EvidenceSource,
+    SyncState,
+    WebhookDelivery,
+)
 
 
 class IntegrationsRepository:
@@ -32,6 +40,14 @@ class IntegrationsRepository:
 
     def get_activity_by_external_id(self, db: Session, *, external_event_id: str) -> ActivityLog | None:
         return db.scalar(select(ActivityLog).where(ActivityLog.external_event_id == external_event_id))
+
+    def list_meetings_by_prefix(self, db: Session, *, user_id: str, prefix: str) -> list[ActivityLog]:
+        rows = db.scalars(select(ActivityLog).where(
+            ActivityLog.user_id == user_id,
+            ActivityLog.source == EvidenceSource.CALENDAR.value,
+            ActivityLog.external_event_id.startswith(prefix, autoescape=True),
+        ))
+        return [r for r in rows if r.external_event_id.startswith(prefix)]  # LIKE ignores case on SQLite
 
     def add_activity(self, db: Session, row: ActivityLog) -> None:
         db.add(row)
@@ -69,10 +85,37 @@ class IntegrationsRepository:
     def add_sync_state(self, db: Session, row: SyncState) -> None:
         db.add(row)
 
+    def delete_sync_state(self, db: Session, *, user_id: str, source: str) -> None:
+        db.execute(delete(SyncState).where(SyncState.user_id == user_id, SyncState.source == source))
+
+    def get_calendar_connection(
+        self, db: Session, *, user_id: str, for_update: bool = False
+    ) -> CalendarConnection | None:
+        return db.get(CalendarConnection, user_id, with_for_update=for_update or None, populate_existing=for_update)
+
+    def add_calendar_connection(self, db: Session, row: CalendarConnection) -> None:
+        db.add(row)
+
+    def delete_calendar_connection(self, db: Session, row: CalendarConnection) -> None:
+        db.delete(row)
+
+    def list_calendar_links(self, db: Session, *, user_id: str) -> list[CalendarEventLink]:
+        return list(db.scalars(select(CalendarEventLink).where(CalendarEventLink.user_id == user_id)).all())
+
+    def add_calendar_link(self, db: Session, row: CalendarEventLink) -> None:
+        db.add(row)
+
+    def delete_calendar_links(self, db: Session, *, user_id: str) -> None:
+        db.execute(delete(CalendarEventLink).where(CalendarEventLink.user_id == user_id))
+
     def last_import_at(self, db: Session, *, user_id: str, source: str) -> datetime | None:
         return db.scalar(
             select(func.max(ActivityLog.created_at)).where(
-                ActivityLog.user_id == user_id, ActivityLog.source == source
+                ActivityLog.user_id == user_id,
+                ActivityLog.source == source,
+                # Meetings with a US34 key may come from the live calendar; a file import since then has a SyncState.
+                ActivityLog.external_event_id.not_like("calendar:%:once"),
+                ActivityLog.external_event_id.not_like("calendar:%:@%"),
             )
         )
 

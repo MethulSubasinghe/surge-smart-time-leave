@@ -108,7 +108,7 @@ def test_replay_twice_adds_nothing_tc26(demo):
 
     # Another week replays as new events (ids depend on the week), not as duplicates.
     other = run(client, week - timedelta(days=7), **SECRETS)
-    assert other["github ok"] == 14 and other["jira ok"] == 14
+    assert other["github ok"] == 14 and other["jira ok"] == 14 and other["calendar imported"] == 5
 
 
 def test_replay_refuses_without_secrets_or_a_saturday(demo):

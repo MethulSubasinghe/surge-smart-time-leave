@@ -15,6 +15,7 @@ from app.modules.identity.service import RequestContext
 from app.modules.integrations import connect
 from app.modules.integrations.schemas import (
     CalendarImportOut,
+    CalendarSyncOut,
     ConnectStartOut,
     DiscardedCountOut,
     EvidenceAssignRequest,
@@ -59,6 +60,23 @@ async def import_calendar(
     return await run_in_threadpool(integrations_service.import_calendar, db, actor.id, data)
 
 
+# ---------- Employee's live Google Calendar (US34); connecting is the OAuth flow below ----------
+
+
+@router.post("/api/integrations/google/sync", response_model=CalendarSyncOut)
+def sync_google_calendar(actor: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return integrations_service.sync_google_calendar(db, actor.id)
+
+
+@router.delete("/api/integrations/google/connection", response_model=list[SourceInfoOut])
+def disconnect_google_calendar(
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_request_context),
+):
+    return integrations_service.disconnect_google_calendar(db, actor.id, ctx)
+
+
 # ---------- Employee evidence (own rows, with detail) ----------
 
 
@@ -87,7 +105,7 @@ def list_my_sources(actor: User = Depends(get_current_user), db: Session = Depen
     return integrations_service.list_my_sources(db, actor.id)
 
 
-# ---------- Employee connects their own GitHub / Jira account (OAuth, once) ----------
+# ---------- Employee connects their own GitHub / Jira account or Google Calendar (OAuth) ----------
 
 
 @router.post("/api/integrations/{provider}/connect", response_model=ConnectStartOut)
@@ -96,10 +114,11 @@ def start_connect(
     response: Response,
     actor: User = Depends(get_current_user),
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
 ):
     # POST + cookie: the browser then navigates to authorize_url, and a navigation cannot carry the bearer header.
     # get_current_user has already validated the token; its sid ties the cookie to this login session.
-    authorize_url, token = connect.start(actor.id, decode_access_token(credentials.credentials)["sid"], provider)
+    authorize_url, token = connect.start(db, actor.id, decode_access_token(credentials.credentials)["sid"], provider)
     response.set_cookie(
         key=connect.cookie_name(provider),
         value=token,
