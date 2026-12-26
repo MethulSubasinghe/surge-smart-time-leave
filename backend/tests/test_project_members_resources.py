@@ -102,9 +102,11 @@ def test_members_lifecycle_tc07_tc08_and_removal(test_env):
     again = client.delete(f"{members_url}/{maya_membership['id']}", headers=tech_hdrs)
     assert again.status_code == 409
 
-    # Same-day re-add: the ended membership still covers today, so no second row
+    # Same-day re-add: the ended membership still covers today, so it is reopened and there is no second row
     readd = client.post(members_url, headers=tech_hdrs, json={"user_id": maya_id})
-    assert readd.status_code == 409, readd.text
+    assert readd.status_code == 201, readd.text
+    assert (readd.json()["id"], readd.json()["end_date"]) == (maya_membership["id"], None)
+    assert len(client.get(members_url, headers=tech_hdrs).json()) == 2
     db = SessionLocal()
     try:
         rows = projects_contract.list_active_memberships(db, user_id=maya_id, on_date=business_today())

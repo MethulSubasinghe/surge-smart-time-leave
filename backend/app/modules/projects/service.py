@@ -868,29 +868,30 @@ class ProjectService:
                 detail=f"Members must belong to the project's sector ({project.department_name}).",
             )
         today = business_today()
-        # Date-based, not status-based: a membership ended today still covers today.
-        if project_repo.list_memberships_on(
-            db, user_id=member.id, on_date=today, project_id=project.id
-        ):
+        covering = project_repo.list_memberships_on(db, user_id=member.id, on_date=today, project_id=project.id)
+        if any(m.status == MembershipStatus.ACTIVE.value for m in covering):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"{member.full_name} is already a member of {project.code} today.",
             )
-
-        membership = ProjectMembership(
-            project_id=project.id,
-            user_id=member.id,
-            start_date=today,
-            status=MembershipStatus.ACTIVE.value,
-            created_by_user_id=actor.id,
-        )
-        db.add(membership)
+        if covering:  # removed today: reopen it, because a second row would list the project twice for today
+            membership = covering[0]
+            membership.status, membership.end_date = MembershipStatus.ACTIVE.value, None
+        else:
+            membership = ProjectMembership(
+                project_id=project.id,
+                user_id=member.id,
+                start_date=today,
+                status=MembershipStatus.ACTIVE.value,
+                created_by_user_id=actor.id,
+            )
+            db.add(membership)
         db.flush()
         identity_contract.record_audit_log(
             db,
             event_type="project.member_added",
             status="success",
-            detail=f"Added {member.full_name} to project {project.code} from {membership.start_date}",
+            detail=f"Added {member.full_name} to project {project.code} from {today}",
             actor_user_id=actor.id,
             actor_email=actor.email,
             target_user_id=member.id,
